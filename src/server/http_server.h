@@ -1,0 +1,306 @@
+#pragma once
+// Zero-external-dependency POSIX HTTP/1.1 + SSE server and OpenAI-compatible
+// CitrusMaxima serving layer.
+//
+// Transport: one request per connection ("Connection: close"), Content-Length
+// and chunked request bodies, chunked HTTP responses for SSE (`data: ...\n\n`
+// frames terminated by `0\r\n\r\n`).
+//
+// Endpoints:
+//   POST /v1/chat/completions   (streaming SSE + non-streaming JSON,
+//                                stream_options.include_usage, timings,
+//                                reasoning_content, OpenAI tool_calls)
+//   POST /v1/completions        (streaming SSE + non-streaming JSON)
+//   GET  /v1/models
+//   GET  /health
+//   GET  /stats and /v1/stats   (citrusmaxima-tps schema)
+//   GET  /metrics               (Prometheus text)
+//
+// Phase 11 implements IGenerationBackend on top of q4::CitrusEngine and
+// IPrefixStateBackend on top of CitrusEngine prefix snapshots (SERVER_WIREUP.md).
+
+#include "server/json_util.h"
+#include "server/prefix_anchor_cache.h"
+#include "server/tokenizer.h"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace q4::server {
+
+// ---------------------------------------------------------------------------
+// HTTP primitives
+// ---------------------------------------------------------------------------
+struct HttpRequest {
+    std::string method;
+    std::string target;
+    std::string path;
+    std::string query;
+    std::string version;
+    std::vector<std::pair<std::string, std::string>> headers;  // original case keys
+    std::string body;
+
+    std::string header(std::string_view name) const;
+    bool has_header(std::string_view name) const;
+};
+
+const char* http_reason_phrase(int status);
+
+// Parses request line + headers (no trailing blank line required or accepted).
+bool parse_request_head(std::string_view head, HttpRequest& req, std::string& err);
+
+// Incremental chunked body decoder.
+// Returns true when a complete body was decoded (complete=true) or when more
+// input is needed (complete=false, err empty). Returns false on protocol error.
+bool decode_chunked_body_partial(std::string_view in, std::string& out, size_t& consumed,
+                                 bool& complete, size_t max_out, std::string& err);
+bool decode_chunked_body(std::string_view in, std::string& out, size_t& consumed, std::string& err);
+
+// Parses a complete raw HTTP/1.1 request (head + body) from a string.
+bool parse_http_request(std::string_view raw, HttpRequest& req, std::string& err);
+
+// Exact HTTP/1.1 chunk framing for one payload: "<hex>\r\n<payload>\r\n".
+std::string encode_http_chunk(std::string_view payload);
+
+class IByteSink {
+public:
+    virtual ~IByteSink() = default;
+    virtual bool write(const char* data, size_t len) = 0;
+    bool write(std::string_view s) { return write(s.data(), s.size()); }
+};
+
+class StringSink : public IByteSink {
+public:
+    bool write(const char* data, size_t len) override {
+        data_.append(data, len);
+        return true;
+    }
+    const std::string& str() const { return data_; }
+    void clear() { data_.clear(); }
+
+private:
+    std::string data_;
+};
+
+class ChunkedWriter {
+public:
+    explicit ChunkedWriter(IByteSink& sink) : sink_(sink) {}
+    bool write_chunk(std::string_view payload);
+    bool finish();
+    bool finished() const { return finished_; }
+
+private:
+    IByteSink& sink_;
+    bool finished_ = false;
+    bool failed_ = false;
+};
+
+class HttpResponder {
+public:
+    explicit HttpResponder(IByteSink& sink) : sink_(sink) {}
+
+    bool responded() const { return responded_; }
+    bool streaming() const { return streaming_; }
+
+    bool send_json(int status, const Json& body,
+                   const std::vector<std::pair<std::string, std::string>>& extra_headers = {});
+    bool send_text(int status, std::string_view body,
+                   std::string_view content_type = "text/plain; charset=utf-8");
+    bool send_error(int status, const std::string& message,
+                    const std::string& type = "invalid_request_error");
+
+    bool start_chunked(int status, std::string_view content_type);
+    bool start_sse(int status = 200);
+    // Frames `data: <payload>\n\n` as one HTTP chunk.
+    bool write_sse_raw(std::string_view payload);
+    bool write_sse_json(const Json& payload);
+    bool write_sse_done();
+    bool write_chunk(std::string_view bytes);
+    bool end_stream();
+
+private:
+    bool write_header_block(int status, std::string_view content_type, size_t content_length,
+                            bool chunked,
+                            const std::vector<std::pair<std::string, std::string>>& extra);
+
+    IByteSink& sink_;
+    bool responded_ = false;
+    bool streaming_ = false;
+    std::unique_ptr<ChunkedWriter> chunked_;
+};
+
+// ---------------------------------------------------------------------------
+// HTTP server
+// ---------------------------------------------------------------------------
+struct HttpServerOptions {
+    std::string host = "0.0.0.0";
+    int port = 8088;  // 0 = ephemeral (tests)
+    int backlog = 64;
+    size_t max_body_bytes = 64ull << 20;
+    int io_timeout_ms = 60000;
+};
+
+using HttpHandler = std::function<void(const HttpRequest&, HttpResponder&)>;
+
+class HttpServer {
+public:
+    HttpServer(HttpServerOptions opts, HttpHandler handler = {});
+    ~HttpServer();
+    HttpServer(const HttpServer&) = delete;
+    HttpServer& operator=(const HttpServer&) = delete;
+
+    void set_handler(HttpHandler handler);
+    bool start(std::string& err);
+    int bound_port() const { return bound_port_; }
+    bool serve_forever();
+    void stop();
+    // Async-signal-safe wakeup for the accept loop.
+    void wake_from_signal();
+
+private:
+    void handle_connection(int fd);
+
+    HttpServerOptions opts_;
+    HttpHandler handler_;
+    int listen_fd_ = -1;
+    int wake_pipe_[2] = {-1, -1};
+    std::atomic<bool> stop_{false};
+    std::atomic<int> active_{0};
+    int bound_port_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Generation backend contract
+// ---------------------------------------------------------------------------
+struct GenerationMetrics {
+    int prompt_tokens = 0;
+    int gen_tokens = 0;
+    double prefill_s = 0;
+    double prefill_tok_s = 0;
+    double ttft_s = 0;
+    double decode_s = 0;
+    double decode_tok_s = 0;
+    double decode_ms_per_tok = 0;
+    bool spec_active = false;
+    // Fraction of proposed draft tokens accepted (0..1); 0 when spec inactive.
+    double spec_accept_rate = 0;
+    bool prefix_hit = false;
+    int prefix_hit_tokens = 0;
+    bool stopped_on_eos = false;
+    bool hit_max_tokens = false;
+};
+
+struct GenRequest {
+    std::vector<uint32_t> prompt_tokens;
+    int max_tokens = 256;
+    double temperature = 0.0;
+    double top_p = 1.0;
+    int top_k = 0;
+    double presence_penalty = 0.0;
+    double frequency_penalty = 0.0;
+    double repetition_penalty = 1.0;
+    int64_t seed = -1;
+    std::vector<std::string> stop_strings;
+    std::vector<uint32_t> stop_token_ids;
+    // >0: engine state was restored from a prefix anchor covering this many
+    // leading prompt tokens; prefill prompt_tokens[resume_prefix_len..].
+    size_t resume_prefix_len = 0;
+    // Non-null when prefix anchors are active. Backend captures anchors through
+    // callbacks.on_anchor_checkpoint at the requested positions.
+    PrefixAnchorCache* prefix_cache = nullptr;
+    std::vector<size_t> capture_positions;
+    uint64_t request_seq = 0;
+    // Phase 8V: image references (data URI / file path / base64) in reading
+    // order, one per <|image_pad|> placeholder in prompt_tokens.
+    std::vector<std::string> image_refs;
+    bool has_images() const { return !image_refs.empty(); }
+};
+
+struct GenCallbacks {
+    // Called for every generated token including terminal stop tokens (EOS).
+    // Return false to stop generation immediately.
+    std::function<bool(uint32_t token_id, int index)> on_token;
+    // Called by the backend when prefill has reached token position `pos`
+    // (absolute count), with engine state at a clean snapshot boundary.
+    // `pos` is one of GenRequest::capture_positions. Return false to abort.
+    std::function<bool(size_t pos)> on_anchor_checkpoint;
+};
+
+class IGenerationBackend {
+public:
+    virtual ~IGenerationBackend() = default;
+    virtual bool is_ready(std::string* err = nullptr) const = 0;
+    virtual std::string model_name() const = 0;
+    virtual int max_seq_len() const = 0;
+    virtual int vocab_size() const = 0;
+    virtual int hot_experts() const { return 0; }
+    virtual int total_experts() const { return 256; }
+    virtual std::string drafter_label() const { return "none"; }
+    // Optional O8 prefix anchor support; return nullptr until Phase 11 wires it.
+    virtual IPrefixStateBackend* prefix_state() { return nullptr; }
+    // O8: valid anchor boundary (1 = any token position; real engine returns
+    // the effective cold-prefill chunk grid size, e.g. 2048/1024).
+    virtual int prefix_anchor_alignment() const { return 1; }
+    virtual bool generate(const GenRequest& req, const GenCallbacks& cb, GenerationMetrics& out,
+                          std::string& err) = 0;
+    // True when a failed generate() error was caused by invalid client input
+    // (e.g. undecodable/unresolvable image reference) rather than an internal
+    // server/engine failure; the HTTP layer maps these to 400 instead of 500.
+    virtual bool is_client_error(const std::string& err) const {
+        (void)err;
+        return false;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// CitrusMaxima OpenAI-compatible serving layer
+// ---------------------------------------------------------------------------
+struct CitrusServerOptions {
+    std::string served_model_name = "qwen4-35b-a3b";
+    std::string display_model = "Qwen4-35B-A3B";
+    std::string model_dir;
+    std::string default_reasoning_effort = "high";  // empty -> Qwen4 default (high)
+    int default_max_tokens = 512;
+    // Recommended Qwen4 defaults applied when an OpenAI request omits a
+    // sampling field. Explicit "temperature": 0 always forces the exact
+    // bit-identical greedy path regardless of these defaults. Thinking-mode
+    // presence_penalty is 0.0 (Qwen4 README); positive presence penalties
+    // distort reasoning / tool-call markup across think and answer phases.
+    double default_temperature = 0.6;
+    double default_top_p = 0.95;
+    int default_top_k = 20;
+    double default_presence_penalty = 0.0;
+    double default_frequency_penalty = 0.0;
+    double default_repetition_penalty = 1.0;
+    size_t anchor_stride = 2048;  // periodic anchor positions during prefill
+    bool enable_system_stats = true;
+    uint64_t stats_poll_ms = 500;
+};
+
+class CitrusServer {
+public:
+    CitrusServer(IGenerationBackend& backend, Tokenizer& tokenizer, PrefixAnchorCache& anchors,
+                 CitrusServerOptions opts = {});
+    ~CitrusServer();
+    CitrusServer(const CitrusServer&) = delete;
+    CitrusServer& operator=(const CitrusServer&) = delete;
+
+    void register_routes(HttpServer& server);
+    void handle_request(const HttpRequest& req, HttpResponder& resp);
+    Json stats_json() const;
+    std::string metrics_text() const;
+    void shutdown();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace q4::server

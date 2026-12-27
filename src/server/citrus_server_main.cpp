@@ -1,0 +1,742 @@
+// CitrusMaxima OpenAI-compatible serving binary entry point.
+//
+// Usage (Phase 11 wiring):
+//   citrus_server --host 0.0.0.0 --port 8088
+//     --model models/qwen4-exl3-4.17bpw --drafter dflash2+suffix
+//     --max-seq-len 131072 --kv-mode k6v4rot --prefix-anchors 4
+//
+// Built with -DCITRUS_ENABLE_CUDA_ENGINE=1 it drives q4::CitrusEngine via
+// run_gen (and, once Phase 11 adds the streaming/snapshot hooks documented in
+// SERVER_WIREUP.md, -DCITRUS_ENGINE_HAS_STREAM_API=1 adds token streaming and
+// O8 prefix-anchor restore/capture).
+// Without the CUDA macro it still compiles host-only; only --demo-echo works
+// (explicit wire-format smoke, never a substitute for real inference).
+
+#include "server/http_server.h"
+#include "server/tokenizer.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#ifdef CITRUS_ENABLE_CUDA_ENGINE
+#include "runtime/citrus_engine.h"
+#include "vision/multimodal.h"
+#include "vision/vision_model.h"
+#include <cuda_runtime.h>
+#endif
+
+using namespace q4::server;
+
+namespace {
+
+std::atomic<HttpServer*> g_signal_server{nullptr};
+
+void handle_signal(int) {
+    HttpServer* s = g_signal_server.load();
+    if (s) s->wake_from_signal();
+}
+
+bool ends_with(const std::string& s, const std::string& suffix) {
+    return s.size() >= suffix.size() &&
+           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+bool file_exists(const std::string& p) {
+    std::ifstream f(p);
+    return f.good();
+}
+
+bool load_tokenizer_from_path(const std::string& path, Tokenizer& tok, std::string& err) {
+    if (path.empty()) {
+        err = "empty tokenizer path";
+        return false;
+    }
+    // Path without .model/.json extension: treat as model directory.
+    if (!ends_with(path, ".model") && !ends_with(path, ".json")) {
+        std::string e;
+        if (tok.load_from_model_dir(path, e)) return true;
+        err = e;
+        return false;
+    }
+    if (ends_with(path, ".json")) {
+        const std::string sibling = path.substr(0, path.size() - 5) + ".model";
+        std::string e;
+        if (file_exists(sibling)) {
+            if (!tok.load_tiktoken_model(sibling, e)) {
+                err = e;
+                return false;
+            }
+        }
+        if (!tok.load_tokenizer_json(path, e)) {
+            err = e;
+            return false;
+        }
+        err.clear();
+        return true;
+    }
+    std::string e;
+    if (!tok.load_tiktoken_model(path, e)) {
+        err = e;
+        return false;
+    }
+    // Optional sibling tokenizer.json provides added_tokens (built-in table is
+    // already installed otherwise; loading verifies JSON contract).
+    const std::string sibling_json = path.substr(0, path.size() - 6) + ".json";
+    if (file_exists(sibling_json)) {
+        (void)tok.load_tokenizer_json(sibling_json, e);
+    }
+    err.clear();
+    return true;
+}
+
+bool resolve_tokenizer(const std::string& cli_tokenizer, const std::string& model_dir,
+                       std::string& chosen, Tokenizer& tok, std::string& err) {
+    if (!cli_tokenizer.empty()) {
+        chosen = cli_tokenizer;
+        return load_tokenizer_from_path(cli_tokenizer, tok, err);
+    }
+    if (!model_dir.empty()) {
+        const std::string d = model_dir + "/tiktoken.model";
+        const std::string j = model_dir + "/tokenizer.json";
+        if (file_exists(d) || file_exists(j)) {
+            chosen = model_dir;
+            return tok.load_from_model_dir(model_dir, err);
+        }
+        // GGUF checkpoint file path: probe its parent directory.
+        const size_t slash = model_dir.find_last_of('/');
+        if (slash != std::string::npos && file_exists(model_dir)) {
+            const std::string parent = model_dir.substr(0, slash);
+            if (file_exists(parent + "/tiktoken.model") ||
+                file_exists(parent + "/tokenizer.json")) {
+                chosen = parent;
+                return tok.load_from_model_dir(parent, err);
+            }
+        }
+    }
+    const char* env = std::getenv("Q4_TIKTOKEN_MODEL");
+    if (env && *env) {
+        chosen = env;
+        return load_tokenizer_from_path(env, tok, err);
+    }
+    for (const char* cand : {"bench/tiktoken.model", "../bench/tiktoken.model",
+                             "models/qwen4-exl3-4.17bpw/tiktoken.model",
+                             "models/gsq-rco-q3-k/tiktoken.model"}) {
+        if (file_exists(cand)) {
+            chosen = cand;
+            return load_tokenizer_from_path(cand, tok, err);
+        }
+    }
+    err = "cannot locate tiktoken.model or tokenizer.json (pass --tokenizer)";
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Explicit wire-format demo backend (never used unless --demo-echo is given)
+// ---------------------------------------------------------------------------
+class DemoEchoBackend final : public IGenerationBackend {
+public:
+    explicit DemoEchoBackend(const Tokenizer& tok) : tok_(tok) {
+        const std::string reply = "CitrusMaxima server demo reply.";
+        reply_ids_ = tok_.encode_segment(reply, false);
+    }
+    bool is_ready(std::string* = nullptr) const override { return true; }
+    std::string model_name() const override { return "qwen4-35b-a3b-demo"; }
+    int max_seq_len() const override { return 8192; }
+    int vocab_size() const override { return tok_.vocab_size(); }
+    int hot_experts() const override { return 256; }
+    int total_experts() const override { return 256; }
+    std::string drafter_label() const override { return "demo"; }
+    bool generate(const GenRequest& req, const GenCallbacks& cb, GenerationMetrics& out,
+                  std::string& err) override {
+        const auto t0 = std::chrono::steady_clock::now();
+        out.prompt_tokens = int(req.prompt_tokens.size());
+        const int n = std::min(req.max_tokens, int(reply_ids_.size()));
+        bool first = true;
+        for (int i = 0; i < n; ++i) {
+            if (first) {
+                first = false;
+                out.ttft_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                out.prefill_s = out.ttft_s;
+                out.prefill_tok_s = out.prefill_s > 0 ? double(out.prompt_tokens) / out.prefill_s : 0.0;
+            }
+            if (!cb.on_token(reply_ids_[size_t(i)], i)) {
+                ++out.gen_tokens;
+                break;
+            }
+            ++out.gen_tokens;
+        }
+        out.decode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        out.decode_s = std::max(0.0, out.decode_s - out.ttft_s);
+        out.decode_tok_s = out.decode_s > 0 ? double(std::max(0, out.gen_tokens - 1)) / out.decode_s : 0.0;
+        err.clear();
+        return true;
+    }
+
+private:
+    const Tokenizer& tok_;
+    std::vector<uint32_t> reply_ids_;
+};
+
+#ifdef CITRUS_ENABLE_CUDA_ENGINE
+// ---------------------------------------------------------------------------
+// CitrusEngine backend adapter (Phase 11)
+// ---------------------------------------------------------------------------
+class CitrusEngineBackend final : public IGenerationBackend {
+public:
+    CitrusEngineBackend() = default;
+    ~CitrusEngineBackend() override { engine_.shutdown(); }
+
+    bool init(const q4::EngineOptions& opts, const std::string& mmproj, std::string& err) {
+        opts_ = opts;
+        mmproj_path_ = mmproj;
+        if (!engine_.init(opts, err)) return false;
+        ready_ = true;
+        err.clear();
+        return true;
+    }
+
+    bool is_ready(std::string* err = nullptr) const override {
+        if (!ready_) {
+            if (err) *err = "engine not initialized";
+            return false;
+        }
+        return true;
+    }
+    std::string model_name() const override { return "Qwen4-35B-A3B"; }
+    int max_seq_len() const override {
+        return ready_ ? engine_.options().max_ctx_tokens : opts_.max_ctx_tokens;
+    }
+    int vocab_size() const override { return q4::Qwen4Config::kVocab; }
+    int hot_experts() const override {
+        return ready_ ? engine_.info().hot_per_layer : 0;
+    }
+    int total_experts() const override { return q4::Qwen4Config::kExperts; }
+    std::string drafter_label() const override {
+        if (opts_.drafter == "none") return "none";
+        if (opts_.drafter == "mtp") return "Native Qwen4 MTP";
+        if (opts_.drafter == "dflash2") return "DFlash2";
+        if (opts_.drafter == "dflash2+suffix") return "Tree-DFlash2 + suffix";
+        return opts_.drafter;
+    }
+
+#if defined(CITRUS_ENGINE_HAS_PREFIX_SNAPSHOT)
+    IPrefixStateBackend* prefix_state() override { return &prefix_bridge_; }
+#endif
+    int prefix_anchor_alignment() const override {
+        if (!ready_) return 1;
+        const int a = engine_.prefix_anchor_alignment();
+        return a > 0 ? a : 1;
+    }
+
+    bool is_client_error(const std::string& err) const override {
+        // Vision image decode / reference resolution failures are caused by
+        // the client-supplied image payload; map them to HTTP 400.
+        constexpr std::string_view kPrefix = "vision encode: ";
+        if (err.rfind(kPrefix, 0) != 0) return false;
+        const std::string_view v = std::string_view(err).substr(kPrefix.size());
+        for (std::string_view p :
+             {"image decode failed:", "image decode:", "image: empty buffer",
+              "cannot open image:", "empty image file:", "cannot read image:",
+              "base64:", "image reference is empty", "data URI ",
+              "http(s) image_url is not supported", "cannot resolve image reference"}) {
+            if (v.rfind(p, 0) == 0) return true;
+        }
+        return false;
+    }
+
+    bool generate(const GenRequest& req, const GenCallbacks& cb, GenerationMetrics& out,
+                  std::string& err) override {
+        if (!ready_) {
+            err = "engine not initialized";
+            return false;
+        }
+        // Phase 8V: multimodal path (images passed with the prompt). The vision
+        // tower runs on demand from host-mapped weights and frees all GPU
+        // working buffers before LLM prefill; text-only requests below take
+        // the unchanged run_gen_stream text path (with O8 anchors).
+        if (!req.image_refs.empty()) {
+            if (req.resume_prefix_len != 0) {
+                err = "multimodal requests do not support prefix resume";
+                return false;
+            }
+            if (!vision_loaded_) {
+                std::string verr;
+                if (!q4::vision::VisionWeights::load_auto(opts_.model_dir, mmproj_path_,
+                                                          vision_, verr)) {
+                    err = "vision weights: " + verr;
+                    return false;
+                }
+                vision_loaded_ = true;
+            }
+            std::vector<q4::vision::PreparedVisionImage> prepared;
+            prepared.reserve(req.image_refs.size());
+            // Phase 12C: transient elastic VRAM borrow around each on-demand
+            // vision encode (no-op when free VRAM already covers peak + 64 MiB;
+            // yields/restores lendable hot-expert tail chunks on tight EXL3).
+            q4::vision::VisionVramHooks vhooks;
+            vhooks.ensure = [this](uint64_t needed, std::string& verr) -> bool {
+                return engine_.ensure_vision_vram(needed, verr);
+            };
+            vhooks.release = [this](std::string& verr) -> bool {
+                return engine_.release_vision_vram(verr);
+            };
+            for (const auto& ref : req.image_refs) {
+                q4::vision::PreparedVisionImage pi;
+                std::string verr;
+                if (!q4::vision::encode_image_ref(vision_, ref, pi, verr, &vhooks)) {
+                    err = "vision encode: " + verr;
+                    return false;
+                }
+                std::printf("[vision] src=%dx%d resized=%dx%d grid=%dx%d tokens=%d "
+                            "decode_ms=%.1f prep_ms=%.1f encode_ms=%.1f gpu_ms=%.1f "
+                            "peak=%.1fMiB\n",
+                            pi.src_width, pi.src_height, pi.width, pi.height, pi.nx, pi.ny,
+                            pi.nx * pi.ny, pi.decode_ms, pi.prepare_ms, pi.encode_ms,
+                            pi.gpu_ms, double(pi.peak_alloc_bytes) / 1048576.0);
+                std::fflush(stdout);
+                prepared.push_back(std::move(pi));
+            }
+            std::vector<uint32_t> expanded;
+            q4::MultimodalInput mm;
+            std::string verr;
+            if (!q4::vision::build_multimodal_prompt(req.prompt_tokens, prepared, expanded, mm,
+                                                     verr)) {
+                err = verr;
+                return false;
+            }
+            if (int(expanded.size()) + req.max_tokens > engine_.options().max_ctx_tokens) {
+                err = "multimodal prompt (" + std::to_string(expanded.size()) +
+                      " tokens) + max_tokens exceeds context";
+                return false;
+            }
+            q4::SamplingParams sp;
+            sp.temperature = req.temperature;
+            sp.top_p = req.top_p;
+            sp.top_k = req.top_k;
+            sp.presence_penalty = req.presence_penalty;
+            sp.frequency_penalty = req.frequency_penalty;
+            sp.repetition_penalty = req.repetition_penalty;
+            sp.seed = req.seed;
+            q4::GenResult res;
+            if (!engine_.run_gen_mm(expanded, mm, req.max_tokens, 1, res, err, sp))
+                return false;
+            if (cb.on_token) {
+                for (size_t i = 0; i < res.tokens.size(); ++i) {
+                    if (!cb.on_token(res.tokens[i], int(i))) break;
+                }
+            }
+            fill_metrics(res, req.max_tokens, out);
+            out.prefix_hit = false;
+            out.prefix_hit_tokens = 0;
+            err.clear();
+            return true;
+        }
+        q4::SamplingParams sp;
+        sp.temperature = req.temperature;
+        sp.top_p = req.top_p;
+        sp.top_k = req.top_k;
+        sp.presence_penalty = req.presence_penalty;
+        sp.frequency_penalty = req.frequency_penalty;
+        sp.repetition_penalty = req.repetition_penalty;
+        sp.seed = req.seed;
+#if defined(CITRUS_ENGINE_HAS_STREAM_API)
+        q4::GenResult res;
+        q4::GenStreamCallbacks scb;
+        scb.on_token = [&](uint32_t token_id, int index) -> bool {
+            const bool keep = cb.on_token ? cb.on_token(token_id, index) : true;
+            return keep;
+        };
+        scb.on_prefill_checkpoint = [&](size_t pos) -> bool {
+            return cb.on_anchor_checkpoint ? cb.on_anchor_checkpoint(pos) : true;
+        };
+        if (!engine_.run_gen_stream(req.prompt_tokens, req.max_tokens, req.resume_prefix_len,
+                                    req.capture_positions, scb, res, err, sp)) {
+            return false;
+        }
+#else
+        // Baseline (existing CitrusEngine::run_gen API): full greedy generation
+        // first, then token callbacks in order. Tokens/TTFT become streamed only
+        // after Phase 11 wires run_gen_stream (see SERVER_WIREUP.md).
+        q4::GenResult res;
+        if (!engine_.run_gen(req.prompt_tokens, req.max_tokens, 1, res, err, sp)) return false;
+        if (cb.on_token) {
+            for (size_t i = 0; i < res.tokens.size(); ++i) {
+                if (!cb.on_token(res.tokens[i], int(i))) break;
+            }
+        }
+#endif
+        fill_metrics(res, req.max_tokens, out);
+        out.prefix_hit = req.resume_prefix_len > 0;
+        out.prefix_hit_tokens = int(req.resume_prefix_len);
+        err.clear();
+        return true;
+    }
+
+private:
+    void fill_metrics(const q4::GenResult& res, int max_tokens, GenerationMetrics& out) const {
+        out.prompt_tokens = res.prompt_tokens;
+        out.gen_tokens = res.gen_tokens;
+        out.prefill_s = res.prefill_layers_s;
+        out.prefill_tok_s = res.prefill_tok_s;
+        out.ttft_s = res.ttft_s;
+        out.decode_s = res.decode_s;
+        out.decode_tok_s = res.decode_tok_s;
+        out.decode_ms_per_tok = res.decode_ms_per_tok;
+        out.prefix_hit = false;
+        out.prefix_hit_tokens = 0;
+        if (res.spec_active) {
+            out.spec_active = true;
+            const int per_round = res.spec_tokens > 0 ? res.spec_tokens : 8;
+            const double denom = double(std::max<int64_t>(1, res.spec_rounds)) * double(per_round);
+            out.spec_accept_rate =
+                res.spec_rounds > 0 ? std::min(1.0, double(res.spec_accepted_drafts) / denom) : 0.0;
+        } else if (res.mtp_rounds > 0) {
+            out.spec_active = true;
+            const int per_round = res.mtp_steps > 0 ? res.mtp_steps : 1;
+            const double denom = double(std::max<int64_t>(1, res.mtp_rounds)) * double(per_round);
+            out.spec_accept_rate =
+                std::min(1.0, double(res.mtp_accepted_drafts) / std::max(1.0, denom));
+        }
+        out.stopped_on_eos = !res.tokens.empty() &&
+                             (res.tokens.back() == uint32_t(q4::Qwen4Config::kEosTokenId) ||
+                              res.tokens.back() == 248046u);
+        out.hit_max_tokens = !out.stopped_on_eos && res.gen_tokens >= max_tokens;
+    }
+
+#if defined(CITRUS_ENGINE_HAS_PREFIX_SNAPSHOT)
+    class PrefixBridge final : public IPrefixStateBackend {
+    public:
+        explicit PrefixBridge(CitrusEngineBackend* owner) : owner_(owner) {}
+        size_t required_state_bytes() const override {
+            return owner_->engine_.prefix_state_bytes();
+        }
+        bool snapshot_state(void* dst, size_t bytes, const PrefixStateMeta& meta,
+                            std::string& err) override {
+            return owner_->engine_.snapshot_prefix_state(dst, bytes, meta.prefix_tokens,
+                                                         meta.generation, meta.flags, err);
+        }
+        bool restore_state(const void* src, size_t bytes, const PrefixStateMeta& meta,
+                           std::string& err) override {
+            return owner_->engine_.restore_prefix_state(src, bytes, meta.prefix_tokens,
+                                                        meta.generation, meta.flags, err);
+        }
+
+    private:
+        CitrusEngineBackend* owner_;
+    };
+#endif
+
+    q4::CitrusEngine engine_;
+    q4::EngineOptions opts_;
+    std::string mmproj_path_;
+    q4::vision::VisionWeights vision_;  // lazy: loaded on first image request
+    bool vision_loaded_ = false;
+    bool ready_ = false;
+#if defined(CITRUS_ENGINE_HAS_PREFIX_SNAPSHOT)
+    PrefixBridge prefix_bridge_{this};
+#endif
+};
+#endif  // CITRUS_ENABLE_CUDA_ENGINE
+
+void print_usage() {
+    std::printf(
+        "usage: citrus_server [options]\n"
+        "  --host <addr>              listen address (default 0.0.0.0)\n"
+        "  --port <n>                 listen port (default 8088)\n"
+        "  --model <dir>              model directory (default $Q4_MODEL_DIR or\n"
+        "                             models/qwen4-exl3-4.17bpw)\n"
+        "  --tokenizer <path>         tiktoken.model / tokenizer.json / dir\n"
+        "  --served-model-name <id>   OpenAI model id (default qwen4-35b-a3b)\n"
+        "  --drafter none|dflash2|dflash2+suffix|mtp\n"
+        "  --mmproj <path>            vision projector (auto: EXL3 model.visual.* or mmproj*.gguf)\n"
+        "  --mtp-steps 1..3 --dflash2-dir <dir> --tap-mode 0|1|2\n"
+        "  --suffix-min-match N --spec-tree 0|1 --spec-tokens 4|8|16 --spec-adaptive 0|1\n"
+        "  --max-seq-len N            context capacity (default 8192)\n"
+        "  --kv-mode <mode>           k6v4rot (default) | int8 | q4rot | ...\n"
+        "  --hybrid-mode int8|direct  --expert-profile <path> --chunk 1..1024\n"
+        "  --prefix-anchors N         O8 host prefix anchors (default 4, 0 disables)\n"
+        "  --anchor-stride N          periodic anchor stride tokens (default 2048)\n"
+        "  --default-max-tokens N     default max_tokens (default 512)\n"
+        "  --default-temperature F    default temperature when omitted (default 0.6; 0 = greedy)\n"
+        "  --default-top-p F          default top_p when omitted (default 0.95)\n"
+        "  --default-top-k N          default top_k when omitted (default 20; 0 disables)\n"
+        "  --default-presence-penalty F  default presence_penalty (default 0.0)\n"
+        "  --default-frequency-penalty F default frequency_penalty (default 0.0)\n"
+        "  --default-repetition-penalty F default repetition_penalty (default 1.0)\n"
+        "  --reasoning-effort off|low|high|xhigh (default high)\n"
+        "  --stats-poll-ms N          GPU/system poll interval (default 500)\n"
+        "  --no-system-stats          disable nvidia-smi/proc polling\n"
+        "  --demo-echo                explicit wire-format demo backend (no engine)\n"
+        "  --help\n");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string host = "0.0.0.0";
+    int port = 8088;
+    std::string model_dir;
+    if (const char* env = std::getenv("Q4_MODEL_DIR")) model_dir = env;
+    else model_dir = "models/qwen4-exl3-4.17bpw";
+    std::string tokenizer_arg;
+    std::string served_model_name = "qwen4-35b-a3b";
+    std::string drafter = "none";
+    std::string mmproj_path;
+    int mtp_steps = 2;
+    std::string dflash2_dir = "models/dflash2";
+    int tap_mode = 2;
+    int suffix_min_match = 8;
+    int spec_tree = -1, spec_tokens = 0, spec_adaptive = -1;
+    int max_seq_len = 8192;
+    std::string kv_mode = "k6v4rot";
+    std::string hybrid_mode = "int8";
+    std::string expert_profile;
+    int chunk = 1024;
+    int hot_cap = 0;
+    int ple_threads = 8;
+    bool cuda_graph = false;
+    int dynamic_hot = 1;
+    int prefix_anchors = 4;
+    int anchor_stride = 2048;
+    int default_max_tokens = 512;
+    double default_temperature = 0.6;
+    double default_top_p = 0.95;
+    int default_top_k = 20;
+    double default_presence_penalty = 0.0;
+    double default_frequency_penalty = 0.0;
+    double default_repetition_penalty = 1.0;
+    std::string default_reasoning_effort = "high";
+    int stats_poll_ms = 500;
+    bool enable_system_stats = true;
+    bool demo_echo = false;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "missing value for %s\n", a.c_str());
+                std::exit(2);
+            }
+            return argv[++i];
+        };
+        if (a == "--host") host = next();
+        else if (a == "--port") port = std::atoi(next().c_str());
+        else if (a == "--model") model_dir = next();
+        else if (a == "--tokenizer") tokenizer_arg = next();
+        else if (a == "--served-model-name") served_model_name = next();
+        else if (a == "--drafter") drafter = next();
+        else if (a == "--mmproj") mmproj_path = next();
+        else if (a == "--mtp-steps") mtp_steps = std::atoi(next().c_str());
+        else if (a == "--dflash2-dir") dflash2_dir = next();
+        else if (a == "--tap-mode") tap_mode = std::atoi(next().c_str());
+        else if (a == "--suffix-min-match") suffix_min_match = std::atoi(next().c_str());
+        else if (a == "--spec-tree") spec_tree = std::atoi(next().c_str());
+        else if (a == "--spec-tokens") spec_tokens = std::atoi(next().c_str());
+        else if (a == "--spec-adaptive") spec_adaptive = std::atoi(next().c_str());
+        else if (a == "--max-seq-len" || a == "--max-ctx") max_seq_len = std::atoi(next().c_str());
+        else if (a == "--kv-mode") kv_mode = next();
+        else if (a == "--hybrid-mode") hybrid_mode = next();
+        else if (a == "--expert-profile") expert_profile = next();
+        else if (a == "--chunk") chunk = std::atoi(next().c_str());
+        else if (a == "--hot-cap") hot_cap = std::atoi(next().c_str());
+        else if (a == "--ple-threads") ple_threads = std::atoi(next().c_str());
+        else if (a == "--cuda-graph") cuda_graph = true;
+        else if (a == "--dynamic-hot") dynamic_hot = std::atoi(next().c_str());
+        else if (a == "--prefix-anchors") prefix_anchors = std::atoi(next().c_str());
+        else if (a == "--anchor-stride") anchor_stride = std::atoi(next().c_str());
+        else if (a == "--default-max-tokens") default_max_tokens = std::atoi(next().c_str());
+        else if (a == "--default-temperature") default_temperature = std::atof(next().c_str());
+        else if (a == "--default-top-p") default_top_p = std::atof(next().c_str());
+        else if (a == "--default-top-k") default_top_k = std::atoi(next().c_str());
+        else if (a == "--default-presence-penalty")
+            default_presence_penalty = std::atof(next().c_str());
+        else if (a == "--default-frequency-penalty")
+            default_frequency_penalty = std::atof(next().c_str());
+        else if (a == "--default-repetition-penalty")
+            default_repetition_penalty = std::atof(next().c_str());
+        else if (a == "--reasoning-effort") default_reasoning_effort = next();
+        else if (a == "--stats-poll-ms") stats_poll_ms = std::atoi(next().c_str());
+        else if (a == "--no-system-stats") enable_system_stats = false;
+        else if (a == "--demo-echo") demo_echo = true;
+        else if (a == "--help" || a == "-h") {
+            print_usage();
+            return 0;
+        } else {
+            std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
+            return 2;
+        }
+    }
+    if (port < 0 || port > 65535) {
+        std::fprintf(stderr, "--port must be 0..65535\n");
+        return 2;
+    }
+    if (prefix_anchors < 0 || prefix_anchors > 64) {
+        std::fprintf(stderr, "--prefix-anchors must be 0..64\n");
+        return 2;
+    }
+    if (default_reasoning_effort != "off" && default_reasoning_effort != "low" &&
+        default_reasoning_effort != "high" && default_reasoning_effort != "xhigh") {
+        std::fprintf(stderr, "--reasoning-effort must be off|low|high|xhigh\n");
+        return 2;
+    }
+#ifndef CITRUS_ENABLE_CUDA_ENGINE
+    // Silence host-only build unused-option warnings; these flags are consumed
+    // by EngineOptions in the CUDA-enabled Phase 11 build.
+    (void)mtp_steps;
+    (void)tap_mode;
+    (void)suffix_min_match;
+    (void)spec_tree;
+    (void)spec_tokens;
+    (void)spec_adaptive;
+    (void)max_seq_len;
+    (void)chunk;
+    (void)hot_cap;
+    (void)ple_threads;
+    (void)cuda_graph;
+    (void)dynamic_hot;
+#endif
+
+    // Tokenizer (always host-side).
+    Tokenizer tokenizer;
+    std::string chosen_tok;
+    std::string err;
+    if (!resolve_tokenizer(tokenizer_arg, model_dir, chosen_tok, tokenizer, err)) {
+        std::fprintf(stderr, "tokenizer load failed: %s\n", err.c_str());
+        return 1;
+    }
+
+    std::unique_ptr<IGenerationBackend> backend;
+    std::string drafter_label = drafter;
+
+    if (demo_echo) {
+        backend = std::make_unique<DemoEchoBackend>(tokenizer);
+        drafter_label = "demo";
+        std::fprintf(stderr,
+                     "[citrus_server] DEMO ECHO BACKEND ENABLED — wire-format smoke only, "
+                     "NO real model inference.\n");
+    } else {
+#ifdef CITRUS_ENABLE_CUDA_ENGINE
+        q4::EngineOptions eopts;
+        eopts.model_dir = model_dir;
+        eopts.hybrid_mode = hybrid_mode;
+        eopts.kv_mode = kv_mode;
+        eopts.expert_profile = expert_profile;
+        eopts.drafter = drafter;
+        eopts.mtp_steps = mtp_steps;
+        eopts.dflash2_dir = dflash2_dir;
+        eopts.tap_mode = tap_mode;
+        eopts.suffix_min_match = suffix_min_match;
+        eopts.spec_tree = spec_tree;
+        eopts.spec_tokens = spec_tokens;
+        eopts.spec_adaptive = spec_adaptive;
+        eopts.max_ctx_tokens = max_seq_len;
+        eopts.prefill_chunk = chunk;
+        eopts.hot_cap = hot_cap;
+        eopts.ple_threads = ple_threads;
+        eopts.cuda_graph = cuda_graph;
+        eopts.dynamic_hot = (dynamic_hot != 0);
+        auto eng = std::make_unique<CitrusEngineBackend>();
+        if (!eng->init(eopts, mmproj_path, err)) {
+            std::fprintf(stderr, "engine init failed: %s\n", err.c_str());
+            return 1;
+        }
+        backend = std::move(eng);
+#else
+        std::fprintf(stderr,
+                     "citrus_server was built without -DCITRUS_ENABLE_CUDA_ENGINE=1.\n"
+                     "See src/server/SERVER_WIREUP.md for the CMakeLists.txt snippet; "
+                     "use --demo-echo only for wire-format smoke tests.\n");
+        return 1;
+#endif
+    }
+
+    // Prefix anchor cache (O8): host-resident pinned anchors. Exact engine
+    // state (GDN rec+conv + PLE GPU history + QSA raw indexer rings) is
+    // slightly larger than the documented 63.0 MiB metadata-adjusted budget;
+    // size each anchor to max(kDefaultPrefixAnchorBytes, engine requirement).
+    PrefixAnchorOptions anchor_opts;
+    anchor_opts.max_anchors = size_t(prefix_anchors);
+    size_t anchor_bytes = kDefaultPrefixAnchorBytes;
+    if (IPrefixStateBackend* psb = backend->prefix_state()) {
+        const size_t need = psb->required_state_bytes();
+        if (need > anchor_bytes) anchor_bytes = need;
+    }
+#ifdef CITRUS_ENABLE_CUDA_ENGINE
+    anchor_opts.alloc_pinned = [](size_t n) -> void* {
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, n, cudaHostAllocDefault) != cudaSuccess) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        return p;
+    };
+    anchor_opts.free_pinned = [](void* p) {
+        if (p) cudaFreeHost(p);
+    };
+    anchor_opts.use_mlock = false;
+#else
+    anchor_opts.use_mlock = true;  // best-effort mlock without CUDA
+#endif
+    anchor_opts.bytes_per_anchor = anchor_bytes;
+    PrefixAnchorCache anchors(anchor_opts);
+
+    CitrusServerOptions sopts;
+    sopts.served_model_name = served_model_name;
+    sopts.display_model = "Qwen4-35B-A3B";
+    sopts.model_dir = model_dir;
+    sopts.default_reasoning_effort = default_reasoning_effort;
+    sopts.default_max_tokens = default_max_tokens;
+    sopts.default_temperature = default_temperature;
+    sopts.default_top_p = default_top_p;
+    sopts.default_top_k = default_top_k;
+    sopts.default_presence_penalty = default_presence_penalty;
+    sopts.default_frequency_penalty = default_frequency_penalty;
+    sopts.default_repetition_penalty = default_repetition_penalty;
+    sopts.anchor_stride = size_t(std::max(0, anchor_stride));
+    sopts.enable_system_stats = enable_system_stats;
+    sopts.stats_poll_ms = uint64_t(std::max(50, stats_poll_ms));
+
+    HttpServerOptions hopts;
+    hopts.host = host;
+    hopts.port = port;
+    hopts.backlog = 64;
+    hopts.max_body_bytes = 64ull << 20;
+    hopts.io_timeout_ms = 60000;
+
+    HttpServer server(hopts);
+    CitrusServer citrus(*backend, tokenizer, anchors, sopts);
+    citrus.register_routes(server);
+
+    std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
+    std::signal(SIGPIPE, SIG_IGN);
+    g_signal_server.store(&server);
+
+    if (!server.start(err)) {
+        std::fprintf(stderr, "server start failed: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf(
+        "CitrusMaxima server: listening=%s:%d model=%s tokenizer=%s max_seq_len=%d kv_mode=%s "
+        "drafter=%s prefix_anchors=%d (%.1f MiB/anchor) reasoning_effort=%s\n",
+        host.c_str(), server.bound_port(), model_dir.c_str(), chosen_tok.c_str(),
+        backend->max_seq_len(), kv_mode.c_str(), drafter_label.c_str(), prefix_anchors,
+        double(anchor_opts.bytes_per_anchor) / 1048576.0, default_reasoning_effort.c_str());
+    std::fflush(stdout);
+
+    const bool served = server.serve_forever();
+    g_signal_server.store(nullptr);
+    citrus.shutdown();
+    return served ? 0 : 1;
+}

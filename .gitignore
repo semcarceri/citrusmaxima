@@ -1,0 +1,46 @@
+# Build outputs
+/build/
+/build_*/
+/cmake-build-*/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+
+# Local models and generated assets
+/models/
+/experiments/
+/logs/
+*.gguf
+*.safetensors
+*.u32
+!bench/eval_corpus.tokens.u32
+__pycache__/
+*.pyc
+.DS_Store
+
+# Internal development notes (kept locally only)
+/docs/STATUS.md
+/docs/HANDOVER_*.md
+/docs/PHASE13_*.md
+/docs/PREFILL_*.md
+/docs/PUBLIC_BENCHMARK_PLAN.md
+
+# Internal bench runners, data and scripts
+/bench/run_*.py
+/bench/run_*.sh
+/bench/suite.py
+/bench/start_server.py
+/bench/summarize_p0.py
+/bench/vision_ref.py
+/bench/make_vision_test_images.py
+/bench/bench_p5k2c1_micro.cu
+/bench/balanced_calib.txt
+/bench/eval_corpus.txt
+/bench/eval_corpus_chunks2048.json
+/bench/eval_corpus_manifest.json
+/bench/val_prompts.json
+/bench/p3a_prompts/
+/scripts/build_dell.sh
+/scripts/build_balanced_calib.py

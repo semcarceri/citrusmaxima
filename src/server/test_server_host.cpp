@@ -1,0 +1,2762 @@
+// Standalone host unit test for src/server/.
+// Build:
+//   g++ -std=c++20 -O2 -Wall -Wextra -pthread -Isrc
+//     src/server/test_server_host.cpp src/server/tokenizer.cpp
+//     src/server/prefix_anchor_cache.cpp src/server/http_server.cpp
+//     -o /tmp/test_server_host
+// Run from the repository root (or pass --tiktoken <path>).
+
+#include "server/http_server.h"
+#include "server/json_util.h"
+#include "server/prefix_anchor_cache.h"
+#include "server/sha256.h"
+#include "server/tokenizer.h"
+
+#include <arpa/inet.h>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <netinet/in.h>
+#include <poll.h>
+#include <string>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+using namespace q4::server;
+
+namespace {
+
+int g_failures = 0;
+
+void check_impl(bool ok, const char* expr, int line) {
+    if (!ok) {
+        ++g_failures;
+        std::fprintf(stderr, "FAIL line %d: %s\n", line, expr);
+    }
+}
+#define CHECK(cond) check_impl((cond), #cond, __LINE__)
+
+void section(const char* name) { std::printf("[section] %s\n", name); }
+
+std::string tag_think_open() { return std::string("\x3cthink\x3e"); }
+std::string tag_think_close() { return std::string("\x3c/think\x3e"); }
+std::string tag_tool_open() { return std::string("\x3ctool_call\x3e"); }
+std::string tag_tool_close() { return std::string("\x3c/tool_call\x3e"); }
+
+std::string vec_str(const std::vector<uint32_t>& v) {
+    std::string s = "[";
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (i) s += ",";
+        s += std::to_string(v[i]);
+    }
+    s += "]";
+    return s;
+}
+
+void check_vec_eq_impl(const std::vector<uint32_t>& got, const std::vector<uint32_t>& want,
+                       const char* what, int line) {
+    bool ok = got == want;
+    if (!ok) {
+        ++g_failures;
+        std::fprintf(stderr, "FAIL line %d: %s\n  got  %s\n  want %s\n", line, what,
+                     vec_str(got).c_str(), vec_str(want).c_str());
+    }
+}
+#define CHECK_VEC(got, want) check_vec_eq_impl((got), (want), #got, __LINE__)
+
+bool file_ok(const std::string& p) {
+    std::ifstream f(p);
+    return f.good();
+}
+
+std::string lower_ascii(std::string s) {
+    for (auto& c : s) {
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    }
+    return s;
+}
+
+// Checks that `s` is valid UTF-8 with no U+FFFD replacement chars.
+bool valid_utf8_no_replacement(const std::string& s) {
+    if (s.find("\xEF\xBF\xBD") != std::string::npos) return false;
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char b = static_cast<unsigned char>(s[i]);
+        size_t need;
+        if (b < 0x80) need = 1;
+        else if ((b & 0xE0) == 0xC0) need = 2;
+        else if ((b & 0xF0) == 0xE0) need = 3;
+        else if ((b & 0xF8) == 0xF0) need = 4;
+        else return false;
+        if (i + need > s.size()) return false;
+        for (size_t k = 1; k < need; ++k) {
+            if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return false;
+        }
+        i += need;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Mock prefix state backend
+// ---------------------------------------------------------------------------
+class MockPrefixState : public IPrefixStateBackend {
+public:
+    explicit MockPrefixState(size_t bytes) : bytes_(bytes) {}
+    size_t required_state_bytes() const override { return bytes_; }
+    bool snapshot_state(void* dst, size_t bytes, const PrefixStateMeta& meta,
+                        std::string& err) override {
+        if (fail_snapshot) {
+            err = "mock snapshot failure";
+            return false;
+        }
+        ++snapshot_calls;
+        last_snapshot_prefix = meta.prefix_tokens;
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        const size_t n = std::min(bytes, bytes_);
+        for (size_t i = 0; i < n; ++i) {
+            p[i] = uint8_t((meta.prefix_tokens * 131u + i * 17u + 5u) & 0xffu);
+        }
+        err.clear();
+        return true;
+    }
+    bool restore_state(const void* src, size_t bytes, const PrefixStateMeta& meta,
+                       std::string& err) override {
+        ++restore_calls;
+        last_restore_prefix = meta.prefix_tokens;
+        const uint8_t* p = static_cast<const uint8_t*>(src);
+        const size_t n = std::min(bytes, bytes_);
+        last_restored_bytes.assign(reinterpret_cast<const char*>(src), n);
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t expect = uint8_t((meta.prefix_tokens * 131u + i * 17u + 5u) & 0xffu);
+            if (p[i] != expect) {
+                err = "mock bit-exact restore mismatch";
+                return false;
+            }
+        }
+        err.clear();
+        return true;
+    }
+
+    size_t bytes_;
+    int snapshot_calls = 0;
+    int restore_calls = 0;
+    uint64_t last_snapshot_prefix = 0;
+    uint64_t last_restore_prefix = 0;
+    std::string last_restored_bytes;
+    bool fail_snapshot = false;
+};
+
+// ---------------------------------------------------------------------------
+// Mock generation backend
+// ---------------------------------------------------------------------------
+class MockBackend : public IGenerationBackend {
+public:
+    bool is_ready(std::string* = nullptr) const override { return true; }
+    std::string model_name() const override { return "qwen4-35b-a3b"; }
+    int max_seq_len() const override { return 8192; }
+    int vocab_size() const override { return 248320; }
+    int hot_experts() const override { return 256; }
+    int total_experts() const override { return 256; }
+    std::string drafter_label() const override { return "Tree-DFlash2"; }
+    IPrefixStateBackend* prefix_state() override { return prefix_state_; }
+    int prefix_anchor_alignment() const override { return anchor_align; }
+
+    bool generate(const GenRequest& req, const GenCallbacks& cb, GenerationMetrics& out,
+                  std::string& err) override {
+        last_prompt = req.prompt_tokens;
+        last_resume_prefix_len = req.resume_prefix_len;
+        last_capture_positions = req.capture_positions;
+        last_temperature = req.temperature;
+        last_top_p = req.top_p;
+        last_top_k = req.top_k;
+        last_presence_penalty = req.presence_penalty;
+        last_frequency_penalty = req.frequency_penalty;
+        last_repetition_penalty = req.repetition_penalty;
+        last_seed = req.seed;
+        seed_history.push_back(req.seed);
+        ++generate_calls;
+        for (size_t pos : req.capture_positions) {
+            if (cb.on_anchor_checkpoint && !cb.on_anchor_checkpoint(pos)) {
+                err = "anchor checkpoint aborted";
+                return false;
+            }
+        }
+        out.prompt_tokens = int(req.prompt_tokens.size());
+        out.prefill_s = 0.01;
+        out.prefill_tok_s = 1000.0;
+        out.ttft_s = 0.01;
+        out.spec_active = spec_active;
+        out.spec_accept_rate = spec_accept_rate;
+        std::vector<uint32_t> script = next_tokens;
+        if (!queued_tokens.empty()) {
+            script = std::move(queued_tokens.front());
+            queued_tokens.erase(queued_tokens.begin());
+        }
+        int delivered = 0;
+        bool stopped = false;
+        for (uint32_t t : script) {
+            if (cb.on_token) {
+                const bool keep = cb.on_token(t, delivered);
+                ++delivered;
+                if (!keep) {
+                    stopped = true;
+                    break;
+                }
+            } else {
+                ++delivered;
+            }
+        }
+        out.gen_tokens = delivered;
+        out.stopped_on_eos = stopped;
+        out.hit_max_tokens = !stopped && delivered >= req.max_tokens;
+        out.decode_s = 0.02;
+        out.decode_tok_s = 100.0;
+        out.decode_ms_per_tok = 10.0;
+        if (fail_generate) {
+            err = fail_error;
+            return false;
+        }
+        err.clear();
+        return true;
+    }
+    bool is_client_error(const std::string&) const override { return fail_client_error; }
+
+    IPrefixStateBackend* prefix_state_ = nullptr;
+    std::vector<uint32_t> next_tokens;
+    std::vector<std::vector<uint32_t>> queued_tokens;
+    std::vector<int64_t> seed_history;
+    std::vector<uint32_t> last_prompt;
+    size_t last_resume_prefix_len = 0;
+    std::vector<size_t> last_capture_positions;
+    double last_temperature = -999.0;
+    double last_top_p = -999.0;
+    int last_top_k = -999;
+    double last_presence_penalty = -999.0;
+    double last_frequency_penalty = -999.0;
+    double last_repetition_penalty = -999.0;
+    int64_t last_seed = -999;
+    int generate_calls = 0;
+    int anchor_align = 1;
+    bool spec_active = false;
+    double spec_accept_rate = 0.0;
+    bool fail_generate = false;
+    bool fail_client_error = false;
+    std::string fail_error = "mock generate failure";
+};
+
+// ---------------------------------------------------------------------------
+// Minimal socket HTTP client helpers
+// ---------------------------------------------------------------------------
+struct HttpResp {
+    int status = -1;
+    std::string status_line;
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::string raw_body;
+    std::string body;
+    bool chunked = false;
+
+    std::string header(std::string_view name) const {
+        const std::string want = lower_ascii(std::string(name));
+        for (const auto& kv : headers) {
+            if (lower_ascii(kv.first) == want) return kv.second;
+        }
+        return {};
+    }
+};
+
+bool send_all(int fd, const char* data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        const ssize_t n = ::send(fd, data + off, len - off, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += size_t(n);
+    }
+    return true;
+}
+
+HttpResp http_exchange(int port, const std::string& raw_req) {
+    HttpResp r;
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return r;
+    struct sockaddr_in addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(uint16_t(port));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bool connected = false;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0) {
+            connected = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (!connected) {
+        ::close(fd);
+        return r;
+    }
+    if (!send_all(fd, raw_req.data(), raw_req.size())) {
+        ::close(fd);
+        return r;
+    }
+    std::string raw;
+    char tmp[8192];
+    while (true) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        const int pr = ::poll(&pfd, 1, 5000);
+        if (pr <= 0) break;
+        const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        if (n <= 0) break;
+        raw.append(tmp, size_t(n));
+    }
+    ::close(fd);
+
+    const size_t hpos = raw.find("\r\n\r\n");
+    if (hpos == std::string::npos) return r;
+    const std::string head = raw.substr(0, hpos);
+    size_t line_end = head.find("\r\n");
+    r.status_line = head.substr(0, line_end);
+    if (r.status_line.rfind("HTTP/1.1 ", 0) == 0) {
+        r.status = std::atoi(r.status_line.c_str() + 9);
+    }
+    size_t pos = (line_end == std::string::npos) ? head.size() : line_end + 2;
+    while (pos < head.size()) {
+        size_t nl = head.find("\r\n", pos);
+        std::string line = (nl == std::string::npos) ? head.substr(pos) : head.substr(pos, nl - pos);
+        const size_t c = line.find(':');
+        if (c != std::string::npos) {
+            r.headers.emplace_back(line.substr(0, c), line.substr(c + 1));
+            // trim value OWS
+            auto& v = r.headers.back().second;
+            size_t a = 0;
+            while (a < v.size() && (v[a] == ' ' || v[a] == '\t')) ++a;
+            if (a) v.erase(0, a);
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 2;
+    }
+    r.raw_body = raw.substr(hpos + 4);
+    const std::string te = r.header("Transfer-Encoding");
+    if (lower_ascii(te).find("chunked") != std::string::npos) {
+        r.chunked = true;
+        size_t consumed = 0;
+        std::string err;
+        if (!decode_chunked_body(r.raw_body, r.body, consumed, err)) {
+            std::fprintf(stderr, "client chunk decode failed: %s\n", err.c_str());
+        }
+    } else {
+        r.body = r.raw_body;
+    }
+    return r;
+}
+
+// Parses SSE chunked-decoded body into JSON payload strings (excluding [DONE]).
+std::vector<std::string> sse_json_payloads(const std::string& body, bool* saw_done = nullptr) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    bool done = false;
+    while (pos < body.size()) {
+        size_t nl = body.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? body.substr(pos) : body.substr(pos, nl - pos);
+        if (nl == std::string::npos) pos = body.size();
+        else pos = nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("data: ", 0) == 0) {
+            std::string payload = line.substr(6);
+            if (payload == "[DONE]") {
+                done = true;
+                continue;
+            }
+            out.push_back(payload);
+        } else if (line == "data:[DONE]") {
+            done = true;
+        }
+    }
+    if (saw_done) *saw_done = done;
+    return out;
+}
+
+// GET / POST helpers.
+HttpResp http_get(int port, const std::string& path) {
+    return http_exchange(port, "GET " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+}
+HttpResp http_post(int port, const std::string& path, const std::string& body) {
+    std::string req = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\n";
+    req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+    req += "Connection: close\r\n\r\n" + body;
+    return http_exchange(port, req);
+}
+
+// ---------------------------------------------------------------------------
+// Test: JSON helpers
+// ---------------------------------------------------------------------------
+void test_json() {
+    section("json_util");
+    Json j;
+    std::string err;
+    CHECK(parse_json(R"({"a":1,"b":[true,null,"x\n"],"c":{"k":"v"},"d":1.5})", j, err));
+    CHECK(j.is_object());
+    CHECK(j.get_int("a") == 1);
+    CHECK(j.find("b") && j.find("b")->is_array() && j.find("b")->arr.size() == 3);
+    CHECK(j.find("b")->arr[0].is_bool() && j.find("b")->arr[0].b);
+    CHECK(j.find("b")->arr[1].is_null());
+    CHECK(j.find("b")->arr[2].s == "x\n");
+    CHECK(dump_json(j).find("\"a\":1") != std::string::npos);
+    // Python-style spacing
+    Json obj = Json::object();
+    obj.set("type", Json::str("function"));
+    Json fn = Json::object();
+    fn.set("name", Json::str("f"));
+    obj.set("function", std::move(fn));
+    CHECK(dump_python_json(obj) == "{\"type\": \"function\", \"function\": {\"name\": \"f\"}}");
+    // Unicode surrogate pair decode + re-encode
+    Json u;
+    CHECK(parse_json("{\"e\":\"\\ud83d\\ude00\"}", u, err));
+    CHECK(u.get_string("e") == "\xF0\x9F\x98\x80");
+    CHECK(dump_json(u) == "{\"e\":\"\xF0\x9F\x98\x80\"}");
+    // Duplicate keys keep first position, last value (Python dict semantics).
+    Json dup;
+    CHECK(parse_json("{\"a\":1,\"b\":2,\"a\":3}", dup, err));
+    CHECK(dup.obj.size() == 2);
+    CHECK(dup.obj[0].first == "a" && dup.obj[0].second.as_int() == 3);
+    CHECK(!parse_json("{bad}", j, err));
+    CHECK(!parse_json("[1,2", j, err));
+}
+
+// ---------------------------------------------------------------------------
+// Test: SHA-256 + prefix anchor cache
+// ---------------------------------------------------------------------------
+void test_sha_and_prefix_cache() {
+    section("sha256");
+    CHECK(Sha256::hex_digest("abc") ==
+          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    {
+        const uint32_t toks[5] = {1, 2, 3, 4, 5};
+        CHECK(prefix_hash_hex(hash_token_prefix(toks, 5)) ==
+              "4f6addc9659d6fb90fe94b6688a79f2a1fa8d36ec43f8f3e1d9b6528c448a384");
+    }
+
+    section("prefix anchor cache: periodic positions");
+    {
+        auto p = PrefixAnchorCache::periodic_positions(5000, 2048);
+        CHECK(p == (std::vector<size_t>{2048, 4096, 5000}));
+        p = PrefixAnchorCache::periodic_positions(4096, 2048);
+        CHECK(p == (std::vector<size_t>{2048, 4096}));
+        p = PrefixAnchorCache::periodic_positions(100, 2048);
+        CHECK(p == (std::vector<size_t>{100}));
+        p = PrefixAnchorCache::periodic_positions(100, 0);
+        CHECK(p == (std::vector<size_t>{100}));
+        p = PrefixAnchorCache::periodic_positions(0, 2048);
+        CHECK(p.empty());
+        CHECK(kDefaultPrefixAnchorBytes == (63ull << 20));
+        CHECK(kDefaultPrefixAnchorBytes == 66060288ull);
+        CHECK(kDefaultPrefixAnchors * kDefaultPrefixAnchorBytes == (252ull << 20));
+        CHECK(kPrefixGdnRecBytes + kPrefixGdnConvBytes +
+                  kPrefixQsaPleMetadataBytes == kDefaultPrefixAnchorBytes);
+    }
+
+    section("prefix anchor cache: longest prefix, LRU, bit-exact restore");
+    {
+        int allocs = 0, frees = 0;
+        PrefixAnchorOptions o;
+        o.max_anchors = 3;
+        o.bytes_per_anchor = 64;
+        o.use_mlock = false;
+        o.alloc_pinned = [&](size_t n) -> void* {
+            ++allocs;
+            return std::aligned_alloc(64, (n + 63) & ~size_t(63));
+        };
+        o.free_pinned = [&](void* p) {
+            ++frees;
+            std::free(p);
+        };
+        PrefixAnchorCache cache(o);
+        MockPrefixState state(64);
+        std::string err;
+
+        const uint32_t seq_a[] = {10, 11, 12, 13, 14, 15, 16, 17};
+        const uint32_t seq_b[] = {10, 11, 77};
+        const uint32_t seq_c[] = {10, 99};
+        uint64_t id2 = 0, id4 = 0;
+        PrefixStateMeta meta;
+        meta.generation = 7;
+        CHECK(cache.capture(state, seq_a, 2, meta, &id4, err));  // id is overwritten below
+        CHECK(cache.capture(state, seq_a, 4, meta, &id2, err));
+        CHECK(cache.stats().anchors_used == 2);
+        CHECK(cache.stats().captures == 2);
+        CHECK(state.snapshot_calls == 2);
+        CHECK(cache.stats().pinned_bytes == 2 * 64);
+
+        auto m = cache.match_longest(seq_a, 5);  // [10,11,12,13,14]
+        CHECK(m.hit && m.prefix_len == 4 && m.anchor_id == id2);
+        CHECK(cache.restore(state, m.anchor_id, err));
+        CHECK(err.empty());
+        CHECK(state.restore_calls == 1 && state.last_restore_prefix == 4);
+        CHECK(state.last_restored_bytes.size() == 64);
+        CHECK(!state.last_restored_bytes.empty());
+
+        m = cache.match_longest(seq_b, 3);  // [10,11,77] -> prefix 2
+        CHECK(m.hit && m.prefix_len == 2 && m.anchor_id == id4);
+        m = cache.match_longest(seq_c, 2);  // [10,99] -> miss
+        CHECK(!m.hit);
+        // Equal-length prefix must not match (needs >=1 token to prefill for logits).
+        const uint32_t exact4[] = {10, 11, 12, 13};
+        m = cache.match_longest(exact4, 4);
+        CHECK(m.hit && m.prefix_len == 2);
+        auto st = cache.stats();
+        CHECK(st.hits == 3 && st.misses == 1);
+        CHECK(st.saved_prefill_tokens == 4 + 2 + 2);
+        CHECK(st.restores == 1);
+
+        // LRU eviction: capacity 3.
+        const uint32_t pa[] = {1, 2, 3, 4};
+        const uint32_t pb[] = {5, 6, 7, 8};
+        const uint32_t pc[] = {9, 10, 11, 12};
+        const uint32_t pd[] = {13, 14, 15, 16};
+        uint64_t ida = 0, idb = 0, idc = 0, idd = 0;
+        // Cache currently has 2 anchors (prefix 2 and 4 of seq_a). Touch prefix-4 then evict.
+        cache.clear();
+        CHECK(cache.stats().anchors_used == 0);
+        CHECK(allocs == 2);
+        CHECK(cache.capture(state, pa, 4, meta, &ida, err));
+        CHECK(cache.capture(state, pb, 4, meta, &idb, err));
+        CHECK(cache.capture(state, pc, 4, meta, &idc, err));
+        CHECK(cache.stats().anchors_used == 3);
+        // Touch pa so pb becomes LRU.
+        const uint32_t qa[] = {1, 2, 3, 4, 99};
+        const uint32_t qb[] = {5, 6, 7, 8, 99};
+        const uint32_t qc[] = {9, 10, 11, 12, 99};
+        const uint32_t qd[] = {13, 14, 15, 16, 99};
+        auto ma = cache.match_longest(qa, 5);
+        CHECK(ma.hit && ma.anchor_id == ida);
+        CHECK(cache.capture(state, pd, 4, meta, &idd, err));
+        CHECK(cache.stats().evictions == 1);
+        CHECK(cache.stats().anchors_used == 3);
+        CHECK(allocs == 3);  // pool buffers reused, no new allocation after pool full
+        CHECK(!cache.match_longest(qb, 5).hit);  // pb evicted
+        CHECK(cache.match_longest(qa, 5).hit);
+        CHECK(cache.match_longest(qc, 5).hit);
+        CHECK(cache.match_longest(qd, 5).hit);
+        // Same-key refresh does not evict or allocate.
+        uint64_t ida2 = 0;
+        CHECK(cache.capture(state, pa, 4, meta, &ida2, err));
+        CHECK(cache.stats().evictions == 1);
+        CHECK(cache.stats().anchors_used == 3);
+        CHECK(allocs == 3);
+
+        // Snapshot failure returns an error and must NOT destroy the LRU
+        // eviction candidate: its valid flag, metadata and blob stay intact
+        // (engine snapshots validate before writing dst).
+        MockPrefixState bad_state(64);
+        bad_state.fail_snapshot = true;
+        const uint32_t pe[] = {21, 22, 23, 24};
+        uint64_t ide = 0;
+        const size_t used_before = cache.stats().anchors_used;
+        const uint64_t evictions_before = cache.stats().evictions;
+        CHECK(!cache.capture(bad_state, pe, 4, meta, &ide, err));
+        CHECK(!err.empty());
+        CHECK(cache.stats().anchors_used == used_before);
+        CHECK(cache.stats().evictions == evictions_before);
+        CHECK(bad_state.snapshot_calls == 0);  // failed before any write
+        CHECK(cache.match_longest(qa, 5).hit);
+        CHECK(cache.match_longest(qc, 5).hit);
+        CHECK(cache.match_longest(qd, 5).hit);
+        CHECK(cache.restore(state, ida2, err));
+
+        // Oversized backend rejected.
+        MockPrefixState huge(128);
+        CHECK(!cache.capture(huge, pe, 4, meta, &ide, err));
+        CHECK(!err.empty());
+
+        // peek_longest does not mutate stats / LRU.
+        const uint64_t hits_before = cache.stats().hits;
+        const uint64_t saved_before = cache.stats().saved_prefill_tokens;
+        auto pk = cache.peek_longest(qa, 5);
+        CHECK(pk.hit && pk.anchor_id == ida2);
+        CHECK(cache.stats().hits == hits_before);
+        CHECK(cache.stats().saved_prefill_tokens == saved_before);
+    }
+
+    section("prefix anchor cache: shorter-branch restore invalidates longer anchors");
+    {
+        PrefixAnchorOptions o;
+        o.max_anchors = 2;
+        o.bytes_per_anchor = 64;
+        o.use_mlock = false;
+        o.alloc_pinned = [](size_t n) -> void* {
+            return std::aligned_alloc(64, (n + 63) & ~size_t(63));
+        };
+        o.free_pinned = [](void* p) { std::free(p); };
+        PrefixAnchorCache cache(o);
+        MockPrefixState state(64);
+        std::string err;
+        PrefixStateMeta meta;
+        const uint32_t long_seq[] = {1, 2, 3, 4, 5, 6};
+        uint64_t id_short = 0, id_long = 0;
+        CHECK(cache.capture(state, long_seq, 2, meta, &id_short, err));
+        CHECK(cache.capture(state, long_seq, 5, meta, &id_long, err));
+        CHECK(cache.stats().anchors_used == 2);
+        cache.invalidate_longer(2);
+        CHECK(cache.stats().anchors_used == 1);
+        // The long anchor must no longer match; shorter remains.
+        auto m = cache.match_longest(long_seq, 6);
+        CHECK(m.hit && m.prefix_len == 2 && m.anchor_id == id_short);
+        CHECK(cache.restore(state, m.anchor_id, err));
+        // A previously invalidated slot is reusable without extra alloc.
+        uint64_t id_reuse = 0;
+        CHECK(cache.capture(state, long_seq, 4, meta, &id_reuse, err));
+        CHECK(cache.stats().anchors_used == 2);
+    }
+    // Destructor should have freed every allocated buffer.
+    {
+        int allocs = 0, frees = 0;
+        PrefixAnchorOptions o;
+        o.max_anchors = 2;
+        o.bytes_per_anchor = 64;
+        o.alloc_pinned = [&](size_t n) -> void* {
+            ++allocs;
+            return std::aligned_alloc(64, n);
+        };
+        o.free_pinned = [&](void* p) {
+            ++frees;
+            std::free(p);
+        };
+        {
+            PrefixAnchorCache c(o);
+            MockPrefixState st(64);
+            std::string err;
+            const uint32_t a[] = {1, 2, 3};
+            const uint32_t b[] = {4, 5, 6};
+            const uint32_t d[] = {7, 8, 9};
+            uint64_t id = 0;
+            CHECK(c.capture(st, a, 3, PrefixStateMeta{}, &id, err));
+            CHECK(c.capture(st, b, 3, PrefixStateMeta{}, &id, err));
+            CHECK(c.capture(st, d, 3, PrefixStateMeta{}, &id, err));  // evict with reuse
+            CHECK(allocs == 2);
+        }
+        CHECK(frees == 2);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test: tokenizer (tiktoken.model + optional tokenizer.json)
+// ---------------------------------------------------------------------------
+void test_tokenizer(const std::string& tik_path, const std::string& json_path) {
+    section("tokenizer load (tiktoken.model)");
+    Tokenizer tok;
+    std::string err;
+    CHECK(tok.load_tiktoken_model(tik_path, err));
+    CHECK(tok.loaded());
+    CHECK(tok.vocab_size() == 248320);
+    CHECK(tok.base_vocab_size() == 248044);
+    CHECK(tok.special_id("<|im_start|>") == 248045);
+    CHECK(tok.special_id("<|im_end|>") == 248046);
+    CHECK(tok.special_id("<|endoftext|>") == 248044);
+    CHECK(tok.special_id(tag_think_open()) == 248068);
+    CHECK(tok.special_id(tag_think_close()) == 248069);
+    CHECK(tok.is_special(248068));
+    CHECK(!tok.is_special(198));
+
+    section("tokenizer exact token IDs (oracle vectors)");
+    CHECK_VEC(tok.encode_segment("\n", false), (std::vector<uint32_t>{198}));
+    CHECK_VEC(tok.encode_segment("\n\n", false), (std::vector<uint32_t>{271}));
+    CHECK_VEC(tok.encode_segment("assistant\n", false), (std::vector<uint32_t>{74455, 198}));
+    CHECK_VEC(tok.encode_segment("Hello world", false), (std::vector<uint32_t>{9419, 1814}));
+    CHECK_VEC(tok.encode_segment("Hello, world!\n", false),
+              (std::vector<uint32_t>{9419, 11, 1814, 0, 198}));
+    CHECK_VEC(tok.encode_segment("The quick brown fox jumps over the lazy dog.", false),
+              (std::vector<uint32_t>{760, 3841, 13477, 37550, 33075, 888, 279, 15217, 5388, 13}));
+    CHECK_VEC(tok.encode_segment("  spaces   and\t\ttabs\n\nnew lines", false),
+              (std::vector<uint32_t>{220, 12258, 256, 321, 197, 3139, 3325, 271, 902, 4965}));
+    CHECK_VEC(tok.encode_segment("def add(a: int, b: int) -> int:\n    return a + b\n", false),
+              (std::vector<uint32_t>{727, 884, 2784, 25, 514, 11, 292, 25, 514, 8, 1411, 514, 25,
+                                     198, 262, 460, 264, 478, 292, 198}));
+    CHECK_VEC(tok.encode_segment("it's 100% tested? Yes! 'quoted' NAME_123", false),
+              (std::vector<uint32_t>{275, 579, 220, 16, 15, 15, 4, 12152, 30, 7179, 0, 359, 61574,
+                                     6, 18544, 62, 16, 17, 18}));
+    CHECK_VEC(
+        tok.encode_segment("The secret verification passkey for this document is 1234567. "
+                           "Remember 1234567.",
+                           false),
+        (std::vector<uint32_t>{760, 6038, 22188, 1440, 767, 364, 411, 2128, 369, 220, 16, 17, 18,
+                               19, 20, 21, 22, 13, 19276, 220, 16, 17, 18, 19, 20, 21, 22, 13}));
+
+    section("tokenizer special handling");
+    // allow_special=false keeps special-token text as ordinary data.
+    const std::vector<uint32_t> plain_special = tok.encode_segment("<|im_end|>", false);
+    CHECK(std::find(plain_special.begin(), plain_special.end(), 248046u) == plain_special.end());
+    CHECK(tok.decode(plain_special) == "<|im_end|>");
+    // allow_special=true encodes protocol scaffolding as control token IDs.
+    const std::vector<uint32_t> sp_seg = tok.encode_segment("<|im_start|>assistant\n", true);
+    CHECK(!sp_seg.empty() && sp_seg[0] == 248045);
+    CHECK(sp_seg.size() >= 3 && sp_seg[sp_seg.size() - 2] == 74455 && sp_seg.back() == 198);
+    CHECK(tok.encode_segment(tag_think_open(), true) == std::vector<uint32_t>{248068});
+    CHECK(tok.encode_segment(tag_think_close(), true) == std::vector<uint32_t>{248069});
+    CHECK(tok.encode_segment(tag_tool_open(), true) == std::vector<uint32_t>{248058});
+    CHECK(tok.encode_segment(tag_tool_close(), true) == std::vector<uint32_t>{248059});
+
+    section("tokenizer UTF-8 round-trip + incremental decode");
+    const std::vector<std::string> utf8_samples = {
+        "caf\xC3\xA9 na\xC3\xAFve \xE2\x80\x94 \xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E",
+        "Emoji: \xF0\x9F\x98\x80 \xF0\x9F\x9A\x80 and CJK \xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C",
+        "C++20 \342\234\223 100% \302\260C",
+    };
+    for (const auto& s : utf8_samples) {
+        const auto ids = tok.encode_segment(s, false);
+        CHECK(!ids.empty());
+        CHECK(tok.decode(ids) == s);
+        // Incremental decode must be UTF-8 safe for arbitrary token boundaries.
+        Tokenizer::IncrementalDecoder dec;
+        std::string out;
+        for (uint32_t id : ids) {
+            const std::string chunk = dec.push_bytes(tok.token_bytes(id), false);
+            CHECK(valid_utf8_no_replacement(chunk));
+            out += chunk;
+        }
+        const std::string tail = dec.flush();
+        CHECK(valid_utf8_no_replacement(tail));
+        out += tail;
+        CHECK(out == s);
+    }
+
+    if (!json_path.empty() && file_ok(json_path)) {
+        section("tokenizer tokenizer.json added_tokens + JSON-only BPE fallback");
+        Tokenizer tj;
+        CHECK(tj.load_tokenizer_json(json_path, err));
+        CHECK(tj.loaded());
+        CHECK(tj.vocab_size() == 248320);
+        CHECK(tj.special_id("<|im_start|>") == 248045);
+        CHECK(tj.special_id(tag_think_open()) == 248068);
+        CHECK_VEC(tj.encode_segment("Hello world", false), (std::vector<uint32_t>{9419, 1814}));
+        CHECK_VEC(tj.encode_segment("Hello, world!\n", false),
+                  (std::vector<uint32_t>{9419, 11, 1814, 0, 198}));
+        CHECK_VEC(tj.encode_segment("\n\n", false), (std::vector<uint32_t>{271}));
+        CHECK_VEC(tj.encode_segment(
+                      "The secret verification passkey for this document is 1234567. Remember 1234567.",
+                      false),
+                  (std::vector<uint32_t>{760, 6038, 22188, 1440, 767, 364, 411, 2128, 369, 220, 16,
+                                         17, 18, 19, 20, 21, 22, 13, 19276, 220, 16, 17, 18, 19, 20,
+                                         21, 22, 13}));
+        const auto ids = tj.encode_segment(utf8_samples[1], false);
+        CHECK(tj.decode(ids) == utf8_samples[1]);
+    } else {
+        std::printf("  (skipping tokenizer.json fallback test: file not found)\n");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test: ChatML template
+// ---------------------------------------------------------------------------
+void test_chat_template(Tokenizer& tok) {
+    section("chat template: reasoning_effort off/high exact IDs");
+    std::string err;
+    std::vector<Tokenizer::ChatMessage> msgs;
+    {
+        Tokenizer::ChatMessage u;
+        u.role = "user";
+        u.content.push_back({"hi", false});
+        msgs.push_back(u);
+    }
+    const std::vector<Json> no_tools;
+    std::vector<uint32_t> ids_off, ids_high;
+    Tokenizer::ChatOptions opts;
+    opts.has_reasoning_effort = true;
+    opts.reasoning_effort = "off";
+    CHECK(tok.build_chat_prompt(msgs, no_tools, opts, ids_off, err));
+    CHECK_VEC(ids_off,
+              (std::vector<uint32_t>{248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13,
+                                     248046, 198, 248045, 846, 198, 5834, 248046, 198, 248045,
+                                     74455, 198, 248068, 248069}));
+    CHECK(ids_off.size() == 24);
+
+    Tokenizer::ChatOptions opts_high;
+    CHECK(tok.build_chat_prompt(msgs, no_tools, opts_high, ids_high, err));
+    CHECK_VEC(ids_high,
+              (std::vector<uint32_t>{248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13,
+                                     248046, 198, 248045, 846, 198, 5834, 248046, 198, 248045,
+                                     74455, 198, 248068}));
+    CHECK(ids_high.size() == 23);
+
+    section("chat template: thinking control resolution");
+    {
+        Tokenizer::ChatOptions o;
+        o.has_enable_thinking = true;
+        o.enable_thinking = false;
+        std::string eff;
+        CHECK(Tokenizer::resolve_reasoning_effort(o, eff, err) && eff == "off");
+        o.has_reasoning_effort = true;
+        o.reasoning_effort = "high";
+        CHECK(!Tokenizer::resolve_reasoning_effort(o, eff, err));  // conflict
+        o.enable_thinking = true;
+        CHECK(Tokenizer::resolve_reasoning_effort(o, eff, err) && eff == "high");
+        o.reasoning_effort = "off";
+        CHECK(!Tokenizer::resolve_reasoning_effort(o, eff, err));  // conflict
+        Tokenizer::ChatOptions bad;
+        bad.has_reasoning_effort = true;
+        bad.reasoning_effort = "turbo";
+        CHECK(!Tokenizer::resolve_reasoning_effort(bad, eff, err));
+        Tokenizer::ChatOptions def;
+        CHECK(Tokenizer::resolve_reasoning_effort(def, eff, err) && eff == "high");
+    }
+
+    section("chat template: tools block exact length/tail");
+    {
+        Json tool;
+        std::string perr;
+        const std::string tool_json =
+            R"({"type":"function","function":{"name":"get_weather","description":"Weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}})";
+        CHECK(parse_json(tool_json, tool, perr));
+        Json tools_array = Json::array();
+        tools_array.push_back(tool);
+        std::vector<Json> tools;
+        CHECK(Tokenizer::normalize_tools(&tools_array, tools, err));
+        CHECK(tools.size() == 1);
+        // Bare function schema is wrapped as {"type":"function","function":...}.
+        Json bare = Json::object();
+        bare.set("name", Json::str("f"));
+        Json bare_arr = Json::array();
+        bare_arr.push_back(bare);
+        std::vector<Json> bare_tools;
+        CHECK(Tokenizer::normalize_tools(&bare_arr, bare_tools, err));
+        CHECK(bare_tools.size() == 1);
+        CHECK(bare_tools[0].get_string("type") == "function");
+        CHECK(bare_tools[0].find("function")->get_string("name") == "f");
+        std::vector<Tokenizer::ChatMessage> tmsgs;
+        Tokenizer::ChatMessage u;
+        u.role = "user";
+        u.content.push_back({"weather in Paris", false});
+        tmsgs.push_back(u);
+        std::vector<uint32_t> tids;
+        Tokenizer::ChatOptions o;  // high
+        CHECK(tok.build_chat_prompt(tmsgs, tools, o, tids, err));
+        CHECK(tids.size() == 164);
+        CHECK(tids[0] == 248045);
+        const std::vector<uint32_t> want_tail = {303, 11751, 248046, 198, 248045, 74455, 198, 248068};
+        CHECK(tids.size() >= want_tail.size());
+        CHECK_VEC(std::vector<uint32_t>(tids.end() - want_tail.size(), tids.end()), want_tail);
+        const std::string decoded = tok.decode(tids);
+        // Python json.dumps(ensure_ascii=False) spacing preserved in tools block.
+        CHECK(decoded.find("\"description\": \"Weather\"") != std::string::npos);
+        CHECK(decoded.find("<function={function-name}>") != std::string::npos);
+    }
+
+    section("chat template: history tool calls, content trim, tool reorder");
+    {
+        // Tool call history + tool message.
+        Tokenizer::ChatMessage u1;
+        u1.role = "user";
+        u1.content.push_back({"weather in Paris", false});
+        Tokenizer::ChatMessage a1;
+        a1.role = "assistant";
+        a1.reasoning_content = "  why  ";
+        a1.content.push_back({"  answer  ", false});
+        Tokenizer::ChatMessage::ToolCall tc;
+        tc.id = "call_1";
+        tc.name = "get_weather";
+        tc.arguments_json = "{\"city\":\"Paris\"}";
+        a1.tool_calls.push_back(tc);
+        Tokenizer::ChatMessage t1;
+        t1.role = "tool";
+        t1.tool_call_id = "call_1";
+        t1.content.push_back({"sunny 21C", false});
+        Tokenizer::ChatMessage u2;
+        u2.role = "user";
+        u2.content.push_back({"thanks", false});
+        std::vector<Tokenizer::ChatMessage> hmsgs = {u1, a1, t1, u2};
+        std::vector<uint32_t> hids;
+        Tokenizer::ChatOptions o;
+        CHECK(tok.build_chat_prompt(hmsgs, {}, o, hids, err));
+        const std::string text = tok.decode(hids);
+        // reasoning_content was stripped ("why", not "  why  ").
+        CHECK(text.find(tag_think_open() + "why" + tag_think_close()) != std::string::npos);
+        CHECK(text.find("  why  ") == std::string::npos);
+        // assistant content trimmed.
+        CHECK(text.find(tag_think_close() + "answer" + tag_tool_open()) != std::string::npos);
+        CHECK(text.find("  answer  ") == std::string::npos);
+        // canonical tool call markup.
+        CHECK(text.find(tag_tool_open() + "\n<function=get_weather>\n<parameter=city>\nParis\n"
+                                        "</parameter>\n</function>\n" +
+                       tag_tool_close()) != std::string::npos);
+        // tool role renders extra newline before <|im_end|>.
+        CHECK(text.find("<|im_start|>tool\nsunny 21C\n<|im_end|>\n") != std::string::npos);
+
+        // preserve_thinking=false clears historical assistant reasoning before last user.
+        std::vector<uint32_t> hids_np;
+        Tokenizer::ChatOptions onp;
+        onp.preserve_thinking = false;
+        CHECK(tok.build_chat_prompt(hmsgs, {}, onp, hids_np, err));
+        const std::string text_np = tok.decode(hids_np);
+        CHECK(text_np.find(tag_think_open() + "why") == std::string::npos);
+        CHECK(text_np.find(tag_think_open() + tag_think_close()) != std::string::npos);
+
+        // Tool-result reordering by assistant tool_calls order.
+        Tokenizer::ChatMessage a2;
+        a2.role = "assistant";
+        a2.content.push_back({"", false});
+        Tokenizer::ChatMessage::ToolCall tca;
+        tca.id = "id_a";
+        tca.name = "fa";
+        tca.arguments_json = "{}";
+        Tokenizer::ChatMessage::ToolCall tcb;
+        tcb.id = "id_b";
+        tcb.name = "fb";
+        tcb.arguments_json = "{}";
+        a2.tool_calls = {tca, tcb};
+        Tokenizer::ChatMessage tr_b;
+        tr_b.role = "tool";
+        tr_b.tool_call_id = "id_b";
+        tr_b.content.push_back({"RESULT_B", false});
+        Tokenizer::ChatMessage tr_a;
+        tr_a.role = "tool";
+        tr_a.tool_call_id = "id_a";
+        tr_a.content.push_back({"RESULT_A", false});
+        std::vector<Tokenizer::ChatMessage> rmsgs = {u1, a2, tr_b, tr_a, u2};
+        std::vector<uint32_t> rids;
+        CHECK(tok.build_chat_prompt(rmsgs, {}, o, rids, err));
+        const std::string rtext = tok.decode(rids);
+        const size_t pa = rtext.find("RESULT_A");
+        const size_t pb = rtext.find("RESULT_B");
+        CHECK(pa != std::string::npos && pb != std::string::npos && pa < pb);
+
+        // Invalid assistant tool arguments JSON must error (strict_arguments).
+        Tokenizer::ChatMessage a_bad;
+        a_bad.role = "assistant";
+        a_bad.content.push_back({"x", false});
+        Tokenizer::ChatMessage::ToolCall bad_tc;
+        bad_tc.name = "f";
+        bad_tc.arguments_json = "{broken";
+        a_bad.tool_calls.push_back(bad_tc);
+        std::vector<Tokenizer::ChatMessage> bad_msgs = {u1, a_bad, u2};
+        std::vector<uint32_t> bad_ids;
+        CHECK(!tok.build_chat_prompt(bad_msgs, {}, o, bad_ids, err));
+    }
+
+    section("chat template: multi-turn tools + tool_calls + tool result (Qwen4 exact)");
+    {
+        Json tools_json;
+        std::string perr;
+        CHECK(parse_json(
+            R"([{"type":"function","function":{"name":"shell","description":"Run a shell command","parameters":{"type":"object","properties":{"command":{"type":"string"},"workdir":{"type":"string"}},"required":["command"]}}}])",
+            tools_json, perr));
+        std::vector<Json> tools;
+        CHECK(Tokenizer::normalize_tools(&tools_json, tools, err));
+        Tokenizer::ChatMessage usr;
+        usr.role = "user";
+        usr.content.push_back(
+            {"write a Penumbra-style grab and hold system; inspect the existing code first", false});
+        Tokenizer::ChatOptions o;
+        std::vector<uint32_t> p1;
+        CHECK(tok.build_chat_prompt({usr}, tools, o, p1, err));
+
+        Tokenizer::ChatMessage asst;
+        asst.role = "assistant";
+        asst.reasoning_content = "Need to find the existing grab system.";
+        asst.content.push_back({"Checking the repo.", false});
+        Tokenizer::ChatMessage::ToolCall tc;
+        tc.id = "call_grabbable_0";
+        tc.name = "shell";
+        tc.arguments_json =
+            "{\"command\":\"find . -name grabbable.gd | head -20\","
+            "\"workdir\":\"/workspace/project\"}";
+        asst.tool_calls.push_back(tc);
+        Tokenizer::ChatMessage tr;
+        tr.role = "tool";
+        tr.tool_call_id = "call_grabbable_0";
+        tr.content.push_back({"game/scripts/core/grabbable.gd\n", false});
+        std::vector<uint32_t> p2;
+        CHECK(tok.build_chat_prompt({usr, asst, tr}, tools, o, p2, err));
+        CHECK(p2.size() > p1.size());
+        // Turn 1's full prompt must be a token-exact prefix of Turn 2's prompt:
+        // this is what lets an O8 full-prompt anchor hit across tool turns.
+        CHECK(std::equal(p1.begin(), p1.end(), p2.begin()));
+
+        const std::string text2 = tok.decode(p2);
+        // Tool schemas render with Python json.dumps(ensure_ascii=False) spacing.
+        CHECK(text2.find("\"name\": \"shell\"") != std::string::npos);
+        CHECK(text2.find("\"required\": [\"command\"]") != std::string::npos);
+        // Assistant turn: tight think block + trimmed content + canonical tool_call.
+        const std::string want_asst =
+            "<|im_start|>assistant\n" + tag_think_open() +
+            "Need to find the existing grab system." + tag_think_close() +
+            "Checking the repo." + tag_tool_open() + "\n<function=shell>\n" +
+            "<parameter=command>\nfind . -name grabbable.gd | head -20\n</parameter>\n"
+            "<parameter=workdir>\n/workspace/project\n</parameter>\n"
+            "</function>\n" + tag_tool_close() + "<|im_end|>\n";
+        CHECK(text2.find(want_asst) != std::string::npos);
+        // Tool result: exact Qwen4 role=tool wrapper. Legacy <tool_response>
+        // tags are no longer used by Qwen4ChatEncoder._render_tool, and ids are
+        // not rendered.
+        CHECK(text2.find("<|im_start|>tool\ngame/scripts/core/grabbable.gd\n\n<|im_end|>\n") !=
+              std::string::npos);
+        CHECK(text2.find("<tool_response>") == std::string::npos);
+        CHECK(text2.find("call_grabbable_0") == std::string::npos);
+
+        // Empty assistant content/reasoning renders an empty tight think block
+        // directly followed by the tool call.
+        Tokenizer::ChatMessage asst_empty;
+        asst_empty.role = "assistant";
+        Tokenizer::ChatMessage::ToolCall tc2;
+        tc2.id = "call_x";
+        tc2.name = "shell";
+        tc2.arguments_json = "{\"command\":\"ls\"}";
+        asst_empty.tool_calls.push_back(tc2);
+        std::vector<uint32_t> p3;
+        CHECK(tok.build_chat_prompt({usr, asst_empty}, tools, o, p3, err));
+        const std::string text3 = tok.decode(p3);
+        CHECK(text3.find("<|im_start|>assistant\n" + tag_think_open() + tag_think_close() +
+                         tag_tool_open() + "\n<function=shell>\n<parameter=command>\nls\n"
+                         "</parameter>\n</function>\n" + tag_tool_close() + "<|im_end|>\n") !=
+              std::string::npos);
+    }
+
+    section("chat template: message JSON parsing + controls");
+    {
+        Json msgs_json;
+        std::string perr;
+        CHECK(parse_json(
+            R"([{"role":"developer","content":"sys"},{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"assistant","reasoning":"r","content":null}])",
+            msgs_json, perr));
+        std::vector<Tokenizer::ChatMessage> parsed;
+        CHECK(Tokenizer::parse_chat_messages(msgs_json, parsed, err));
+        CHECK(parsed.size() == 3);
+        CHECK(parsed[0].role == "system" && parsed[0].content.size() == 1 &&
+              parsed[0].content[0].text == "sys");
+        CHECK(parsed[1].content.size() == 1 && parsed[1].content[0].text == "hi");
+        CHECK(parsed[2].reasoning_content == "r");
+        Json bad_role;
+        CHECK(parse_json(R"([{"role":"alien","content":"x"}])", bad_role, perr));
+        CHECK(!Tokenizer::parse_chat_messages(bad_role, parsed, err));
+        Json body;
+        const char* kws_json = R"({"chat_template_kwargs":{"enable_thinking":false}})";
+        CHECK(parse_json(kws_json, body, perr));
+        Tokenizer::ChatOptions copts;
+        CHECK(Tokenizer::parse_chat_request_controls(body, copts, err));
+        CHECK(copts.has_enable_thinking && !copts.enable_thinking);
+        std::string eff;
+        CHECK(Tokenizer::resolve_reasoning_effort(copts, eff, err) && eff == "off");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test: assistant response streaming parser
+// ---------------------------------------------------------------------------
+void test_response_parser(Tokenizer& tok) {
+    section("response parser: reasoning/content split + UTF-8 chunking");
+    {
+        const std::string body = tag_think_open() + "Let me think. " + tag_think_close() + "Hello " +
+                                 "\xE4\xBD\xA0\xE5\xA5\xBD";
+        AssistantResponseParser parser(true);
+        std::vector<Tokenizer::StreamDelta> deltas;
+        // Feed in tiny byte chunks so multi-byte UTF-8 + markers split.
+        for (size_t i = 0; i < body.size(); i += 2) {
+            parser.feed_text(body.substr(i, std::min<size_t>(2, body.size() - i)), deltas);
+        }
+        parser.finish(deltas);
+        std::string reasoning, content;
+        for (const auto& d : deltas) {
+            CHECK(valid_utf8_no_replacement(d.reasoning));
+            CHECK(valid_utf8_no_replacement(d.content));
+            reasoning += d.reasoning;
+            content += d.content;
+        }
+        CHECK(reasoning == "Let me think. ");
+        CHECK(content == "Hello \xE4\xBD\xA0\xE5\xA5\xBD");
+        CHECK(parser.saw_think_close());
+
+        auto full = AssistantResponseParser::parse_full_text(tok, body, true);
+        CHECK(full.reasoning == "Let me think. ");
+        CHECK(full.content == "Hello \xE4\xBD\xA0\xE5\xA5\xBD");
+        CHECK(full.tool_calls.empty());
+    }
+
+    section("response parser: token-id stream with control IDs");
+    {
+        std::vector<uint32_t> ids;
+        const auto r = tok.encode_segment("Reasoning step", false);
+        ids.insert(ids.end(), r.begin(), r.end());
+        ids.push_back(248069);  // close
+        const auto c = tok.encode_segment("Answer", false);
+        ids.insert(ids.end(), c.begin(), c.end());
+        ids.push_back(248046);  // EOS
+        auto full = AssistantResponseParser::parse_full(tok, ids, true);
+        CHECK(full.reasoning == "Reasoning step");
+        CHECK(full.content == "Answer");
+        CHECK(full.tool_calls.empty());
+
+        // Thinking off: prompt already pre-filled both tags; body starts directly.
+        std::vector<uint32_t> off_ids = {248069};  // tolerate duplicated prefilled close
+        const auto c2 = tok.encode_segment("Direct answer", false);
+        off_ids.insert(off_ids.end(), c2.begin(), c2.end());
+        auto full2 = AssistantResponseParser::parse_full(tok, off_ids, false);
+        CHECK(full2.reasoning.empty());
+        CHECK(full2.content == "Direct answer");
+    }
+
+    section("response parser: tool call markup + OpenAI JSON args");
+    {
+        const std::string inner =
+            "\n<function=get_weather>\n"
+            "<parameter=city>\nParis\n</parameter>\n"
+            "<parameter=days>\n3\n</parameter>\n"
+            "<parameter=note>\nplain text value\n</parameter>\n"
+            "<parameter=opts>\n{\"units\": \"celsius\", \"alerts\": true}\n</parameter>\n"
+            "</function>\n";
+        Tokenizer::ToolCallResult tc;
+        std::string err;
+        CHECK(Tokenizer::parse_tool_call_markup(inner, 0, tc, err));
+        CHECK(tc.id == "call_0");
+        CHECK(tc.name == "get_weather");
+        CHECK(tc.arguments.is_object());
+        CHECK(tc.arguments.get_string("city") == "Paris");
+        CHECK(tc.arguments.get_int("days") == 3);
+        CHECK(tc.arguments.get_string("note") == "plain text value");
+        const Json* opts = tc.arguments.find("opts");
+        CHECK(opts && opts->is_object() && opts->get_string("units") == "celsius" &&
+              opts->get_bool("alerts"));
+        // Ordered keys preserved.
+        CHECK(tc.arguments.obj.size() == 4 && tc.arguments.obj[0].first == "city" &&
+              tc.arguments.obj[3].first == "opts");
+        CHECK(parse_json(tc.arguments_json, tc.arguments, err));
+
+        // Full token stream: content + special <tool_call> + data + </tool_call> + EOS.
+        std::vector<uint32_t> ids;
+        const auto pre = tok.encode_segment("Checking.\n", false);
+        ids.insert(ids.end(), pre.begin(), pre.end());
+        ids.push_back(248058);  // <tool_call>
+        const auto body_ids = tok.encode_segment(inner, false);
+        ids.insert(ids.end(), body_ids.begin(), body_ids.end());
+        ids.push_back(248059);  // </tool_call>
+        ids.push_back(248046);
+        auto full = AssistantResponseParser::parse_full(tok, ids, false);
+        CHECK(full.content == "Checking.\n");
+        CHECK(full.tool_calls.size() == 1);
+        CHECK(full.tool_calls[0].name == "get_weather");
+        CHECK(full.tool_calls[0].arguments.get_string("city") == "Paris");
+        CHECK(full.tool_calls[0].arguments.get_int("days") == 3);
+
+        // Streaming parse produces the same tool call.
+        AssistantResponseParser parser(false);
+        std::vector<Tokenizer::StreamDelta> deltas;
+        for (uint32_t id : ids) parser.feed_token(tok, id, deltas);
+        parser.finish(deltas);
+        std::string content;
+        std::vector<Tokenizer::ToolCallResult> calls;
+        for (const auto& d : deltas) {
+            content += d.content;
+            for (const auto& c : d.tool_calls) calls.push_back(c);
+        }
+        CHECK(content == "Checking.\n");
+        CHECK(calls.size() == 1 && calls[0].name == "get_weather");
+        CHECK(calls[0].arguments.get_string("city") == "Paris");
+
+        // Two back-to-back tool calls.
+        std::vector<uint32_t> two = {248058};
+        const auto a = tok.encode_segment(inner, false);
+        two.insert(two.end(), a.begin(), a.end());
+        two.push_back(248059);
+        two.push_back(248058);
+        const auto b = tok.encode_segment(inner, false);
+        two.insert(two.end(), b.begin(), b.end());
+        two.push_back(248059);
+        auto full2 = AssistantResponseParser::parse_full(tok, two, false);
+        CHECK(full2.tool_calls.size() == 2);
+        CHECK(full2.tool_calls[0].id == "call_0" && full2.tool_calls[1].id == "call_1");
+    }
+
+    section("response parser: tool call whitespace, nested tags, strict validation, chunk splits");
+    {
+        // Whitespace/CRLF variant with a literal "</parameter>" inside a
+        // quoted shell value: parsing must use the closing tag boundary.
+        const std::string inner =
+            " \r\n<function=shell>  \r\n"
+            "<parameter=command>\r\n"
+            "printf 'x</parameter>y' && echo ok\r\n"
+            "</parameter>\r\n"
+            "<parameter=workdir>  \r\n"
+            "/workspace/project\r\n"
+            "</parameter>\r\n"
+            "</function>\r\n ";
+        Tokenizer::ToolCallResult tc;
+        std::string err;
+        CHECK(Tokenizer::parse_tool_call_markup(inner, 0, tc, err));
+        CHECK(tc.name == "shell");
+        CHECK(tc.arguments.get_string("command") == "printf 'x</parameter>y' && echo ok");
+        CHECK(tc.arguments.get_string("workdir") == "/workspace/project");
+
+        // Structurally valid but undeclared tool names and malformed names are
+        // rejected by strict validation; strict mode suppresses fallback text.
+        const std::string bad_markup =
+            "\n<function=ssh -o BatchMode=yes user@host \"ls\"\n</parameter>\n</function>\n";
+        const std::string bad_doc = "Checking:" + tag_tool_open() + bad_markup + tag_tool_close();
+        {
+            AssistantResponseParser p(false);
+            p.set_strict_tool_calls(true);
+            p.set_allowed_tool_names({"shell"});
+            std::vector<Tokenizer::StreamDelta> deltas;
+            p.feed_text(bad_doc, deltas);
+            p.finish(deltas);
+            std::string content;
+            std::vector<Tokenizer::ToolCallResult> calls;
+            for (const auto& d : deltas) {
+                content += d.content;
+                for (const auto& c : d.tool_calls) calls.push_back(c);
+            }
+            CHECK(p.malformed_tool_call());
+            CHECK(!p.error().empty());
+            CHECK(content == "Checking:");  // malformed tool text suppressed in strict mode
+            CHECK(calls.empty());
+        }
+        {
+            const std::string other_doc = tag_tool_open() +
+                "\n<function=other_tool>\n<parameter=x>\n1\n</parameter>\n</function>\n" +
+                tag_tool_close();
+            AssistantResponseParser p(false);
+            p.set_strict_tool_calls(true);
+            p.set_allowed_tool_names({"shell"});
+            std::vector<Tokenizer::StreamDelta> deltas;
+            p.feed_text(other_doc, deltas);
+            p.finish(deltas);
+            std::string content;
+            std::vector<Tokenizer::ToolCallResult> calls;
+            for (const auto& d : deltas) {
+                content += d.content;
+                for (const auto& c : d.tool_calls) calls.push_back(c);
+            }
+            CHECK(p.malformed_tool_call());
+            CHECK(content.empty());
+            CHECK(calls.empty());
+            // Non-strict mode preserves the legacy literal-content fallback
+            // for malformed markup.
+            AssistantResponseParser legacy(false);
+            std::vector<Tokenizer::StreamDelta> ld;
+            legacy.feed_text(bad_doc, ld);
+            legacy.finish(ld);
+            std::string lcontent;
+            for (const auto& d : ld) lcontent += d.content;
+            CHECK(legacy.malformed_tool_call());
+            CHECK(lcontent.find("<tool_call>") != std::string::npos);
+        }
+        {
+            // Valid whitespace/CRLF tool call fed one byte at a time (all
+            // marker and parameter boundaries split).
+            const std::string doc = "Checking:" + tag_tool_open() + inner + tag_tool_close();
+            AssistantResponseParser p(false);
+            p.set_strict_tool_calls(true);
+            p.set_allowed_tool_names({"shell"});
+            std::vector<Tokenizer::StreamDelta> deltas;
+            for (char ch : doc) {
+                std::string one(1, ch);
+                p.feed_text(one, deltas);
+            }
+            p.finish(deltas);
+            std::string content;
+            std::vector<Tokenizer::ToolCallResult> calls;
+            for (const auto& d : deltas) {
+                content += d.content;
+                for (const auto& c : d.tool_calls) calls.push_back(c);
+            }
+            CHECK(!p.malformed_tool_call());
+            CHECK(content == "Checking:");
+            CHECK(calls.size() == 1 && calls[0].name == "shell");
+            CHECK(calls[0].arguments.get_string("command") ==
+                  "printf 'x</parameter>y' && echo ok");
+            CHECK(calls[0].arguments.get_string("workdir") == "/workspace/project");
+        }
+        {
+            // Unterminated tool call at end of generation.
+            const std::string doc =
+                "Checking:" + tag_tool_open() + "\n<function=shell>\n<parameter=command>\nls\n";
+            AssistantResponseParser p(false);
+            p.set_strict_tool_calls(true);
+            p.set_allowed_tool_names({"shell"});
+            std::vector<Tokenizer::StreamDelta> deltas;
+            p.feed_text(doc, deltas);
+            p.finish(deltas);
+            std::string content;
+            for (const auto& d : deltas) content += d.content;
+            CHECK(p.malformed_tool_call());
+            CHECK(content == "Checking:");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test: HTTP framing helpers + live loopback server
+// ---------------------------------------------------------------------------
+void test_http_framing() {
+    section("HTTP chunk/SSE framing helpers");
+    const std::string payload = "data: {\"ok\":true}\n\n";
+    const std::string chunk = encode_http_chunk(payload);
+    char hexbuf[32];
+    std::snprintf(hexbuf, sizeof(hexbuf), "%zx\r\n", payload.size());
+    CHECK(chunk == std::string(hexbuf) + payload + "\r\n");
+    CHECK(chunk.size() == payload.size() + std::string(hexbuf).size() + 2);
+
+    // ChunkedWriter exact framing.
+    StringSink sink;
+    ChunkedWriter cw(sink);
+    CHECK(cw.write_chunk("abc"));
+    CHECK(cw.write_chunk("defgh"));
+    CHECK(cw.finish());
+    CHECK(cw.finished());
+    CHECK(!cw.write_chunk("late"));
+    CHECK(sink.str() == "3\r\nabc\r\n5\r\ndefgh\r\n0\r\n\r\n");
+    std::string decoded;
+    size_t consumed = 0;
+    std::string err;
+    CHECK(decode_chunked_body(sink.str(), decoded, consumed, err));
+    CHECK(decoded == "abcdefgh");
+    CHECK(consumed == sink.str().size());
+
+    // HttpResponder SSE framing through StringSink.
+    {
+        StringSink s;
+        HttpResponder r(s);
+        CHECK(r.start_sse(200));
+        CHECK(r.streaming() && r.responded());
+        Json j = Json::object();
+        j.set("a", Json::integer(1));
+        CHECK(r.write_sse_json(j));
+        CHECK(r.write_sse_done());
+        CHECK(r.end_stream());
+        const std::string& raw = s.str();
+        CHECK(raw.rfind("HTTP/1.1 200 OK\r\n", 0) == 0);
+        CHECK(raw.find("Content-Type: text/event-stream; charset=utf-8\r\n") != std::string::npos);
+        CHECK(raw.find("Transfer-Encoding: chunked\r\n") != std::string::npos);
+        CHECK(raw.find("Cache-Control: no-cache\r\n") != std::string::npos);
+        const size_t hpos = raw.find("\r\n\r\n");
+        CHECK(hpos != std::string::npos);
+        std::string body;
+        size_t c2 = 0;
+        CHECK(decode_chunked_body(std::string_view(raw).substr(hpos + 4), body, c2, err));
+        CHECK(body == "data: {\"a\":1}\n\ndata: [DONE]\n\n");
+    }
+
+    section("HTTP request head/body parser");
+    {
+        HttpRequest req;
+        const std::string raw =
+            "POST /v1/chat/completions?x=1 HTTP/1.1\r\nHost: localhost\r\n"
+            "Content-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"a\": true}";
+        CHECK(parse_http_request(raw, req, err));
+        CHECK(req.method == "POST");
+        CHECK(req.path == "/v1/chat/completions");
+        CHECK(req.query == "x=1");
+        CHECK(req.header("content-type") == "application/json");
+        CHECK(req.header("CONTENT-LENGTH") == "11");
+        CHECK(req.body == "{\"a\": true}");
+    }
+    {
+        HttpRequest req;
+        const std::string raw =
+            "POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        CHECK(parse_http_request(raw, req, err));
+        CHECK(req.body == "hello world");
+    }
+    {
+        HttpRequest req;
+        CHECK(!parse_http_request("GET /x HTTP/1.1\r\nBadHeader\r\n\r\n", req, err));
+    }
+}
+
+void test_live_server(const std::string& tik_path) {
+    section("live loopback CitrusServer endpoints");
+    Tokenizer tok;
+    std::string err;
+    CHECK(tok.load_tiktoken_model(tik_path, err));
+
+    PrefixAnchorOptions anchor_opts;
+    anchor_opts.max_anchors = 2;
+    anchor_opts.bytes_per_anchor = 64;
+    anchor_opts.use_mlock = false;
+    PrefixAnchorCache anchors(anchor_opts);
+
+    MockPrefixState prefix_state(64);
+    MockBackend backend;
+    // Prefix anchors are enabled only for the dedicated completions test below
+    // so earlier chat requests do not populate/capture anchors.
+
+    CitrusServerOptions sopts;
+    sopts.served_model_name = "qwen4-35b-a3b";
+    sopts.display_model = "Qwen4-35B-A3B";
+    sopts.model_dir = "mock-model";
+    sopts.default_reasoning_effort = "high";
+    sopts.default_max_tokens = 64;
+    sopts.anchor_stride = 4;
+    sopts.enable_system_stats = false;
+
+    CitrusServer citrus(backend, tok, anchors, sopts);
+    HttpServerOptions hopts;
+    hopts.host = "127.0.0.1";
+    hopts.port = 0;
+    hopts.max_body_bytes = 1 << 20;
+    hopts.io_timeout_ms = 5000;
+    HttpServer server(hopts);
+    citrus.register_routes(server);
+    CHECK(server.start(err));
+    const int port = server.bound_port();
+    CHECK(port > 0);
+    std::thread srv_thread([&]() { server.serve_forever(); });
+
+    // ---- GET /health ----
+    {
+        HttpResp r = http_get(port, "/health");
+        CHECK(r.status == 200);
+        Json j;
+        CHECK(parse_json(r.body, j, err));
+        CHECK(j.get_string("status") == "ok");
+        CHECK(j.get_bool("ok"));
+        CHECK(j.get_bool("ready"));
+        CHECK(j.get_string("model") == "qwen4-35b-a3b");
+        CHECK(j.get_int("max_seq_len") == 8192);
+        CHECK(j.get_int("max_queue") == 1);
+    }
+    // ---- GET /v1/models ----
+    {
+        HttpResp r = http_get(port, "/v1/models");
+        CHECK(r.status == 200);
+        Json j;
+        CHECK(parse_json(r.body, j, err));
+        CHECK(j.get_string("object") == "list");
+        const Json* data = j.find("data");
+        CHECK(data && data->is_array() && data->arr.size() == 1);
+        CHECK(data->arr[0].get_string("id") == "qwen4-35b-a3b");
+        CHECK(data->arr[0].get_int("max_model_len") == 8192);
+    }
+    // ---- GET /stats schema ----
+    {
+        HttpResp r = http_get(port, "/stats");
+        CHECK(r.status == 200);
+        Json j;
+        CHECK(parse_json(r.body, j, err));
+        CHECK(j.get_string("model") == "Qwen4-35B-A3B");
+        CHECK(j.find("gpu") && j.find("gpu")->is_object());
+        CHECK(j.find("system") && j.find("system")->is_object());
+        const Json* live = j.find("live");
+        CHECK(live && live->is_object());
+        CHECK(live->find("prefill_tok_s") && live->find("decode_tok_s"));
+        CHECK(live->find("spec_accept_rate") && live->find("prefix_hit_pct"));
+        CHECK(live->find("tps_history") && live->find("tps_history")->is_array());
+        const Json* kv = j.find("kv");
+        CHECK(kv && kv->get_int("max_tokens") == 8192 && kv->has("used_tokens"));
+        const Json* experts = j.find("experts");
+        CHECK(experts && experts->get_int("hot") == 256 && experts->get_int("total") == 256);
+        const Json* pc = j.find("prefix_cache");
+        CHECK(pc && pc->is_object());
+        CHECK(pc->get_int("anchors_max") == 2);
+        CHECK(pc->get_int("anchors_used") == 0);
+        CHECK(pc->has("hits") && pc->has("misses") && pc->has("saved_prefill_tokens"));
+        // /v1/stats alias
+        HttpResp r2 = http_get(port, "/v1/stats");
+        CHECK(r2.status == 200);
+        Json j2;
+        CHECK(parse_json(r2.body, j2, err) && j2.has("live"));
+    }
+    // ---- GET /metrics ----
+    {
+        HttpResp r = http_get(port, "/metrics");
+        CHECK(r.status == 200);
+        CHECK(r.header("Content-Type").find("text/plain") != std::string::npos);
+        CHECK(r.body.find("citrusmaxima_decode_tok_s") != std::string::npos);
+        CHECK(r.body.find("citrusmaxima_prefix_cache_hits_total") != std::string::npos);
+        CHECK(r.body.find("citrusmaxima_experts_hot 256") != std::string::npos);
+    }
+    // ---- Error routes ----
+    {
+        CHECK(http_get(port, "/nope").status == 404);
+        CHECK(http_post(port, "/health", "{}").status == 405);
+        HttpResp bad = http_post(port, "/v1/chat/completions", "{not json");
+        CHECK(bad.status == 400);
+        Json j;
+        CHECK(parse_json(bad.body, j, err) && j.has("error"));
+    }
+
+    // ---- Non-streaming chat (thinking off) ----
+    {
+        const std::string user = "Hello there";
+        backend.next_tokens.clear();
+        const auto reply = tok.encode_segment("Hi!", false);
+        backend.next_tokens.insert(backend.next_tokens.end(), reply.begin(), reply.end());
+        backend.next_tokens.push_back(248046);  // EOS
+        const std::string body =
+            "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"" + user +
+            "\"}],\"enable_thinking\":false,\"max_tokens\":32,\"temperature\":0}";
+        HttpResp r = http_post(port, "/v1/chat/completions", body);
+        CHECK(r.status == 200);
+        Json j;
+        CHECK(parse_json(r.body, j, err));
+        CHECK(j.get_string("object") == "chat.completion");
+        CHECK(j.get_string("id").rfind("chatcmpl-", 0) == 0);
+        const Json* choices = j.find("choices");
+        CHECK(choices && choices->is_array() && choices->arr.size() == 1);
+        const Json& ch = choices->arr[0];
+        CHECK(ch.get_string("finish_reason") == "stop");
+        const Json* msg = ch.find("message");
+        CHECK(msg && msg->get_string("role") == "assistant");
+        CHECK(msg->get_string("content") == "Hi!");
+        CHECK(msg->get_string("reasoning_content") == "");
+        const Json* usage = j.find("usage");
+        CHECK(usage && usage->get_int("completion_tokens") == int(reply.size()));
+        CHECK(usage->get_int("prompt_tokens") == int(backend.last_prompt.size()));
+        CHECK(usage->get_int("total_tokens") ==
+              usage->get_int("prompt_tokens") + usage->get_int("completion_tokens"));
+        const Json* timings = j.find("timings");
+        CHECK(timings && timings->is_object());
+        CHECK(timings->has("prompt_per_second") && timings->has("predicted_per_second") &&
+              timings->has("ttft_ms") && timings->has("prefix_hit"));
+    }
+
+    // ---- Sampling parameter parsing & Qwen4 defaults ----
+    {
+        backend.next_tokens.clear();
+        const auto reply = tok.encode_segment("ok", false);
+        backend.next_tokens.insert(backend.next_tokens.end(), reply.begin(), reply.end());
+        backend.next_tokens.push_back(248046);
+        // Omitted fields take Qwen4 coding/agent defaults.
+        const std::string body =
+            "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\","
+            "\"content\":\"hi\"}],\"enable_thinking\":false,\"max_tokens\":8}";
+        HttpResp r = http_post(port, "/v1/chat/completions", body);
+        CHECK(r.status == 200);
+        CHECK(backend.last_temperature == 0.6);
+        CHECK(backend.last_top_p == 0.95);
+        CHECK(backend.last_top_k == 20);
+        CHECK(backend.last_presence_penalty == 0.0);
+        CHECK(backend.last_frequency_penalty == 0.0);
+        CHECK(backend.last_repetition_penalty == 1.0);
+        CHECK(backend.last_seed == -1);
+    }
+    {
+        // Explicit sampling parameters including all penalties and seed.
+        backend.next_tokens.clear();
+        const auto reply = tok.encode_segment("ok", false);
+        backend.next_tokens.insert(backend.next_tokens.end(), reply.begin(), reply.end());
+        backend.next_tokens.push_back(248046);
+        const std::string body =
+            "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\","
+            "\"content\":\"hi\"}],\"enable_thinking\":false,\"max_tokens\":8,"
+            "\"temperature\":0.2,\"top_p\":0.8,\"top_k\":7,"
+            "\"presence_penalty\":0.3,\"frequency_penalty\":0.4,"
+            "\"repetition_penalty\":1.1,\"seed\":1234}";
+        HttpResp r = http_post(port, "/v1/chat/completions", body);
+        CHECK(r.status == 200);
+        CHECK(backend.last_temperature == 0.2);
+        CHECK(backend.last_top_p == 0.8);
+        CHECK(backend.last_top_k == 7);
+        CHECK(backend.last_presence_penalty == 0.3);
+        CHECK(backend.last_frequency_penalty == 0.4);
+        CHECK(backend.last_repetition_penalty == 1.1);
+        CHECK(backend.last_seed == 1234);
+    }
+    {
+        // Explicit temperature: 0 is preserved (never replaced by the server
+        // default) and forces the engine's exact greedy path.
+        backend.next_tokens.clear();
+        const auto reply = tok.encode_segment("ok", false);
+        backend.next_tokens.insert(backend.next_tokens.end(), reply.begin(), reply.end());
+        backend.next_tokens.push_back(248046);
+        const std::string body =
+            "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\","
+            "\"content\":\"hi\"}],\"enable_thinking\":false,\"max_tokens\":8,"
+            "\"temperature\":0}";
+        HttpResp r = http_post(port, "/v1/chat/completions", body);
+        CHECK(r.status == 200);
+        CHECK(backend.last_temperature == 0.0);
+        // Bad top_k type is rejected.
+        HttpResp bad = http_post(port, "/v1/chat/completions",
+                                 "{\"model\":\"qwen4-35b-a3b\",\"messages\":[],\"top_k\":\"x\"}");
+        CHECK(bad.status == 400);
+    }
+    {
+        // /v1/completions parses the same sampling fields.
+        backend.next_tokens.clear();
+        const auto reply = tok.encode_segment("ok", false);
+        backend.next_tokens.insert(backend.next_tokens.end(), reply.begin(), reply.end());
+        backend.next_tokens.push_back(248046);
+        const std::string body =
+            "{\"model\":\"qwen4-35b-a3b\",\"prompt\":\"x\",\"max_tokens\":8,"
+            "\"temperature\":0.7,\"top_p\":0.9,\"top_k\":11,"
+            "\"presence_penalty\":0.2,\"frequency_penalty\":0.1,"
+            "\"repetition_penalty\":1.05,\"seed\":99}";
+        HttpResp r = http_post(port, "/v1/completions", body);
+        CHECK(r.status == 200);
+        CHECK(backend.last_temperature == 0.7);
+        CHECK(backend.last_top_p == 0.9);
+        CHECK(backend.last_top_k == 11);
+        CHECK(backend.last_presence_penalty == 0.2);
+        CHECK(backend.last_frequency_penalty == 0.1);
+        CHECK(backend.last_repetition_penalty == 1.05);
+        CHECK(backend.last_seed == 99);
+    }
+
+    // ---- Streaming chat with reasoning + tool call + include_usage ----
+    {
+        std::vector<uint32_t> script;
+        const auto r1 = tok.encode_segment("Let me think. ", false);
+        script.insert(script.end(), r1.begin(), r1.end());
+        script.push_back(248069);  // think close
+        const auto c1 = tok.encode_segment("Checking.\n", false);
+        script.insert(script.end(), c1.begin(), c1.end());
+        script.push_back(248058);  // <tool_call>
+        const std::string inner =
+            "\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+            "<parameter=days>\n3\n</parameter>\n</function>\n";
+        const auto tcbody = tok.encode_segment(inner, false);
+        script.insert(script.end(), tcbody.begin(), tcbody.end());
+        script.push_back(248059);  // </tool_call>
+        script.push_back(248046);  // EOS
+        backend.next_tokens = script;
+        backend.spec_active = true;
+        backend.spec_accept_rate = 0.625;
+        const std::string body =
+            "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"weather?\"}],"
+            "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\","
+            "\"parameters\":{\"type\":\"object\"}}}],"
+            "\"max_tokens\":64,\"stream\":true,\"stream_options\":{\"include_usage\":true}}";
+        HttpResp r = http_post(port, "/v1/chat/completions", body);
+        CHECK(r.status == 200);
+        CHECK(r.chunked);
+        CHECK(r.header("Content-Type").find("text/event-stream") != std::string::npos);
+        bool saw_done = false;
+        const auto payloads = sse_json_payloads(r.body, &saw_done);
+        CHECK(saw_done);
+        CHECK(!payloads.empty());
+        std::string reasoning, content;
+        std::string finish_reason;
+        std::string tool_name, tool_args;
+        bool saw_role = false;
+        bool saw_usage = false;
+        bool saw_usage_timings = false;
+        int usage_completion = -1, usage_prompt = -1, reasoning_tokens = -1;
+        for (const auto& p : payloads) {
+            Json j;
+            CHECK(parse_json(p, j, err));
+            CHECK(j.get_string("id").rfind("chatcmpl-", 0) == 0);
+            const Json* choices = j.find("choices");
+            if (choices && choices->is_array() && !choices->arr.empty()) {
+                const Json& ch = choices->arr[0];
+                if (ch.has("finish_reason") && !ch.find("finish_reason")->is_null()) {
+                    finish_reason = ch.get_string("finish_reason");
+                }
+                const Json* delta = ch.find("delta");
+                if (delta && delta->is_object()) {
+                    if (delta->get_string("role") == "assistant") saw_role = true;
+                    reasoning += delta->get_string("reasoning_content");
+                    content += delta->get_string("content");
+                    if (const Json* tcs = delta->find("tool_calls"); tcs && tcs->is_array()) {
+                        for (const Json& tcd : tcs->arr) {
+                            const Json* fn = tcd.find("function");
+                            CHECK(fn && fn->is_object());
+                            tool_name += fn->get_string("name");
+                            tool_args += fn->get_string("arguments");
+                            CHECK(tcd.get_string("type") == "function");
+                            CHECK(!tcd.get_string("id").empty());
+                        }
+                    }
+                }
+            }
+            if (const Json* u = j.find("usage"); u && u->is_object()) {
+                saw_usage = true;
+                usage_completion = int(u->get_int("completion_tokens"));
+                usage_prompt = int(u->get_int("prompt_tokens"));
+                const Json* ctd = u->find("completion_tokens_details");
+                CHECK(ctd && ctd->is_object());
+                reasoning_tokens = int(ctd->get_int("reasoning_tokens"));
+                if (j.has("timings")) saw_usage_timings = true;
+            }
+        }
+        CHECK(saw_role);
+        CHECK(reasoning == "Let me think. ");
+        CHECK(content == "Checking.\n");
+        CHECK(tool_name == "get_weather");
+        Json args;
+        CHECK(parse_json(tool_args, args, err));
+        CHECK(args.get_string("city") == "Paris" && args.get_int("days") == 3);
+        CHECK(finish_reason == "tool_calls");
+        CHECK(saw_usage && saw_usage_timings);
+        CHECK(usage_prompt == int(backend.last_prompt.size()));
+        // Generated tokens include the protocol markers think_close, <tool_call>, </tool_call>
+        // (3 control tokens) in addition to plain text tokens; EOS is excluded.
+        CHECK(usage_completion == int(r1.size() + c1.size() + tcbody.size() + 3));
+        CHECK(reasoning_tokens >= int(r1.size()));
+
+        // Same scripted tokens, non-streaming JSON.
+        backend.next_tokens = script;
+        const std::string body2 =
+            "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"weather?\"}],"
+            "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\","
+            "\"parameters\":{\"type\":\"object\"}}}],"
+            "\"max_tokens\":64,\"stream\":false}";
+        HttpResp r2 = http_post(port, "/v1/chat/completions", body2);
+        CHECK(r2.status == 200);
+        Json j2;
+        CHECK(parse_json(r2.body, j2, err));
+        const Json& ch2 = j2.find("choices")->arr[0];
+        CHECK(ch2.get_string("finish_reason") == "tool_calls");
+        const Json* msg2 = ch2.find("message");
+        CHECK(msg2->get_string("reasoning_content") == "Let me think. ");
+        CHECK(msg2->get_string("content") == "Checking.\n");
+        const Json* tcs2 = msg2->find("tool_calls");
+        CHECK(tcs2 && tcs2->is_array() && tcs2->arr.size() == 1);
+        CHECK(tcs2->arr[0].find("function")->get_string("name") == "get_weather");
+        Json args2;
+        CHECK(parse_json(tcs2->arr[0].find("function")->get_string("arguments"), args2, err));
+        CHECK(args2.get_string("city") == "Paris" && args2.get_int("days") == 3);
+        // Stats updated.
+        HttpResp sr = http_get(port, "/stats");
+        Json sj;
+        CHECK(parse_json(sr.body, sj, err));
+        CHECK(sj.find("live")->find("tps_history")->arr.size() >= 1);
+        CHECK(sj.find("last_request") && sj.find("last_request")->get_string("finish_reason") ==
+                                             "tool_calls");
+        backend.spec_active = false;
+    }
+
+    // ---- Streaming /v1/completions + prefix anchor restore ----
+    {
+        backend.prefix_state_ = &prefix_state;
+        // Request A: prompt P (captures periodic anchors including end of prompt).
+        const std::string P = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+        const auto p_ids = tok.encode_segment(P, false);
+        CHECK(p_ids.size() > 4);
+        backend.next_tokens.clear();
+        const auto reply = tok.encode_segment("OK", false);
+        backend.next_tokens.insert(backend.next_tokens.end(), reply.begin(), reply.end());
+        backend.next_tokens.push_back(248046);
+        const std::string bodyA =
+            "{\"model\":\"qwen4-35b-a3b\",\"prompt\":\"" + P + "\",\"max_tokens\":16,\"stream\":true}";
+        HttpResp rA = http_post(port, "/v1/completions", bodyA);
+        CHECK(rA.status == 200);
+        CHECK(rA.chunked);
+        bool saw_done = false;
+        const auto plA = sse_json_payloads(rA.body, &saw_done);
+        CHECK(saw_done);
+        std::string textA;
+        for (const auto& p : plA) {
+            Json j;
+            CHECK(parse_json(p, j, err));
+            CHECK(j.get_string("object") == "text_completion");
+            if (const Json* chs = j.find("choices"); chs && chs->is_array() && !chs->arr.empty()) {
+                textA += chs->arr[0].get_string("text");
+            }
+        }
+        CHECK(textA == "OK");
+        CHECK(backend.last_prompt == p_ids);
+        const auto stA = anchors.stats();
+        CHECK(stA.anchors_used == 2);
+        CHECK(stA.captures == 2);
+        CHECK(prefix_state.snapshot_calls == 2);
+        CHECK(!backend.last_capture_positions.empty());
+
+        // Request B: P + " extra" shares the exact prefix p_ids.
+        const std::string P2 = P + " extra";
+        const auto p2_ids = tok.encode_segment(P2, false);
+        CHECK(p2_ids.size() > p_ids.size());
+        CHECK(std::equal(p_ids.begin(), p_ids.end(), p2_ids.begin()));
+        backend.next_tokens.clear();
+        backend.next_tokens.insert(backend.next_tokens.end(), reply.begin(), reply.end());
+        backend.next_tokens.push_back(248046);
+        const std::string bodyB =
+            "{\"model\":\"qwen4-35b-a3b\",\"prompt\":\"" + P2 + "\",\"max_tokens\":16,\"stream\":false}";
+        HttpResp rB = http_post(port, "/v1/completions", bodyB);
+        CHECK(rB.status == 200);
+        Json jB;
+        CHECK(parse_json(rB.body, jB, err));
+        CHECK(jB.find("choices")->arr[0].get_string("text") == "OK");
+        const Json* timB = jB.find("timings");
+        CHECK(timB && timB->get_bool("prefix_hit"));
+        CHECK(timB->get_int("prefix_hit_tokens") == int(p_ids.size()));
+        CHECK(backend.last_resume_prefix_len == p_ids.size());
+        CHECK(prefix_state.restore_calls == 1);
+        CHECK(prefix_state.last_restore_prefix == p_ids.size());
+        const auto stB = anchors.stats();
+        CHECK(stB.hits == 1);
+        CHECK(stB.saved_prefill_tokens >= p_ids.size());
+        // /stats reflects prefix cache counters.
+        HttpResp sr = http_get(port, "/stats");
+        Json sj;
+        CHECK(parse_json(sr.body, sj, err));
+        const Json* pc = sj.find("prefix_cache");
+        CHECK(pc->get_int("hits") == 1);
+        CHECK(pc->get_int("saved_prefill_tokens") >= int(p_ids.size()));
+        CHECK(sj.find("live")->find("prefix_hit_pct")->as_double() > 0.0);
+    }
+
+    // ---- Multi-turn tool loop: full-prompt O8 anchor hit across tool turns ----
+    {
+        anchors.clear();
+        backend.prefix_state_ = &prefix_state;
+        backend.anchor_align = 1;
+        const auto st_before = anchors.stats();
+
+        Json tools_json;
+        std::string perr;
+        CHECK(parse_json(
+            R"([{"type":"function","function":{"name":"shell","description":"Run shell","parameters":{"type":"object","properties":{"command":{"type":"string"},"workdir":{"type":"string"}},"required":["command"]}}}])",
+            tools_json, perr));
+        Json user_msg = Json::object();
+        user_msg.set("role", Json::str("user"));
+        user_msg.set("content", Json::str("write a Penumbra-style grab and hold system"));
+
+        // ---- Turn 1: model emits reasoning + text + one tool_call ----
+        backend.next_tokens.clear();
+        const auto r1 = tok.encode_segment("Need to inspect the repo.", false);
+        backend.next_tokens.insert(backend.next_tokens.end(), r1.begin(), r1.end());
+        backend.next_tokens.push_back(248069);  // think close
+        const auto c1 = tok.encode_segment("Checking the project.", false);
+        backend.next_tokens.insert(backend.next_tokens.end(), c1.begin(), c1.end());
+        backend.next_tokens.push_back(248058);  // <tool_call>
+        const std::string inner =
+            "\n<function=shell>\n"
+            "<parameter=command>\nfind . -name grabbable.gd | head -20\n</parameter>\n"
+            "<parameter=workdir>\n/workspace/project\n</parameter>\n"
+            "</function>\n";
+        const auto tcbody = tok.encode_segment(inner, false);
+        backend.next_tokens.insert(backend.next_tokens.end(), tcbody.begin(), tcbody.end());
+        backend.next_tokens.push_back(248059);  // </tool_call>
+        backend.next_tokens.push_back(248046);  // EOS
+
+        Json body1 = Json::object();
+        body1.set("model", Json::str("qwen4-35b-a3b"));
+        Json msgs1 = Json::array();
+        msgs1.arr.push_back(user_msg);
+        body1.set("messages", std::move(msgs1));
+        body1.set("tools", tools_json);
+        body1.set("max_tokens", Json::integer(128));
+        body1.set("stream", Json::boolean(false));
+        HttpResp r_1 = http_post(port, "/v1/chat/completions", dump_json(body1));
+        CHECK(r_1.status == 200);
+        Json j1;
+        CHECK(parse_json(r_1.body, j1, err));
+        const Json& ch1 = j1.find("choices")->arr[0];
+        CHECK(ch1.get_string("finish_reason") == "tool_calls");
+        const Json* msg1 = ch1.find("message");
+        CHECK(msg1 && msg1->get_string("content") == "Checking the project.");
+        const Json* tcs1 = msg1->find("tool_calls");
+        CHECK(tcs1 && tcs1->is_array() && tcs1->arr.size() == 1);
+        const std::string tc_id = tcs1->arr[0].get_string("id");
+        CHECK(!tc_id.empty());
+        CHECK(tcs1->arr[0].find("function")->get_string("name") == "shell");
+        Json tc_args;
+        CHECK(parse_json(tcs1->arr[0].find("function")->get_string("arguments"), tc_args, err));
+        CHECK(tc_args.get_string("command") == "find . -name grabbable.gd | head -20");
+        CHECK(tc_args.get_string("workdir") == "/workspace/project");
+
+        const std::vector<uint32_t> p1 = backend.last_prompt;
+        CHECK(!p1.empty());
+        // Mock backend alignment is 1: the trailing prompt_len anchor is captured,
+        // which is what a single-turn TTFT uses on the next turn.
+        CHECK(!backend.last_capture_positions.empty());
+        CHECK(backend.last_capture_positions.back() == p1.size());
+        const auto st_after1 = anchors.stats();
+        CHECK(st_after1.captures >= st_before.captures + 1);
+        CHECK(st_after1.anchors_used >= 1);
+
+        // ---- Turn 2: OpenCode sends back assistant(tool_calls) + role:tool ----
+        Json asst_msg = Json::object();
+        asst_msg.set("role", Json::str("assistant"));
+        asst_msg.set("content", Json::str("Checking the project."));
+        asst_msg.set("reasoning_content", Json::str("Need to inspect the repo."));
+        Json fn = Json::object();
+        fn.set("name", Json::str("shell"));
+        fn.set("arguments", Json::str(dump_json(tc_args)));
+        Json tcj = Json::object();
+        tcj.set("id", Json::str(tc_id));
+        tcj.set("type", Json::str("function"));
+        tcj.set("function", std::move(fn));
+        Json tcs = Json::array();
+        tcs.arr.push_back(std::move(tcj));
+        asst_msg.set("tool_calls", std::move(tcs));
+        Json tool_msg = Json::object();
+        tool_msg.set("role", Json::str("tool"));
+        tool_msg.set("tool_call_id", Json::str(tc_id));
+        tool_msg.set("content", Json::str("game/scripts/core/grabbable.gd\n"));
+
+        Json body2 = Json::object();
+        body2.set("model", Json::str("qwen4-35b-a3b"));
+        Json msgs2 = Json::array();
+        msgs2.arr.push_back(user_msg);
+        msgs2.arr.push_back(asst_msg);
+        msgs2.arr.push_back(tool_msg);
+        body2.set("messages", std::move(msgs2));
+        body2.set("tools", tools_json);
+        body2.set("max_tokens", Json::integer(128));
+        body2.set("stream", Json::boolean(false));
+
+        backend.next_tokens.clear();
+        const auto r2 = tok.encode_segment("Found grabbable.gd; reading it now.", false);
+        backend.next_tokens.insert(backend.next_tokens.end(), r2.begin(), r2.end());
+        backend.next_tokens.push_back(248069);  // think close
+        const auto c2 = tok.encode_segment(
+            "Found game/scripts/core/grabbable.gd. Reading it next.", false);
+        backend.next_tokens.insert(backend.next_tokens.end(), c2.begin(), c2.end());
+        backend.next_tokens.push_back(248046);  // EOS
+
+        HttpResp r_2 = http_post(port, "/v1/chat/completions", dump_json(body2));
+        CHECK(r_2.status == 200);
+        Json j2;
+        CHECK(parse_json(r_2.body, j2, err));
+        const Json& ch2 = j2.find("choices")->arr[0];
+        CHECK(ch2.get_string("finish_reason") == "stop");
+        const Json* msg2 = ch2.find("message");
+        CHECK(msg2 && msg2->get_string("content") ==
+                          "Found game/scripts/core/grabbable.gd. Reading it next.");
+        CHECK(msg2 && !msg2->has("tool_calls"));  // moved forward, no repeated call
+
+        // O8: Turn 2 resumed from Turn 1's full-prompt anchor (prefix hit).
+        const Json* tim2 = j2.find("timings");
+        CHECK(tim2 && tim2->get_bool("prefix_hit"));
+        CHECK(tim2->get_int("prefix_hit_tokens") == int(p1.size()));
+        CHECK(backend.last_resume_prefix_len == p1.size());
+        CHECK(backend.last_prompt.size() > p1.size());
+        CHECK(std::equal(p1.begin(), p1.end(), backend.last_prompt.begin()));
+        // Exact Qwen4 tool-result rendering reached the model in Turn 2.
+        const std::string t2text = tok.decode(backend.last_prompt);
+        CHECK(t2text.find("<|im_start|>tool\ngame/scripts/core/grabbable.gd\n\n<|im_end|>\n") !=
+              std::string::npos);
+        CHECK(t2text.find("<tool_response>") == std::string::npos);
+        const auto st_after2 = anchors.stats();
+        CHECK(st_after2.hits == st_after1.hits + 1);
+    }
+
+    // ---- O8 capture alignment filter: unaligned positions are never sent ----
+    {
+        anchors.clear();
+        backend.prefix_state_ = &prefix_state;
+        backend.anchor_align = 8;
+        std::string P = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi";
+        std::vector<uint32_t> p_ids = tok.encode_segment(P, false);
+        while (p_ids.size() % 8 == 0) {
+            P += " omicron";
+            p_ids = tok.encode_segment(P, false);
+        }
+        CHECK(p_ids.size() > 8 && p_ids.size() % 8 != 0);
+        backend.next_tokens.clear();
+        const auto ok = tok.encode_segment("OK", false);
+        backend.next_tokens.insert(backend.next_tokens.end(), ok.begin(), ok.end());
+        backend.next_tokens.push_back(248046);
+        const std::string bodyA =
+            "{\"model\":\"qwen4-35b-a3b\",\"prompt\":\"" + P +
+            "\",\"max_tokens\":16,\"stream\":false}";
+        HttpResp rA = http_post(port, "/v1/completions", bodyA);
+        CHECK(rA.status == 200);
+        CHECK(!backend.last_capture_positions.empty());
+        bool all_aligned = true;
+        for (size_t cpos : backend.last_capture_positions) {
+            if (cpos % 8 != 0) all_aligned = false;
+        }
+        CHECK(all_aligned);
+        // Prompt length is not on the 8-token grid: the trailing prompt_len
+        // position must be filtered out rather than sent to the backend.
+        CHECK(backend.last_capture_positions.back() < p_ids.size());
+        CHECK(anchors.stats().anchors_used >= 1);
+
+        // Extending the prompt hits the last aligned anchor; prefill stays
+        // bounded and the hit length is on the grid.
+        const std::string P2 = P + " extra";
+        const std::vector<uint32_t> p2_ids = tok.encode_segment(P2, false);
+        CHECK(p2_ids.size() > p_ids.size());
+        CHECK(std::equal(p_ids.begin(), p_ids.end(), p2_ids.begin()));
+        backend.next_tokens.clear();
+        backend.next_tokens.insert(backend.next_tokens.end(), ok.begin(), ok.end());
+        backend.next_tokens.push_back(248046);
+        const std::string bodyB =
+            "{\"model\":\"qwen4-35b-a3b\",\"prompt\":\"" + P2 +
+            "\",\"max_tokens\":16,\"stream\":false}";
+        HttpResp rB = http_post(port, "/v1/completions", bodyB);
+        CHECK(rB.status == 200);
+        Json jB;
+        CHECK(parse_json(rB.body, jB, err));
+        const Json* timB = jB.find("timings");
+        CHECK(timB && timB->get_bool("prefix_hit"));
+        const int hit_tok = int(timB->get_int("prefix_hit_tokens"));
+        CHECK(hit_tok > 0 && hit_tok % 8 == 0 && hit_tok < int(p2_ids.size()));
+        backend.anchor_align = 1;
+    }
+
+    // ---- malformed tool_call validation + automatic resample retry ----
+    {
+        anchors.clear();
+        backend.prefix_state_ = nullptr;
+        backend.anchor_align = 1;
+        auto make_bad = [&]() {
+            std::vector<uint32_t> s;
+            const auto c = tok.encode_segment("Checking:", false);
+            s.insert(s.end(), c.begin(), c.end());
+            s.push_back(248058);  // <tool_call>
+            const auto inner = tok.encode_segment(
+                "\n<function=ssh -o BatchMode=yes user@host \"ls\"\n</parameter>\n</function>\n",
+                false);
+            s.insert(s.end(), inner.begin(), inner.end());
+            s.push_back(248059);  // </tool_call>
+            s.push_back(248046);  // EOS
+            return s;
+        };
+        auto make_undeclared = [&]() {
+            std::vector<uint32_t> s;
+            s.push_back(248058);
+            const auto inner = tok.encode_segment(
+                "\n<function=other_tool>\n<parameter=x>\n1\n</parameter>\n</function>\n", false);
+            s.insert(s.end(), inner.begin(), inner.end());
+            s.push_back(248059);
+            s.push_back(248046);
+            return s;
+        };
+        auto make_good = [&]() {
+            std::vector<uint32_t> s;
+            const auto c = tok.encode_segment("Checking:", false);
+            s.insert(s.end(), c.begin(), c.end());
+            s.push_back(248058);
+            const auto inner = tok.encode_segment(
+                "\n<function=shell>\n<parameter=command>\nls -la\n</parameter>\n</function>\n",
+                false);
+            s.insert(s.end(), inner.begin(), inner.end());
+            s.push_back(248059);
+            s.push_back(248046);
+            return s;
+        };
+        const std::string tool_json =
+            "[{\"type\":\"function\",\"function\":{\"name\":\"shell\",\"parameters\":"
+            "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},"
+            "\"required\":[\"command\"]}}}]";
+
+        // Non-streaming: malformed first attempt is discarded and retried
+        // with seed+1; response exposes only the valid tool call.
+        {
+            backend.queued_tokens.clear();
+            backend.queued_tokens.push_back(make_bad());
+            backend.queued_tokens.push_back(make_good());
+            backend.seed_history.clear();
+            backend.generate_calls = 0;
+            const std::string body =
+                "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\","
+                "\"content\":\"go\"}],\"tools\":" + tool_json +
+                ",\"enable_thinking\":false,\"max_tokens\":64,\"stream\":false,\"seed\":123}";
+            HttpResp r = http_post(port, "/v1/chat/completions", body);
+            CHECK(r.status == 200);
+            Json j;
+            CHECK(parse_json(r.body, j, err));
+            const Json& ch = j.find("choices")->arr[0];
+            CHECK(ch.get_string("finish_reason") == "tool_calls");
+            const Json* msg = ch.find("message");
+            CHECK(msg && msg->get_string("content") == "Checking:");
+            const Json* tcs = msg->find("tool_calls");
+            CHECK(tcs && tcs->is_array() && tcs->arr.size() == 1);
+            if (tcs && tcs->is_array() && tcs->arr.size() == 1) {
+                CHECK(tcs->arr[0].find("function")->get_string("name") == "shell");
+                Json args;
+                CHECK(parse_json(tcs->arr[0].find("function")->get_string("arguments"), args,
+                                 err));
+                CHECK(args.get_string("command") == "ls -la");
+            }
+            CHECK(backend.generate_calls == 2);
+            CHECK(backend.seed_history.size() == 2 && backend.seed_history[0] == 123 &&
+                  backend.seed_history[1] == 124);
+        }
+        // Undeclared tool name is rejected by tool-name validation too.
+        {
+            backend.queued_tokens.clear();
+            backend.queued_tokens.push_back(make_undeclared());
+            backend.queued_tokens.push_back(make_good());
+            backend.generate_calls = 0;
+            const std::string body =
+                "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\","
+                "\"content\":\"go\"}],\"tools\":" + tool_json +
+                ",\"enable_thinking\":false,\"max_tokens\":64,\"stream\":false}";
+            HttpResp r = http_post(port, "/v1/chat/completions", body);
+            CHECK(r.status == 200);
+            Json j;
+            CHECK(parse_json(r.body, j, err));
+            const Json& ch = j.find("choices")->arr[0];
+            CHECK(ch.get_string("finish_reason") == "tool_calls");
+            const Json* tcs = ch.find("message")->find("tool_calls");
+            CHECK(tcs && tcs->arr.size() == 1 &&
+                  tcs->arr[0].find("function")->get_string("name") == "shell");
+            CHECK(backend.generate_calls == 2);
+        }
+        // Streaming: attempt 1 content is streamed once; malformed markup is
+        // suppressed; retry flushes only the valid tool_call delta.
+        {
+            backend.queued_tokens.clear();
+            backend.queued_tokens.push_back(make_bad());
+            backend.queued_tokens.push_back(make_good());
+            backend.seed_history.clear();
+            backend.generate_calls = 0;
+            const std::string body =
+                "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\","
+                "\"content\":\"go\"}],\"tools\":" + tool_json +
+                ",\"enable_thinking\":false,\"max_tokens\":64,\"stream\":true,\"seed\":7}";
+            HttpResp r = http_post(port, "/v1/chat/completions", body);
+            CHECK(r.status == 200 && r.chunked);
+            bool saw_done = false;
+            const auto payloads = sse_json_payloads(r.body, &saw_done);
+            CHECK(saw_done);
+            std::string content, tool_name, tool_args, finish;
+            int tool_count = 0;
+            for (const auto& p : payloads) {
+                CHECK(p.find("<tool_call>") == std::string::npos);
+                CHECK(p.find("<function=ssh") == std::string::npos);
+                Json j;
+                CHECK(parse_json(p, j, err));
+                const Json* choices = j.find("choices");
+                if (choices && choices->is_array() && !choices->arr.empty()) {
+                    const Json& ch = choices->arr[0];
+                    if (ch.has("finish_reason") && !ch.find("finish_reason")->is_null())
+                        finish = ch.get_string("finish_reason");
+                    const Json* delta = ch.find("delta");
+                    if (delta && delta->is_object()) {
+                        content += delta->get_string("content");
+                        if (const Json* tcs = delta->find("tool_calls");
+                            tcs && tcs->is_array()) {
+                            for (const Json& tc : tcs->arr) {
+                                ++tool_count;
+                                const Json* fn = tc.find("function");
+                                tool_name += fn->get_string("name");
+                                tool_args += fn->get_string("arguments");
+                            }
+                        }
+                    }
+                }
+            }
+            CHECK(content == "Checking:");
+            CHECK(tool_count == 1 && tool_name == "shell");
+            Json args;
+            CHECK(parse_json(tool_args, args, err));
+            CHECK(args.get_string("command") == "ls -la");
+            CHECK(finish == "tool_calls");
+            CHECK(backend.generate_calls == 2);
+            CHECK(backend.seed_history.size() == 2 && backend.seed_history[0] == 7 &&
+                  backend.seed_history[1] == 8);
+        }
+    }
+
+    // ---- truncated tool-call markup must never leak (Bug A) ----
+    {
+        auto make_trunc = [&]() {
+            std::vector<uint32_t> s;
+            const auto pre = tok.encode_segment("I'll run that command for you.", false);
+            s.insert(s.end(), pre.begin(), pre.end());
+            s.push_back(248058);  // <tool_call>
+            const auto inner = tok.encode_segment(
+                "\n<function=shell>\n<parameter=command>\nls /tmp\n</parameter>\n", false);
+            s.insert(s.end(), inner.begin(), inner.end());
+            return s;
+        };
+        auto make_call = [&](const std::string& prefix, const std::string& name,
+                             const std::string& cmd) {
+            std::vector<uint32_t> s;
+            const auto pre = tok.encode_segment(prefix, false);
+            s.insert(s.end(), pre.begin(), pre.end());
+            s.push_back(248058);
+            const auto inner = tok.encode_segment(
+                "\n<function=" + name + ">\n<parameter=command>\n" + cmd +
+                    "\n</parameter>\n</function>\n",
+                false);
+            s.insert(s.end(), inner.begin(), inner.end());
+            s.push_back(248059);
+            s.push_back(248046);
+            return s;
+        };
+        const std::string tools_json =
+            "[{\"type\":\"function\",\"function\":{\"name\":\"shell\",\"description\":"
+            "\"Run a bash command.\",\"parameters\":{\"type\":\"object\",\"properties\":"
+            "{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}]";
+        // Non-streaming, max_tokens length stop in the middle of the block.
+        {
+            backend.queued_tokens.clear();
+            const auto script = make_trunc();
+            backend.next_tokens = script;
+            const int ntok = int(script.size());
+            Json body = Json::object();
+            body.set("model", Json::str("qwen4-35b-a3b"));
+            Json msgs = Json::array();
+            Json u = Json::object();
+            u.set("role", Json::str("user"));
+            u.set("content", Json::str("Run ls /tmp with the shell tool."));
+            msgs.arr.push_back(std::move(u));
+            body.set("messages", std::move(msgs));
+            Json tj;
+            CHECK(parse_json(tools_json, tj, err));
+            body.set("tools", std::move(tj));
+            body.set("enable_thinking", Json::boolean(false));
+            body.set("max_tokens", Json::integer(ntok));
+            body.set("temperature", Json::number(0.0));
+            backend.generate_calls = 0;
+            HttpResp r = http_post(port, "/v1/chat/completions", dump_json(body));
+            CHECK(r.status == 200);
+            Json j;
+            CHECK(parse_json(r.body, j, err));
+            const Json& ch = j.find("choices")->arr[0];
+            CHECK(ch.get_string("finish_reason") == "length");
+            const Json* msg = ch.find("message");
+            CHECK(msg && msg->get_string("content") == "I'll run that command for you.");
+            CHECK(msg && !msg->has("tool_calls"));
+            CHECK(backend.generate_calls == 1);
+        }
+        // Same script, EOS stop (short generation ends before tool block ends).
+        {
+            backend.queued_tokens.clear();
+            auto script = make_trunc();
+            script.push_back(248046);
+            backend.next_tokens = script;
+            Json body = Json::object();
+            body.set("model", Json::str("qwen4-35b-a3b"));
+            Json msgs = Json::array();
+            Json u = Json::object();
+            u.set("role", Json::str("user"));
+            u.set("content", Json::str("Run ls /tmp with the shell tool."));
+            msgs.arr.push_back(std::move(u));
+            body.set("messages", std::move(msgs));
+            Json tj;
+            CHECK(parse_json(tools_json, tj, err));
+            body.set("tools", std::move(tj));
+            body.set("enable_thinking", Json::boolean(false));
+            body.set("max_tokens", Json::integer(128));
+            body.set("temperature", Json::number(0.0));
+            HttpResp r = http_post(port, "/v1/chat/completions", dump_json(body));
+            CHECK(r.status == 200);
+            Json j;
+            CHECK(parse_json(r.body, j, err));
+            const Json& ch = j.find("choices")->arr[0];
+            CHECK(ch.get_string("finish_reason") == "stop");
+            const Json* msg = ch.find("message");
+            CHECK(msg && msg->get_string("content") == "I'll run that command for you.");
+            CHECK(msg && !msg->has("tool_calls"));
+        }
+        // Streaming, same truncated script: no leaked markup in any delta.
+        {
+            backend.queued_tokens.clear();
+            const auto script = make_trunc();
+            backend.next_tokens = script;
+            const int ntok = int(script.size());
+            Json body = Json::object();
+            body.set("model", Json::str("qwen4-35b-a3b"));
+            Json msgs = Json::array();
+            Json u = Json::object();
+            u.set("role", Json::str("user"));
+            u.set("content", Json::str("Run ls /tmp with the shell tool."));
+            msgs.arr.push_back(std::move(u));
+            body.set("messages", std::move(msgs));
+            Json tj;
+            CHECK(parse_json(tools_json, tj, err));
+            body.set("tools", std::move(tj));
+            body.set("enable_thinking", Json::boolean(false));
+            body.set("max_tokens", Json::integer(ntok));
+            body.set("temperature", Json::number(0.0));
+            body.set("stream", Json::boolean(true));
+            backend.generate_calls = 0;
+            HttpResp r = http_post(port, "/v1/chat/completions", dump_json(body));
+            CHECK(r.status == 200 && r.chunked);
+            bool saw_done = false;
+            const auto payloads = sse_json_payloads(r.body, &saw_done);
+            CHECK(saw_done);
+            std::string content, finish;
+            int tool_count = 0;
+            for (const auto& p : payloads) {
+                CHECK(p.find("<tool_call") == std::string::npos);
+                CHECK(p.find("<function=") == std::string::npos);
+                CHECK(p.find("<parameter=") == std::string::npos);
+                CHECK(p.find("</parameter>") == std::string::npos);
+                Json j;
+                CHECK(parse_json(p, j, err));
+                const Json* chs = j.find("choices");
+                if (!chs || !chs->is_array() || chs->arr.empty()) continue;
+                const Json& ch = chs->arr[0];
+                if (ch.has("finish_reason") && !ch.find("finish_reason")->is_null())
+                    finish = ch.get_string("finish_reason");
+                const Json* delta = ch.find("delta");
+                if (delta && delta->is_object()) {
+                    content += delta->get_string("content");
+                    const Json* tcs = delta->find("tool_calls");
+                    if (tcs && tcs->is_array()) tool_count += int(tcs->arr.size());
+                }
+            }
+            CHECK(content == "I'll run that command for you.");
+            CHECK(tool_count == 0);
+            CHECK(finish == "length");
+            CHECK(backend.generate_calls == 1);
+        }
+        // Trailing partial opener prefix dropped too.
+        {
+            backend.queued_tokens.clear();
+            std::vector<uint32_t> script = tok.encode_segment("Hello <tool_ca", false);
+            script.push_back(248046);
+            backend.next_tokens = script;
+            const std::string body =
+                "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\","
+                "\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":"
+                "{\"name\":\"shell\",\"parameters\":{\"type\":\"object\"}}}],"
+                "\"enable_thinking\":false,\"max_tokens\":32}";
+            HttpResp r = http_post(port, "/v1/chat/completions", body);
+            CHECK(r.status == 200);
+            Json j;
+            CHECK(parse_json(r.body, j, err));
+            const Json* msg = j.find("choices")->arr[0].find("message");
+            CHECK(msg && msg->get_string("content") == "Hello ");
+            CHECK(msg && !msg->has("tool_calls"));
+        }
+    }
+
+    // ---- tool_choice validation and semantics (Bug B) ----
+    {
+        auto make_call = [&](const std::string& prefix, const std::string& name,
+                             const std::string& cmd) {
+            std::vector<uint32_t> s;
+            const auto pre = tok.encode_segment(prefix, false);
+            s.insert(s.end(), pre.begin(), pre.end());
+            s.push_back(248058);
+            const auto inner = tok.encode_segment(
+                "\n<function=" + name + ">\n<parameter=command>\n" + cmd +
+                    "\n</parameter>\n</function>\n",
+                false);
+            s.insert(s.end(), inner.begin(), inner.end());
+            s.push_back(248059);
+            s.push_back(248046);
+            return s;
+        };
+        Json tools_two;
+        CHECK(parse_json(
+            R"([{"type":"function","function":{"name":"shell","parameters":{"type":"object"}}},)"
+            R"({"type":"function","function":{"name":"zeta_tool","parameters":{"type":"object"}}}])",
+            tools_two, err));
+        auto body_with = [&](const Json& tc, bool with_tools, bool stream) {
+            Json body = Json::object();
+            body.set("model", Json::str("qwen4-35b-a3b"));
+            Json msgs = Json::array();
+            Json u = Json::object();
+            u.set("role", Json::str("user"));
+            u.set("content", Json::str("Run ls /tmp with the shell tool."));
+            msgs.arr.push_back(std::move(u));
+            body.set("messages", std::move(msgs));
+            if (with_tools) body.set("tools", tools_two);
+            if (!tc.is_null()) body.set("tool_choice", tc);
+            body.set("enable_thinking", Json::boolean(false));
+            body.set("max_tokens", Json::integer(64));
+            body.set("temperature", Json::number(0.0));
+            if (stream) body.set("stream", Json::boolean(true));
+            return dump_json(body);
+        };
+        // none: omits tools from prompt and suppresses any tool-call markup.
+        {
+            backend.queued_tokens.clear();
+            backend.next_tokens = make_call("I cannot call tools here.", "shell", "ls /tmp");
+            backend.generate_calls = 0;
+            HttpResp r = http_post(port, "/v1/chat/completions",
+                                   body_with(Json::str("none"), true, false));
+            CHECK(r.status == 200);
+            Json j;
+            CHECK(parse_json(r.body, j, err));
+            const Json& ch = j.find("choices")->arr[0];
+            CHECK(ch.get_string("finish_reason") == "stop");
+            const Json* msg = ch.find("message");
+            // With tool_choice="none" tool parsing is disabled entirely: the
+            // model's markup text passes through as ordinary content.
+            CHECK(msg && msg->get_string("content").rfind("I cannot call tools here.", 0) == 0);
+            CHECK(msg && msg->get_string("content").find("<tool_call>") != std::string::npos);
+            CHECK(msg && !msg->has("tool_calls"));
+            const std::string prompt = tok.decode(backend.last_prompt);
+            CHECK(prompt.find("# Tools") == std::string::npos);
+            CHECK(prompt.find("zeta_tool") == std::string::npos);
+        }
+        // invalid tool_choice values -> 400 invalid_request_error.
+        {
+            const char* bad_vals[] = {
+                "\"bogus-value\"",
+                "{\"type\":\"function\"}",
+                "{\"type\":\"weird\"}",
+                "{\"type\":\"function\",\"function\":{\"name\":\"missing\"}}",
+                "123",
+                "[\"auto\"]",
+            };
+            for (const char* bv : bad_vals) {
+                Json tc;
+                CHECK(parse_json(bv, tc, err));
+                HttpResp r = http_post(port, "/v1/chat/completions",
+                                       body_with(tc, true, false));
+                CHECK(r.status == 400);
+                Json j;
+                CHECK(parse_json(r.body, j, err));
+                const Json* e = j.find("error");
+                CHECK(e && e->is_object() &&
+                      e->get_string("type") == "invalid_request_error");
+            }
+            // required without any tools -> 400.
+            HttpResp r = http_post(port, "/v1/chat/completions",
+                                   body_with(Json::str("required"), false, false));
+            CHECK(r.status == 400);
+        }
+        // specific function: only that tool is advertised/allowed.
+        {
+            Json tcs = Json::object();
+            tcs.set("type", Json::str("function"));
+            Json fn = Json::object();
+            fn.set("name", Json::str("shell"));
+            tcs.set("function", std::move(fn));
+            backend.queued_tokens.clear();
+            backend.next_tokens = make_call("", "shell", "ls -la /tmp");
+            backend.generate_calls = 0;
+            HttpResp r = http_post(port, "/v1/chat/completions",
+                                   body_with(tcs, true, false));
+            CHECK(r.status == 200);
+            Json j;
+            CHECK(parse_json(r.body, j, err));
+            const Json& ch = j.find("choices")->arr[0];
+            CHECK(ch.get_string("finish_reason") == "tool_calls");
+            const Json* tco = ch.find("message")->find("tool_calls");
+            CHECK(tco && tco->is_array() && tco->arr.size() == 1);
+            CHECK(tco->arr[0].find("function")->get_string("name") == "shell");
+            const std::string prompt = tok.decode(backend.last_prompt);
+            CHECK(prompt.find("zeta_tool") == std::string::npos);
+            CHECK(prompt.find("shell") != std::string::npos);
+            // Emitting the other tool is rejected and retried into shell.
+            backend.queued_tokens.clear();
+            backend.queued_tokens.push_back(make_call("", "zeta_tool", "x"));
+            backend.queued_tokens.push_back(make_call("", "shell", "ls /tmp"));
+            backend.generate_calls = 0;
+            HttpResp r2 = http_post(port, "/v1/chat/completions",
+                                    body_with(tcs, true, false));
+            CHECK(r2.status == 200);
+            Json j2;
+            CHECK(parse_json(r2.body, j2, err));
+            const Json* tco2 =
+                j2.find("choices")->arr[0].find("message")->find("tool_calls");
+            CHECK(tco2 && tco2->is_array() && tco2->arr.size() == 1);
+            CHECK(tco2->arr[0].find("function")->get_string("name") == "shell");
+            CHECK(backend.generate_calls == 2);
+        }
+        // required: retries until a valid tool call is produced.
+        {
+            backend.queued_tokens.clear();
+            std::vector<uint32_t> text_only = tok.encode_segment("I will answer in text.", false);
+            text_only.push_back(248046);
+            backend.queued_tokens.push_back(text_only);
+            backend.queued_tokens.push_back(make_call("", "shell", "ls /tmp"));
+            backend.generate_calls = 0;
+            HttpResp r = http_post(port, "/v1/chat/completions",
+                                   body_with(Json::str("required"), true, false));
+            CHECK(r.status == 200);
+            Json j;
+            CHECK(parse_json(r.body, j, err));
+            const Json& ch = j.find("choices")->arr[0];
+            CHECK(ch.get_string("finish_reason") == "tool_calls");
+            const Json* tco = ch.find("message")->find("tool_calls");
+            CHECK(tco && tco->is_array() && tco->arr.size() == 1);
+            CHECK(tco->arr[0].find("function")->get_string("name") == "shell");
+            CHECK(backend.generate_calls == 2);
+        }
+        // required but model never calls a tool -> clean error, not silent text.
+        {
+            backend.queued_tokens.clear();
+            std::vector<uint32_t> text_only = tok.encode_segment("No tool call.", false);
+            text_only.push_back(248046);
+            backend.next_tokens = text_only;
+            backend.generate_calls = 0;
+            HttpResp r = http_post(port, "/v1/chat/completions",
+                                   body_with(Json::str("required"), true, false));
+            CHECK(r.status == 500);
+            Json j;
+            CHECK(parse_json(r.body, j, err));
+            const Json* e = j.find("error");
+            CHECK(e && e->is_object() && e->get_string("type") == "server_error");
+            CHECK(e->get_string("message").find("tool_choice") != std::string::npos);
+            CHECK(backend.generate_calls == 3);
+        }
+    }
+
+    // ---- vision input errors map to 400, internal failures stay 500 (Bug C) ----
+    {
+        auto vision_body = [&]() {
+            Json body = Json::object();
+            body.set("model", Json::str("qwen4-35b-a3b"));
+            Json msgs = Json::array();
+            Json u = Json::object();
+            u.set("role", Json::str("user"));
+            Json parts = Json::array();
+            Json p1 = Json::object();
+            p1.set("type", Json::str("text"));
+            p1.set("text", Json::str("What is in this image?"));
+            parts.arr.push_back(std::move(p1));
+            Json p2 = Json::object();
+            p2.set("type", Json::str("image_url"));
+            Json iu = Json::object();
+            iu.set("url", Json::str("data:image/png;base64,bm90IGFuIGltYWdl"));
+            p2.set("image_url", std::move(iu));
+            parts.arr.push_back(std::move(p2));
+            u.set("content", std::move(parts));
+            msgs.arr.push_back(std::move(u));
+            body.set("messages", std::move(msgs));
+            body.set("enable_thinking", Json::boolean(false));
+            body.set("max_tokens", Json::integer(16));
+            return dump_json(body);
+        };
+        backend.queued_tokens.clear();
+        backend.fail_generate = true;
+        backend.fail_client_error = true;
+        backend.fail_error = "vision encode: image decode failed: unknown image type";
+        HttpResp r = http_post(port, "/v1/chat/completions", vision_body());
+        CHECK(r.status == 400);
+        Json j;
+        CHECK(parse_json(r.body, j, err));
+        const Json* e = j.find("error");
+        CHECK(e && e->is_object() && e->get_string("type") == "invalid_request_error");
+        CHECK(e->get_string("message") ==
+              "vision encode: image decode failed: unknown image type");
+        // Internal backend failure stays 500 server_error.
+        backend.fail_client_error = false;
+        backend.fail_error = "vision encode: vision vram release: oom";
+        HttpResp r2 = http_post(port, "/v1/chat/completions", vision_body());
+        CHECK(r2.status == 500);
+        Json j2;
+        CHECK(parse_json(r2.body, j2, err));
+        const Json* e2 = j2.find("error");
+        CHECK(e2 && e2->is_object() && e2->get_string("type") == "server_error");
+        backend.fail_generate = false;
+        backend.fail_error = "mock generate failure";
+    }
+
+    // ---- literal tool markers in prose (Bug D) ----
+    {
+        // No tools: marker text is ordinary content and passes through intact
+        // with the full answer after it (non-stream and stream).
+        auto literal_script = [&]() {
+            std::vector<uint32_t> s;
+            auto a = tok.encode_segment("The tag ", false);
+            s.insert(s.end(), a.begin(), a.end());
+            s.push_back(248058);  // <tool_call> marker token
+            auto b = tok.encode_segment(" means a tool call. Closing tag ", false);
+            s.insert(s.end(), b.begin(), b.end());
+            s.push_back(248059);  // </tool_call> marker token
+            auto c = tok.encode_segment(" ends it. Literal <function=shell> example.", false);
+            s.insert(s.end(), c.begin(), c.end());
+            s.push_back(248046);
+            return s;
+        };
+        {
+            backend.queued_tokens.clear();
+            backend.next_tokens = literal_script();
+            const std::string body =
+                "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\","
+                "\"content\":\"Explain the tags.\"}],\"enable_thinking\":false,"
+                "\"max_tokens\":128,\"temperature\":0}";
+            HttpResp r = http_post(port, "/v1/chat/completions", body);
+            CHECK(r.status == 200);
+            Json j;
+            CHECK(parse_json(r.body, j, err));
+            const Json& ch = j.find("choices")->arr[0];
+            CHECK(ch.get_string("finish_reason") == "stop");
+            const Json* msg = ch.find("message");
+            CHECK(msg && msg->get_string("content").find("The tag <tool_call> means") !=
+                             std::string::npos);
+            CHECK(msg && msg->get_string("content").find("Closing tag </tool_call> ends it.") !=
+                             std::string::npos);
+            CHECK(msg && msg->get_string("content").find("Literal <function=shell> example.") !=
+                             std::string::npos);
+            CHECK(msg && !msg->has("tool_calls"));
+        }
+        {
+            backend.queued_tokens.clear();
+            backend.next_tokens = literal_script();
+            const std::string body =
+                "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\","
+                "\"content\":\"Explain the tags.\"}],\"enable_thinking\":false,"
+                "\"max_tokens\":128,\"temperature\":0,\"stream\":true}";
+            HttpResp r = http_post(port, "/v1/chat/completions", body);
+            CHECK(r.status == 200 && r.chunked);
+            bool saw_done = false;
+            const auto payloads = sse_json_payloads(r.body, &saw_done);
+            CHECK(saw_done);
+            std::string content, finish;
+            int tool_count = 0;
+            for (const auto& p : payloads) {
+                Json j;
+                CHECK(parse_json(p, j, err));
+                const Json* chs = j.find("choices");
+                if (!chs || !chs->is_array() || chs->arr.empty()) continue;
+                const Json& ch = chs->arr[0];
+                if (ch.has("finish_reason") && !ch.find("finish_reason")->is_null())
+                    finish = ch.get_string("finish_reason");
+                const Json* delta = ch.find("delta");
+                if (delta && delta->is_object()) {
+                    content += delta->get_string("content");
+                    const Json* tcs = delta->find("tool_calls");
+                    if (tcs && tcs->is_array()) tool_count += int(tcs->arr.size());
+                }
+            }
+            CHECK(content.find("The tag <tool_call> means") != std::string::npos);
+            CHECK(content.find("Closing tag </tool_call> ends it.") != std::string::npos);
+            CHECK(content.find("Literal <function=shell> example.") != std::string::npos);
+            CHECK(tool_count == 0);
+            CHECK(finish == "stop");
+        }
+        // Tools enabled: literal marker in prose must not swallow following
+        // normal text (at most the marker substring itself is redacted).
+        {
+            const std::string tools_json =
+                "[{\"type\":\"function\",\"function\":{\"name\":\"shell\","
+                "\"parameters\":{\"type\":\"object\"}}}]";
+            auto tools_body = [&](const char* user_text) {
+                Json body = Json::object();
+                body.set("model", Json::str("qwen4-35b-a3b"));
+                Json msgs = Json::array();
+                Json u = Json::object();
+                u.set("role", Json::str("user"));
+                u.set("content", Json::str(user_text));
+                msgs.arr.push_back(std::move(u));
+                body.set("messages", std::move(msgs));
+                Json tj;
+                CHECK(parse_json(tools_json, tj, err));
+                body.set("tools", std::move(tj));
+                body.set("enable_thinking", Json::boolean(false));
+                body.set("max_tokens", Json::integer(128));
+                body.set("temperature", Json::number(0.0));
+                return dump_json(body);
+            };
+            {
+                backend.queued_tokens.clear();
+                std::vector<uint32_t> s;
+                auto a = tok.encode_segment("The tag ", false);
+                s.insert(s.end(), a.begin(), a.end());
+                s.push_back(248058);
+                auto b = tok.encode_segment(
+                    " means a tool call in this format. Keep this text.", false);
+                s.insert(s.end(), b.begin(), b.end());
+                s.push_back(248046);
+                backend.next_tokens = s;
+                HttpResp r = http_post(port, "/v1/chat/completions",
+                                       tools_body("Explain the tag <tool_call>."));
+                CHECK(r.status == 200);
+                Json j;
+                CHECK(parse_json(r.body, j, err));
+                const Json& ch = j.find("choices")->arr[0];
+                CHECK(ch.get_string("finish_reason") == "stop");
+                const Json* msg = ch.find("message");
+                CHECK(msg && msg->get_string("content").find(
+                                 "means a tool call in this format. Keep this text.") !=
+                                 std::string::npos);
+                CHECK(msg && msg->get_string("content").find("<tool_call") == std::string::npos);
+                CHECK(msg && !msg->has("tool_calls"));
+            }
+            {
+                backend.queued_tokens.clear();
+                std::vector<uint32_t> s = tok.encode_segment(
+                    "Closing </tool_call> and opener <function=shell> keep all of this text.",
+                    false);
+                s.push_back(248046);
+                backend.next_tokens = s;
+                HttpResp r = http_post(port, "/v1/chat/completions",
+                                       tools_body("Show literal markers."));
+                CHECK(r.status == 200);
+                Json j;
+                CHECK(parse_json(r.body, j, err));
+                const Json& ch = j.find("choices")->arr[0];
+                CHECK(ch.get_string("finish_reason") == "stop");
+                const Json* msg = ch.find("message");
+                const std::string content = msg ? msg->get_string("content") : "";
+                CHECK(content.find("Closing ") != std::string::npos);
+                CHECK(content.find("and opener ") != std::string::npos);
+                CHECK(content.find("keep all of this text.") != std::string::npos);
+                CHECK(content.find("</tool_call>") == std::string::npos);
+                CHECK(content.find("<function=") == std::string::npos);
+                CHECK(msg && !msg->has("tool_calls"));
+            }
+        }
+    }
+
+    // ---- stop string filter ----
+    {
+        backend.next_tokens.clear();
+        const auto reply = tok.encode_segment("Hello STOP world", false);
+        backend.next_tokens.insert(backend.next_tokens.end(), reply.begin(), reply.end());
+        backend.next_tokens.push_back(248046);
+        const std::string body =
+            "{\"model\":\"qwen4-35b-a3b\",\"prompt\":\"x\",\"max_tokens\":16,"
+            "\"stop\":[\"STOP\"]}";
+        HttpResp r = http_post(port, "/v1/completions", body);
+        CHECK(r.status == 200);
+        Json j;
+        CHECK(parse_json(r.body, j, err));
+        CHECK(j.find("choices")->arr[0].get_string("text") == "Hello ");
+        CHECK(j.find("choices")->arr[0].get_string("finish_reason") == "stop");
+    }
+
+    server.stop();
+    srv_thread.join();
+    citrus.shutdown();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string tik_path;
+    std::string json_path;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--tiktoken" && i + 1 < argc) tik_path = argv[++i];
+        else if (a == "--tokenizer-json" && i + 1 < argc) json_path = argv[++i];
+        else {
+            std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
+            return 2;
+        }
+    }
+    if (tik_path.empty()) {
+        for (const char* cand :
+             {"bench/tiktoken.model", "../bench/tiktoken.model",
+              "models/qwen4-exl3-4.17bpw/tiktoken.model",
+              "models/gsq-rco-q3-k/tiktoken.model"}) {
+            if (file_ok(cand)) {
+                tik_path = cand;
+                break;
+            }
+        }
+    }
+    if (tik_path.empty()) {
+        std::fprintf(stderr, "tiktoken.model not found; pass --tiktoken <path>\n");
+        return 2;
+    }
+    if (json_path.empty()) {
+        const std::string sibling = tik_path.substr(0, tik_path.rfind('/') + 1) + "tokenizer.json";
+        if (file_ok(sibling)) {
+            json_path = sibling;
+        } else if (file_ok("models/qwen4-exl3-4.17bpw/tokenizer.json")) {
+            json_path = "models/qwen4-exl3-4.17bpw/tokenizer.json";
+        }
+    }
+    std::printf("test_server_host: tiktoken=%s tokenizer_json=%s\n", tik_path.c_str(),
+                json_path.empty() ? "(none)" : json_path.c_str());
+
+    test_json();
+    test_sha_and_prefix_cache();
+    test_tokenizer(tik_path, json_path);
+    {
+        Tokenizer tok;
+        std::string err;
+        CHECK(tok.load_tiktoken_model(tik_path, err));
+        test_chat_template(tok);
+        test_response_parser(tok);
+    }
+    test_http_framing();
+    test_live_server(tik_path);
+
+    if (g_failures == 0) {
+        std::printf("SERVER_HOST_TEST: PASS\n");
+        return 0;
+    }
+    std::printf("SERVER_HOST_TEST: FAIL (%d failures)\n", g_failures);
+    return 1;
+}
