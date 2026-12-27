@@ -58,7 +58,7 @@ The launcher stops any previous CitrusMaxima server listening on the selected po
 --hybrid-mode int8|direct
 --kv-mode k6v4rot|int8|q4rot|k8v4rot|...
 --expert-profile <path>     calibrated expert placement profile
---chunk 1..2048             prefill chunk size (default 1024; recommended 2048)
+--chunk N                   prefill chunk size (default 1024; recommended 2048)
 --cuda-graph                capture CUDA graphs for decode/verify
 --dynamic-hot 0|1           dynamic hot-expert promotion (0 for static/reproducible)
 --prefix-anchors N          number of host prefix anchors (default 4; 0 disables)
