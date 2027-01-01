@@ -44,6 +44,11 @@ struct EngineOptions {
     int elastic_kv = -1;      // Phase 8E O2: -1 auto (env Q4_ELASTIC_KV, default on), 0 off, 1 on
     int ppl_debug = 0;  // print per-token (pos, target, argmax, nll) for first N scored tokens
     std::string kld_ref_path;  // optional --kld-ref QKLD binary for --ppl KLD diagnostics
+    // L1: GGUF PLE n-gram shard page-policy at init: "" = default ("random";
+    // env Q4_PLE_PREFETCH overrides), "off" | "random" | "willneed" | "read"
+    // ("read" = MADV_RANDOM + background multi-threaded sequential prefault).
+    // The server backend sets "read" for startup page-cache warmth.
+    std::string ple_ngram_prefetch;
 };
 
 struct FamilyTimes {
@@ -166,6 +171,9 @@ struct SamplingParams {
     double frequency_penalty = 0.0; // subtracted per occurrence (generated tokens)
     double repetition_penalty = 1.0;  // multiplicative (prompt + generated tokens)
     int64_t seed = -1;              // >=0 deterministic seeded RNG
+    // OpenAI `ignore_eos`: treat EOS as an ordinary token and continue until
+    // max_tokens (server benchmark protocol). Default false = original stop.
+    bool ignore_eos = false;
 };
 
 struct GenResult {
@@ -213,6 +221,9 @@ struct GenResult {
     // Stochastic sampling diagnostics (0 when greedy path is used).
     double sampling_ms = 0.0;
     int64_t sampling_calls = 0;
+    // True when generation aborted early because the client disconnected or
+    // the streaming cancellation callback returned true.
+    bool cancelled = false;
 };
 
 // Phase 11 streaming callbacks for run_gen_stream.
@@ -225,6 +236,10 @@ struct GenStreamCallbacks {
     // and engine state is at a clean chunk boundary. `pos` is each entry of
     // `capture_positions`; return false to abort.
     std::function<bool(size_t pos)> on_prefill_checkpoint;
+    // Polled between prefill chunks and between decode rounds. Returning true
+    // unwinds prefill/decode promptly with GenResult::cancelled = true and
+    // err = "cancelled" without resetting KV state or invalidating anchors.
+    std::function<bool()> is_cancelled;
 };
 
 struct BenchT8Result {
@@ -256,12 +271,16 @@ public:
 
     // Phase 12C: transient elastic VRAM borrow around on-demand vision encode
     // (called only for multimodal image requests). Guarantees free VRAM >=
-    // needed_vision_bytes + 64 MiB by reclaiming grown elastic KV chunks and,
-    // if still short, yielding lendable hot-expert tail chunks (unmap +
-    // release; experts packed to the host cold pool). release_vision_vram()
-    // recreates/remaps those chunks and restores the hot slots via the O1/O2
-    // on_restore path so EXL3 returns to 220/256 hot (Q3_K 256/256 hot)
-    // before LLM prefill/decode. Zero work when free VRAM already suffices.
+    // needed_vision_bytes + 64 MiB by FIRST yielding lendable hot-expert tail
+    // chunks (unmap + release; no cold-pool writes, no KV pages touched, and
+    // no kv_reset_epoch change -> prefix anchors stay valid). Only if even
+    // yielding every lendable hot expert cannot fit the workspace does it
+    // fall back to reclaiming grown elastic KV chunks. release_vision_vram()
+    // recreates/remaps exactly the borrowed chunks and restores only the
+    // yielded hot slots via the O1/O2 on_restore path so the pre-encode hot
+    // expert composition (EXL3 220/256 load-time hot count, per-layer
+    // watermarks) returns before LLM prefill/decode. Zero work when free VRAM
+    // already suffices.
     bool ensure_vision_vram(uint64_t needed_vision_bytes, std::string& err);
     bool release_vision_vram(std::string& err);
 
@@ -287,6 +306,18 @@ public:
                         const std::vector<size_t>& capture_positions,
                         const GenStreamCallbacks& cb, GenResult& out, std::string& err,
                         const SamplingParams& sampling = SamplingParams());
+    // Phase 8V + shared decode: multimodal streaming generation using the exact
+    // same prefill tap capture, CUDA-graph + DFlash2/suffix decode loops and
+    // live on_token callbacks as run_gen_stream. `prompt` is the expanded token
+    // sequence; `mm` supplies per-slot M-RoPE triples, image embeddings and the
+    // post-prefill decode M-RoPE offset (next_text_pos - prompt.size()). Greedy
+    // output is bit-identical to the eager run_gen_mm path.
+    bool run_gen_stream_mm(const std::vector<uint32_t>& prompt,
+                           const MultimodalInput& mm, int gen_n,
+                           size_t resume_prefix_len,
+                           const std::vector<size_t>& capture_positions,
+                           const GenStreamCallbacks& cb, GenResult& out, std::string& err,
+                           const SamplingParams& sampling = SamplingParams());
     // O8 Hybrid Prefix State Anchors (SERVER_WIREUP.md section 3).
     // Exact host-resident state size for the loaded config (0 when not
     // initialized). Snapshot/restore cover all 30 GDN rec+conv FP32 states, the
@@ -316,6 +347,12 @@ public:
     bool save_expert_freq(const std::string& path, std::string& err) const;
 
 private:
+    bool run_gen_stream_core(const std::vector<uint32_t>& prompt,
+                             const MultimodalInput* mm, int gen_n,
+                             size_t resume_prefix_len,
+                             const std::vector<size_t>& capture_positions,
+                             const GenStreamCallbacks& cb, GenResult& out, std::string& err,
+                             const SamplingParams& sampling);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

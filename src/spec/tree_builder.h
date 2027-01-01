@@ -55,15 +55,27 @@ struct TreeEvictParams {
     double c_draft = 1.62;
     double c_verify[17] = {0.0, 0.0, 0.0, 0.0, 15.56, 0.0, 0.0, 0.0, 18.09};
     double c_verify_hi[17] = {0.0, 0.0, 0.0, 0.0, 17.39, 0.0, 0.0, 0.0, 21.81};
+    // P5B-3B confidence-gated branching: side candidates at a draft position
+    // are only added when p_top1 < conf_gate or the side joint probability
+    // beats the deepest greedy-chain node. max_branch_points is capped at 4
+    // by the GDN tree branch-scratch budget.
+    double conf_gate = 0.85;
+    int max_branch_points = 4;
+    // Wave 7A 1-Policy: below the 96K forced-T8 window, require the T=8
+    // candidate's predicted token/ms score to beat T=4's by at least this
+    // factor (>1.0) before paying the T=8 verify cost (suppresses marginal
+    // T=8 probes while keeping high-confidence T=8 streaks).
+    double t8_min_ratio = 1.0;
 };
 
 // Best-first Tree-DFlash2 builder.
 //   npos: selector draft positions (7 for DFlash2).
 //   cand_ids/unary: [npos][16] host arrays; h_proj: [npos][kRank].
 //   Tmax: 8 or 16 total tree nodes including the anchor root.
+//   ev: branching policy (confidence gate + branch-point cap).
 void build_dflash_tree(const DFlash2Gpu& df, uint32_t anchor, int npos, int Tmax,
                        const int32_t* cand_ids, const float* unary, const float* h_proj,
-                       TreePlan& out);
+                       const TreeEvictParams& ev, TreePlan& out);
 
 // P5K-2A EVICT tree builder: builds the full Tmax-node frontier (same shape
 // as build_dflash_tree) and emits only the best prefix of k in {4,8}

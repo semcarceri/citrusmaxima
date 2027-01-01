@@ -1908,6 +1908,167 @@ __global__ void __launch_bounds__(256) hc_combine_norm_q8_prefill_kernel(
     }
 }
 
+// L7: 4-stream fused combine+norm+quantize+inject-partial prefill kernel.
+// One block per token: loads block_out ONCE into registers (shared across all
+// 4 streams -> 4x less block_out traffic), loops streams sequentially with the
+// exact per-stream arithmetic order of hc_combine_norm_q8_prefill_kernel, and
+// emits the per-(token,stream) RMSNorm inverse scale inv_out instead of the
+// full [M][8192] fp32 xn activation. The up kernel recomputes the normalized
+// value from the already-updated res + inv_out + norm_w with identical ops,
+// eliminating the 32 KB/token xn global write (and xn read) entirely.
+// xn != nullptr is test-only emission for parity validation.
+__global__ void __launch_bounds__(256) hc_combine_norm_q8_prefill4_inv_kernel(
+    float* __restrict__ res, const float* __restrict__ block_out,
+    const float* __restrict__ prev_inj, const __half* __restrict__ norm_w,
+    float* __restrict__ xn, uint2* __restrict__ bpack, float* __restrict__ bscale,
+    float* __restrict__ inv_out, int M, int Mmax, const int8_t* __restrict__ inj_w,
+    const uint16_t* __restrict__ inj_sc, float* __restrict__ inj_part) {
+    __shared__ float sh[kWarps + 1];
+    __shared__ float s_xn[64 * 33];
+    const int t = blockIdx.x;
+    if (t >= M) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int i0 = tid * 8;
+    float bv[8];
+    if (block_out != nullptr) {
+        const size_t boff = size_t(t) * kE + i0;
+        const float4 b0 = *reinterpret_cast<const float4*>(block_out + boff);
+        const float4 b1 = *reinterpret_cast<const float4*>(block_out + boff + 4);
+        bv[0] = b0.x; bv[1] = b0.y; bv[2] = b0.z; bv[3] = b0.w;
+        bv[4] = b1.x; bv[5] = b1.y; bv[6] = b1.z; bv[7] = b1.w;
+    }
+    constexpr int kNB = kH / 32;
+    const int j = tid & 3;
+    const int grp = lane & ~3;
+    const int srcA = grp + (j >> 1);
+    const int srcB = grp + 2 + (j >> 1);
+    const int nt = t >> 3;
+    const int gtok = t & 7;
+    for (int s = 0; s < kHC; ++s) {
+        const size_t roff = size_t(t) * kH + size_t(s) * kE + i0;
+        float v[8];
+        {
+            const float4 a0 = *reinterpret_cast<const float4*>(res + roff);
+            const float4 a1 = *reinterpret_cast<const float4*>(res + roff + 4);
+            v[0] = a0.x; v[1] = a0.y; v[2] = a0.z; v[3] = a0.w;
+            v[4] = a1.x; v[5] = a1.y; v[6] = a1.z; v[7] = a1.w;
+        }
+        if (block_out != nullptr) {
+            const float p = prev_inj[size_t(t) * kHC + s];
+            v[0] = fmaf(bv[0], p, v[0]);
+            v[1] = fmaf(bv[1], p, v[1]);
+            v[2] = fmaf(bv[2], p, v[2]);
+            v[3] = fmaf(bv[3], p, v[3]);
+            v[4] = fmaf(bv[4], p, v[4]);
+            v[5] = fmaf(bv[5], p, v[5]);
+            v[6] = fmaf(bv[6], p, v[6]);
+            v[7] = fmaf(bv[7], p, v[7]);
+            *reinterpret_cast<float4*>(res + roff) = make_float4(v[0], v[1], v[2], v[3]);
+            *reinterpret_cast<float4*>(res + roff + 4) =
+                make_float4(v[4], v[5], v[6], v[7]);
+        }
+        const uint4 nw = *reinterpret_cast<const uint4*>(norm_w + size_t(s) * kE + i0);
+        float ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) ss = fmaf(v[i], v[i], ss);
+        float wsum = warp_sum(ss);
+        if (lane == 0) sh[warp] = wsum;
+        __syncthreads();
+        float total = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kWarps; ++i) total += sh[i];
+        const float inv = rsqrtf(total / float(kE) + 1e-6f);
+        if (tid == 0) inv_out[size_t(t) * kHC + s] = inv;
+        const __half2* nh = reinterpret_cast<const __half2*>(&nw);
+        float outv[8];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 f = __half22float2(nh[k]);
+            outv[2 * k] = v[2 * k] * inv * (1.0f + f.x);
+            outv[2 * k + 1] = v[2 * k + 1] * inv * (1.0f + f.y);
+        }
+        if (xn != nullptr) {
+            *reinterpret_cast<float4*>(xn + roff) =
+                make_float4(outv[0], outv[1], outv[2], outv[3]);
+            *reinterpret_cast<float4*>(xn + roff + 4) =
+                make_float4(outv[4], outv[5], outv[6], outv[7]);
+        }
+        float mx = fmaxf(fmaxf(fabsf(outv[0]), fabsf(outv[1])),
+                         fmaxf(fabsf(outv[2]), fabsf(outv[3])));
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(outv[4]), fabsf(outv[5])),
+                             fmaxf(fabsf(outv[6]), fabsf(outv[7]))));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+        const float qinv = mx > 0.0f ? 127.0f / mx : 0.0f;
+        const float sc = mx / 127.0f;
+        auto pack4 = [&](const float* w) -> uint32_t {
+            int q0 = __float2int_rn(w[0] * qinv);
+            int q1 = __float2int_rn(w[1] * qinv);
+            int q2 = __float2int_rn(w[2] * qinv);
+            int q3 = __float2int_rn(w[3] * qinv);
+            q0 = max(-127, min(127, q0));
+            q1 = max(-127, min(127, q1));
+            q2 = max(-127, min(127, q2));
+            q3 = max(-127, min(127, q3));
+            return uint32_t(uint8_t(int8_t(q0))) | (uint32_t(uint8_t(int8_t(q1))) << 8) |
+                   (uint32_t(uint8_t(int8_t(q2))) << 16) |
+                   (uint32_t(uint8_t(int8_t(q3))) << 24);
+        };
+        const uint32_t w_lo = pack4(outv);
+        const uint32_t w_hi = pack4(outv + 4);
+        const uint32_t alo = __shfl_sync(0xffffffffu, w_lo, srcA);
+        const uint32_t ahi = __shfl_sync(0xffffffffu, w_hi, srcA);
+        const uint32_t blo = __shfl_sync(0xffffffffu, w_lo, srcB);
+        const uint32_t bhi = __shfl_sync(0xffffffffu, w_hi, srcB);
+        const uint32_t qa = (j & 1) ? ahi : alo;
+        const uint32_t qb = (j & 1) ? bhi : blo;
+        const int b_glob = s * (kE / 32) + (tid >> 2);
+        bpack[(size_t(nt) * size_t(kNB) + size_t(b_glob)) * 32 + size_t(gtok * 4 + j)] =
+            make_uint2(qa, qb);
+        if (j == 0) bscale[size_t(b_glob) * size_t(Mmax) + size_t(t)] = sc;
+        if (inj_w != nullptr) {
+            const int bsh = tid >> 2;
+            const int jsh = (tid & 3) * 8;
+            float* sp = s_xn + bsh * 33 + jsh;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) sp[k] = outv[k];
+            __syncthreads();
+            const int so = tid >> 6;
+            const int blk = tid & 63;
+            const int8_t* wp = inj_w + size_t(so) * kH + size_t(s) * kE + blk * 32;
+            const uint4 r0 = *reinterpret_cast<const uint4*>(wp);
+            const uint4 r1 = *reinterpret_cast<const uint4*>(wp + 16);
+            const uint32_t words[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
+            const float* xb = s_xn + blk * 33;
+            float d = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const uint32_t u = words[k];
+                d = fmaf(xb[4 * k + 0], float(int(int8_t(u & 0xff))), d);
+                d = fmaf(xb[4 * k + 1], float(int(int8_t((u >> 8) & 0xff))), d);
+                d = fmaf(xb[4 * k + 2], float(int(int8_t((u >> 16) & 0xff))), d);
+                d = fmaf(xb[4 * k + 3], float(int(int8_t(u >> 24))), d);
+            }
+            const float scv = __half2float(__ushort_as_half(
+                inj_sc[size_t(so) * (kH / 32) + size_t(s) * (kE / 32) + blk]));
+            float vv = d * scv;
+            vv += __shfl_xor_sync(0xffffffffu, vv, 16);
+            vv += __shfl_xor_sync(0xffffffffu, vv, 8);
+            vv += __shfl_xor_sync(0xffffffffu, vv, 4);
+            vv += __shfl_xor_sync(0xffffffffu, vv, 2);
+            vv += __shfl_xor_sync(0xffffffffu, vv, 1);
+            if (lane == 0) {
+                const int wglob = 2 * s + (warp & 1);
+                inj_part[size_t(t) * (2 * kHC * 4) + size_t(wglob) * 4 + size_t(warp >> 1)] =
+                    vv;
+            }
+        }
+        if (s + 1 < kHC) __syncthreads();
+    }
+}
+
 // Phase 8D (O5): 4-stream fused combine+norm+quantize prefill kernel. One
 // block per token; loads block_out once (shared across the 4 streams) and
 // loops streams sequentially with the exact per-stream arithmetic order of
@@ -2318,7 +2479,8 @@ __global__ void __launch_bounds__(256) hc_down_reduce_q8_prefill_kernel(
 __global__ void __launch_bounds__(256, 2) hc_up_mix_prefill_kernel(
     const uint4* __restrict__ up_pack, const uint32_t* __restrict__ up_sc,
     const uint2* __restrict__ lo_pack, const float* __restrict__ lo_scale, int Mmax,
-    const float* __restrict__ xn, int M, float* __restrict__ mixed,
+    const float* __restrict__ res, const __half* __restrict__ norm_w,
+    const float* __restrict__ inv_rms, int M, float* __restrict__ mixed,
     const float* __restrict__ inj_part, float* __restrict__ inj) {
     constexpr int BM = 128;  // 4 streams x 32 columns
     constexpr int BN = 64;   // tokens per CTA
@@ -2328,6 +2490,7 @@ __global__ void __launch_bounds__(256, 2) hc_up_mix_prefill_kernel(
     // s_gate[64][132] (8448 floats) and the xn cache xc[32][257] (8224
     // floats) share the same 33792-byte buffer across a barrier.
     __shared__ __align__(16) float smem[8448];
+    __shared__ float s_inv[BN][4];
     float (*s_gate)[BM + 4] = reinterpret_cast<float (*)[BM + 4]>(smem);
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -2472,10 +2635,26 @@ __global__ void __launch_bounds__(256, 2) hc_up_mix_prefill_kernel(
             s_gate[tl + 1][r8] = acc[mt][nt][3];
         }
     }
+    if (tid < BN) {
+        const int tt = m0 + tid;
+        float4 iv = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (tt < M) iv = *reinterpret_cast<const float4*>(inv_rms + size_t(tt) * 4);
+        s_inv[tid][0] = iv.x;
+        s_inv[tid][1] = iv.y;
+        s_inv[tid][2] = iv.z;
+        s_inv[tid][3] = iv.w;
+    }
     __syncthreads();
     // Fused HC epilogue: mixed = 0.25 * sum_{s=0..3} sigmoid(gate_s) * xn_s.
+    // L7: xn_s is recomputed from the updated res + inv_rms + norm_w with the
+    // exact cnorm arithmetic order ((res * inv) * (1 + w)), eliminating the
+    // [M][8192] fp32 xn global write/read round-trip.
     const int cl = lane;
     const int ec = col0 + cl;
+    float nmul[kHC];
+#pragma unroll
+    for (int s = 0; s < kHC; ++s)
+        nmul[s] = 1.0f + __half2float(norm_w[size_t(s) * kE + ec]);
 #pragma unroll
     for (int it = 0; it < 8; ++it) {
         const int tl = warp + it * 8;
@@ -2484,10 +2663,11 @@ __global__ void __launch_bounds__(256, 2) hc_up_mix_prefill_kernel(
             float m = 0.0f;
 #pragma unroll
             for (int s = 0; s < kHC; ++s) {
-                const float x = __ldcs(xn + size_t(t) * kH + size_t(s) * kE + ec);
+                const float x = __ldcs(res + size_t(t) * kH + size_t(s) * kE + ec);
+                const float xn = (x * s_inv[tl][s]) * nmul[s];
                 const float v = s_gate[tl][s * 32 + cl];
                 const float gt = __fdividef(1.0f, 1.0f + __expf(-v));
-                m = fmaf(gt, x, m);
+                m = fmaf(gt, xn, m);
             }
             mixed[size_t(t) * kE + ec] = 0.25f * m;
         }
@@ -2619,15 +2799,17 @@ void hc_prefill_mix_combine_launch(GpuHcContext& ctx, HcPrefillContext& pc,
                                    PrefillDenseScratch& dense, float* res_io,
                                    const float* block_out, const float* prev_inj, int M,
                                    float* mixed, cudaStream_t stream) {
-    // P13K: gate_buf backs the 8-segment down partials (<= 8*M*256 floats);
-    // cnorm writes the 8 exact inject warp partials per token (32 floats) at
-    // the tail of the same call-sized region (non-overlapping).
+    // P13K/L7: gate_buf backs the 8-segment down partials (<= 8*M*256 floats),
+    // the 8 exact inject warp partials per token (32 floats), and the
+    // per-(token,stream) RMSNorm inverse scales (4 floats) at the tail of the
+    // same call-sized region (non-overlapping; 2084*M <= 8192*M floats).
     float* scratch = pc.gate_buf;
     float* inj_part = scratch + size_t(8) * size_t(M) * size_t(kR);
+    float* inv_rms = inj_part + size_t(M) * size_t(2 * kHC * 4);
     subprof_begin("p.hc.cnorm", stream);
-    hc_combine_norm_q8_prefill_kernel<<<M * kHC, 256, 0, stream>>>(
-        res_io, block_out, prev_inj, ctx.norm, pc.xn, dense.bpack, dense.bscale, M,
-        dense.max_M, ctx.inject_w, ctx.inject_sc, inj_part);
+    hc_combine_norm_q8_prefill4_inv_kernel<<<M, 256, 0, stream>>>(
+        res_io, block_out, prev_inj, ctx.norm, pc.emit_xn ? pc.xn : nullptr, dense.bpack,
+        dense.bscale, inv_rms, M, dense.max_M, ctx.inject_w, ctx.inject_sc, inj_part);
     subprof_end("p.hc.cnorm", stream);
     subprof_begin("p.hc.down", stream);
     {
@@ -2648,7 +2830,7 @@ void hc_prefill_mix_combine_launch(GpuHcContext& ctx, HcPrefillContext& pc,
         hc_up_mix_prefill_kernel<<<grid, 256, 0, stream>>>(
             reinterpret_cast<const uint4*>(ctx.up_w),
             reinterpret_cast<const uint32_t*>(ctx.up_sc), dense.bpack, dense.bscale,
-            dense.max_M, pc.xn, M, mixed,
+            dense.max_M, res_io, ctx.norm, inv_rms, M, mixed,
             ctx.inject_w != nullptr ? inj_part : nullptr,
             ctx.inject_w != nullptr ? pc.inj : nullptr);
     }

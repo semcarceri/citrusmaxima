@@ -1,169 +1,137 @@
 # Quality Validation
 
-CitrusMaxima treats quality as a release gate alongside speed: exact token/PPL locks, deterministic replay, long-context retrieval, coding tasks, multimodal parity, and sustained thermal/VRAM stability are all checked on the reference build.
+CitrusMaxima treats quality as a release gate alongside speed. The final locked v1.0 builds (Wave 6B + Wave 7A + Wave 7B) were validated with exact PPL locks, deterministic greedy replay, long-context NIAH retrieval, self-tests and a zero-spill kernel audit. This page records the **final locked release gates** and the regression contract that every future change must keep green.
 
-## Reference environment
+## Reference environment and final locked builds
 
 | Item | Value |
 |---|---|
-| Host CPU | Intel Xeon W-11955M (8C/16T, AVX-512 VNNI), CPU turbo off (`no_turbo=1`) |
+| Host CPU / RAM | Intel Xeon W-11955M (8C/16T, AVX-512 VNNI), 128 GB DDR4-3200 |
 | GPU | NVIDIA RTX A5000 Laptop GPU, 16 GB, `sm_86`, 48 SMs |
-| Build | `citrus_cli` / `citrus_server`, 0 bytes ptxas spill stores/loads |
-| Sampling | greedy (`temperature=0`) unless noted; `dynamic-hot 0`; `k6v4rot` KV; `int8` hybrid; chunk 2048; expert profile enabled |
-| Reference quant | GGUF GSQ-RCO Q3_K (16,614,736,160 B main shard + shared Q8_0 n-gram/PLE shard) |
+| Measurement profile | Paired thermal-locked profile: GPU 1,335 MHz / 115 W, CPU 64% (RAPL 45/65 W), `no_turbo=0` — see [BENCHMARKS_METHODOLOGY.md](BENCHMARKS_METHODOLOGY.md) |
+| Qwen4 Q3_K build | Wave 7A clean build: `build/citrus_server` sha256 `0797523eea87470f…`, `citrus_cli` sha256 `d638c1c9db723aed…` |
+| Qwen4 EXL3 build | Wave 7B clean build: `citrus_server` sha256 `6255cad0409e51b0…`, `citrus_cli` `21d8da067535a0f2…`, `citrus_gguf_test` `8837da85cde2f9bb…`, `citrus_qsa_g1_test` `9a8c12f03db97b4e…`, `citrus_server_host_test` `f7ce5c8bde88bf17…` |
+| Mistral 5 build | Wave 6B: `build_m5/citrus_m5_server` sha256 `9b3c6cd7e4343a23458b75da59f0dbcea0b6f8a99ef30e34412496c46cef2dc5`, `citrus_m5` `edcfd5e199fa366ec452aebbd5fa5a857ec9ab4382c304d9db49245cd7336d82`, `m5_prefill_bench` `07fae7388104bc243e5d3080d79c61829b0c4c73758c527cb1fa398b47589ad6`, `citrus_m5_sampler_test` `e38ab780e82cd70c2d1171f32eaadade62fa109fc1e6287d87c6fb0dfbac4082` |
+| Reference flags | Qwen4: `--hybrid-mode int8 --kv-mode k6v4rot --chunk 2048 --cuda-graph --dynamic-hot 0 --expert-profile configs/expert_freq_balanced.bin --drafter dflash2+suffix`. Mistral 5: `--kv-mode k8v4rot --drafter mtp --draft-tokens 3 --draft-p-min 0.5`, int8 host-down sidecar. |
 
-## 1. Multi-context eval PPL and KLD
+## 1. Final locked release gates
 
-Matched-span PPL over `eval_corpus` (16,718 tokens; 8 chunks × 2048-token window, stride 1024 → **8,192 scored tokens**).
+### 1.1 Qwen4-35B-A3B (Wave 7A Q3_K / Wave 7B EXL3)
 
-Reference: BF16-KV top-64 QKLD reference (mean PPL **2.908535**, mean NLL 1.067650) from ExLlamaV3 4.17bpw weights + unquantized fp16 KV.
+Matched-slice WikiText-2 PPL: 8 chunks × 2048-token window, stride 1024 → **8,192 scored tokens**, greedy (`temperature=0`), `dynamic-hot 0`, `k6v4rot`, chunk 2048, expert profile.
 
-| Context | Elastic KV | PPL | Mean NLL | Hot experts | MoE hot routes | Mean KLD | p95 KLD | p99 KLD | Top-1 match |
-|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 8,192 | off | **2.91107904** | 1.06852382 | 256/256 | 100.00% (5,240,320/5,240,320) | 0.057045 | 0.238050 | 0.543405 | 90.3442% |
-| 65,536 | on (init=16384) | **2.91107904** | 1.06852382 | 256/256 | 100.00% | 0.057045 | 0.238050 | 0.543405 | 90.3442% |
-| 131,072 | on (init=16384) | **2.91107904** | 1.06852382 | 256/256 | 100.00% | 0.057045 | 0.238050 | 0.543405 | 90.3442% |
-| 262,144 | on (init=16384) | **2.91107904** | 1.06852382 | 256/256 | 100.00% | 0.057045 | 0.238050 | 0.543405 | 90.3442% |
+| Gate | Qwen4 Q3_K | Qwen4 EXL3 4.17bpw | Requirement |
+|---|---:|---:|---|
+| WikiText-2 matched-slice PPL | **2.90975489** | **2.91097674** | Q3_K ≤ 2.9112 · EXL3 ≤ 2.9196 |
+| Mean NLL | 1.06806885 | 1.06848867 | — |
+| `det_2x` | **True** (essay128, code256, 64K) | **True** (essay128, 32K, 64K) | True on every probed task |
+| Golden greedy token SHA | essay128 `307140f1c4212912`; code256 `b01f68a94156a24d`; 64K `aaba81c399f9313b` | essay128 `2750866aedb9ffff`; 32K `3fd40e41254f98d4`; 64K `a678878528373dbd` | Exact repeat match |
+| ptxas spills (stores / loads) | **0 B / 0 B** | **0 B / 0 B** | 0 bytes |
+| Status | **PASS** | **PASS** | |
 
-- PPL is identical to 8 decimals at 8K, 64K, 128K and 256K (`Δ = -0.00002096` vs. the 2.9111 gate).
-- Against the BF16-KV reference, ΔPPL is +0.002544 (+0.087%).
-- 256/256 hot experts with 0 cold routes at every context; Elastic KV starts at 16,384 mapped tokens and grows on demand.
+- **Q3_K Wave 7A** added the deterministic T=8 score-margin policy below 96K (`t8_margin=1.16`, `min_ctx=8192`); PPL and token hashes are bit-identical to the prior locked build, 64K decode gained +1.30%, and 256K prefill improved to 2,494.9 tok/s with 0 spills.
+- **EXL3 Wave 7B** added Elastic KV cursor reset for determinism, PLE n-gram mlock, cold-expert batch 32, FP16 `x_host` / FP16 cold partials (decode FP16 partials for P ≥ 8192), blocking-sync prefill waits, and GGUF-scoped T=8 margin. PPL 2.91097674 PASS; `det_2x=True` at essay128/32K/64K; 0 spills.
 
-### EXL3 4.17bpw eval PPL reference
+### 1.2 Mistral 5 Nano (Wave 6B)
 
-| Context | EXL3 PPL | Notes |
-|---:|---:|---|
-| 8,192 | 2.90470696 | hot=223 |
-| 65,536 | 2.90558549 | hot=216 flat-KV reference configuration |
-| 131,072 | 2.90698355 | hot=207 flat-KV reference configuration |
+| Gate | Measured | Requirement | Status |
+|---|---:|---|---|
+| IQ3_S WikiText-2 PPL (32×2048) | **6.0463524317** | ≤ 6.050 | PASS |
+| IQ3_S eval7 PPL | **2.8325186403** | exact 2.8325186403 | PASS |
+| IQ3_XXS WikiText-2 PPL (32×2048) | **6.0805354221** | ≤ 6.0806 | PASS |
+| NIAH `k8v4rot` (4K/64K/128K × depths 10/50/90%) | **9/9 PASS** | 9/9 | PASS |
+| `m5_prefill_bench --selftest` | 15 checks, 0 failures | PASS | PASS |
+| `citrus_m5_sampler_test` | failures = 0 | PASS | PASS |
+| ptxas spills (Wave 6B builds) | 0 nonzero spill records | 0 B | PASS |
 
-EXL3 PPL is sensitive to the hot-expert boundary, so comparisons must use matched hot sets/planner configurations.
+- PPL/eval7 are bit-exact to the preceding locked Mistral 5 build (CLI uses library `M5PF_CPU_SAFETY=0.75`; the server sets `M5PF_CPU_SAFETY=1.15` for speed and quality gates are measured on the CLI path).
+- `IQ3_S` PPL 6.046352 sits **0.0036 below** the 6.050 gate — a thin margin that must be re-checked after any kernel, KV or sampler change.
+- `k8v4rot` (the Wave 6B default KV mode) is a compressed KV layout: greedy tokens can drift relative to an fp16-KV run (top-1 matches, logits `max_abs 0.308`; bit-exactness vs fp16 is **not** claimed). Greedy token parity is guaranteed for a fixed KV mode/config.
 
-## 2. Public WikiText-2 PPL
+## 2. Determinism, greedy parity and speculative invariance
 
-Matched 32-chunk slice (32 × 2048, stride 1024 → 32,768 scored tokens) and full test split (153,600 scored tokens).
+Final locked gates:
 
-| Model / config | 32-chunk PPL | Full 153.6K PPL | Mean NLL (full) |
-|---|---:|---:|---:|
-| **CitrusMaxima GSQ-RCO Q3_K** (8K and 128K identical) | **6.55007** | **6.28170** | 1.837640 |
-| CitrusMaxima EXL3 4.17bpw | 6.50523 (8K) / 6.50360 (128K) | 6.26010 (8K) / 6.25436 (128K) | — |
-| ExLlamaV3 4.17bpw fp16-KV reference | 6.50468 | — | — |
-| Stock Seppia v0.8.5 Q3_K | 6.50507 | — | — |
-| Stock Seppia v0.8.5 UD-Q4_K_XL | 6.47514 | — | — |
-| llama.cpp v1.2.0 Q3_K (supplemental) | 6.50050 | — | — |
+- **Greedy determinism:** `det_2x=True` on every probed task for Q3_K (essay128, code256, 64K), EXL3 (essay128, 32K, 64K) and the Mistral 5 quality suite (PPL/eval7/NIAH exact).
+- **Lossless speculation:** DFlash2, MTP and suffix drafting use exact greedy argmax or exact stochastic rejection sampling; deterministic text probes must match non-speculative output bit-for-bit. Speculative rows in [BENCHMARKS.md](BENCHMARKS.md) are never folded into plain rows without a label.
+- **Golden hashes:** `det_2x` repeats must produce identical token SHA-256 for the probed tasks (Q3_K essay128 `307140f1c4212912`, code256 `b01f68a94156a24d`, 64K `aaba81c399f9313b`; EXL3 essay128 `2750866aedb9ffff`, 32K `3fd40e41254f98d4`, 64K `a678878528373dbd`).
 
-- Q3_K 32-chunk PPL is +0.045 above EXL3 / ~6.50 cluster (+0.70%) on this public slice.
-- On the matched `eval_corpus`, Q3_K measures 2.911079 vs. stock Seppia 2.925468. The difference is weight/quantization-path specific; chunk-512 vs. chunk-2048 diagnostics showed 0.0 delta.
-- Q3_K full-split PPL is 6.28170 at both 8K and 128K context.
+Regression invariants that must stay green on any change (run on an idle GPU when the relevant path changes; see [BUILDING.md](BUILDING.md) and [AGENTS.md](../AGENTS.md)):
 
-## 3. Multi-needle NIAH (8K–240K, single model load)
+- **Deterministic greedy parity** (`temperature: 0`): cold vs warm/prefix-restored requests produce bit-identical completions.
+- **Prefix anchors and M5 session snapshots:** restore produces bit-identical completions vs a cold prefill.
+- **Server vs CLI:** deterministic server output matches the CLI engine output.
+- **Vision:** encoder parity checks pass; repeated images hit the vision cache with identical tokens; multimodal prefix reuse is exact.
+- **Sampling determinism:** fixed seed / greedy behavior is reproducible.
 
-15 deterministic probes: lengths 8,192 / 32,768 / 65,536 / 120,000 / 240,000 tokens × depths 10% / 50% / 90%. Haystack is contiguous WikiText-2 tokens; the needle is inserted at the target token index; output is checked for the exact 7-digit passkey.
+## 3. Behavioral quality contracts
 
-| Context | Passed | Mean prompt tokens | Mean prefill tok/s | Mean decode tok/s |
-|---:|---:|---:|---:|---:|
-| 8,192 | **3/3** | 8,192 | 1,857.3 | 191.4 |
-| 32,768 | **3/3** | 32,768 | 1,818.3 | 115.1 |
-| 65,536 | **3/3** | 65,536 | 1,795.3 | 119.0 |
-| 120,000 | **3/3** | 120,000 | 1,763.3 | 114.4 |
-| 240,000 | **3/3** | 240,000 | 1,605.3 | 100.5 |
-| **Total** | **15/15 (100%)** | exact prompt lengths | — | — |
+These capabilities are part of the v1.0 contract and have dedicated test binaries in [BUILDING.md](BUILDING.md). Any change touching their paths must re-run the corresponding checks:
 
-Elastic KV during the single-load run:
+- **Long-context retrieval (NIAH):** deterministic multi-needle probes at 4K, 64K and 128K contexts × 10% / 50% / 90% depths under `k8v4rot` pass **9/9** on the final M5 build. Qwen4 retrieval and 256K long-context behavior are exercised by the CLI `ctx*K` tasks and the NIAH regression suite.
+- **Multimodal vision:** Qwen4 BF16 `mmproj` and native EXL3 `model.visual.*`; Mistral 5 Pixtral Q8_0 (or BF16) `mmproj`. Vision weights load lazily, temporary CUDA working memory is released after encoding, and a RAM-only content-hash embedding cache (16 entries / 256 MiB) reuses identical images. Remote `http(s)` image URLs are rejected (HTTP 400).
+- **Prefix anchors / session snapshots:** Qwen4 host anchors (`--prefix-anchors`, default 8, stride 2048) and Mistral 5 prompt-end/periodic anchors + bounded host snapshot ring (default 8 slots / 10 GiB). Multimodal prompts participate without cross-image collisions (Mistral 5 uses content-hash synthetic image span ids).
+- **Cancellation:** client disconnects stop queued/prefill/decode work promptly; partial results are not published as reusable anchors (Mistral 5 reports `finish_reason: "cancelled"`; Qwen4 records `status: "cancelled"` in `/stats`).
+- **Sampling / rejection:** `citrus_m5_sampler_test` passes with 0 failures; Qwen4 exact sampling is covered by server/CLI deterministic probes.
 
-- Max mapped tokens: **238,592**; max KV chunks: 820/880
-- Grow events: 44; reclaim events: 11; lazy cold activations: 1
-- Reclaim after 240K growth: mapped tokens returned to **16,384**, free VRAM restored to 1,202.1 MiB
-- Zero OOM/CUDA errors; GPU VRAM returned to baseline after exit
+## 4. Zero-spill audit and build gates
 
-## 4. HumanEval (full 164 tasks)
+- **Hard rule:** every CUDA kernel compiled with `-Xptxas=-O3,-v` must report **0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads**. Do not hide spills by removing `-v` or lowering optimization flags.
+- **Wave 7A audit (`build_clean_w7a.log`):** 3,631 entry-kernel records and 3,691 ptxas property records; **0 records with non-zero spill stores/loads** (255 pre-existing non-zero stack-frame records contain local arrays with 0 spill bytes).
+- **Wave 7B audit (`build_clean_w7b.log`, 157 targets):** 8,716 kernel compile entries and 8,776 ptxas function-property records (2,158 unique symbols); **0 records with non-zero spill stores or spill loads**; 65 unique pre-existing non-zero stack-frame functions, identical set to Wave 7A (0 new).
+- **Wave 6B audit:** builds 16/21 produced 1,333 and 2,201 ptxas records with **0 bad records**; subsequent builds were C++-only (0 CUDA recompiles).
+- **Unit/integration tests on final builds:** `citrus_server_host_test --tiktoken bench/tiktoken.model` PASS; `citrus_qsa_g1_test` PASS (0 failures); `citrus_gguf_test` PASS; `m5_prefill_bench --selftest` 15/15 PASS; `citrus_m5_sampler_test` failures=0.
+- **CPU portability:** host code compiles with AVX2 + FMA + F16C baseline; AVX-512 kernels are confined to runtime-dispatched regions (`Q4_CPU_ISA=auto|avx512|avx2|scalar`). Parity checks live in `citrus_portability_test`.
 
-Single model load, batch generation, greedy decoding, deterministic fenced-code extraction, isolated subprocess tests (5 s timeout, 2 GiB address-space limit).
+## 5. Known limitations and open checks
 
-| Metric | GSQ-RCO Q3_K | EXL3 4.17bpw | Δ |
-|---|---:|---:|---:|
-| **pass@1** | **152/164 = 92.68%** | 149/164 = 90.85% | +3 tasks (+1.83 pp) |
-| Mean decode tok/s | **386.86** | 329.33 | +57.53 (1.175×) |
-| Token-weighted decode tok/s | 389.59 | 326.52 | +63.07 |
-| Mean prefill tok/s | 1,136.50 | 1,161.07 | −24.57 |
-| Mean generated tokens | 200.76 | 201.34 | −0.58 |
-| Batch CLI wall time | 118.71 s | 154.74 s | −36.03 s |
+- **Thin Mistral 5 IQ3_S PPL margin:** 6.0463524317 vs the 6.050 gate (margin 0.0036). Re-check after any M5 kernel/KV/sampler change.
+- **`k8v4rot` vs fp16:** compressed KV rows can change greedy tokens relative to an fp16-KV run (top-1 same, logits `max_abs 0.308`); determinism is guaranteed within the same KV configuration.
+- **IQ3_XXS decode is not uniformly faster than IQ3_S:** final locked measurements show XXS faster at 1K (91.1 vs 84.9), 4K (80.6 vs 76.8), 8K (76.8 vs 72.5), 32K (75.2 vs 74.2) and 64K (73.6 vs 72.2), but slower at 16K (70.3 vs 82.6), 128K (67.1 vs 70.4) and 200K (63.2 vs 67.8) because its MXFP4-MTP draft acceptance is lower at long context. Lowering `--draft-p-min` is not a win (measured ~0.54 acceptance and 64.4 tok/s at 128K in Wave 6B diagnostics); better XXS acceptance or quant-specific decode kernels remain open work.
+- **Thermal margin at long context:** 256K Q3_K and 128K/200K long prefills reach 87 °C CPU peak under the locked 64% profile (88 °C target, 91 °C abort). NInfer-all 128K reached 90 °C in the reference comparison. Schedule long-context sweeps in a cool window and monitor temperatures.
+- **EXL3 16K decode trajectory:** final EXL3 16K decode is 137.7 tok/s vs 139.1 in the pre-Wave-7B build (−1.0%) due to a prefill-numerics trajectory shift; FP16 decode partials are +3.3% faster than FP32 on the same build (16K A/B 137.74 vs 133.36 tok/s), so this trade-off is kept.
+- **Q3_K vs EXL3 quality:** on the matched WikiText-2 slice, Q3_K measures 2.90975489 and EXL3 2.91097674 — both pass their gates; no claim is made that either checkpoint is universally more accurate.
+- **Scope of final release gates:** the final v1.0 locked gates cover PPL, determinism, NIAH, self-tests, unit tests and zero spills. Vision parity, anchor/snapshot restore parity, server-vs-CLI deterministic parity and long-duration soak remain mandatory regression gates when their paths change; older milestone numbers are not carried into this release table. Re-run the commands in [BUILDING.md](BUILDING.md) for your checkout before making new claims.
+- **Hardware coverage:** verification is on RTX A5000 Laptop 16 GB (`sm_86`). Hopper/Blackwell are untested; 8–12 GB GPUs and 24 GB+ cards are not separately quality-gated in v1.0.
 
-HumanEval used DFlash2+suffix speculative decoding (`reasoning_effort=off`, `max_tokens=512`).
+## 6. Reproducing the gates
 
-## 5. Speculative invariance, determinism and cross-context stability
+Run from the repository root on an idle GPU (paths are placeholders for your downloaded files).
 
-| Run | Context | Gen | `det_2x` | Decode tok/s | Prefill tok/s | Token SHA-256 |
-|---|---:|---:|---|---:|---:|---|
-| essay128, dflash2 | 8,192 | 128 | True | 135.32 | 678.2 | `7417bc04…d729834` |
-| essay128, dflash2+suffix | 8,192 | 128 | True | 135.34 | 677.9 | `7417bc04…d729834` |
-| code256, dflash2 | 8,192 | 256 | True | 216.54 | 690.5 | `4fff987d…50fd9f2` |
-| code256, dflash2+suffix | 8,192 | 256 | True | 216.53 | 690.2 | `4fff987d…50fd9f2` |
-| code256, 128K context | 131,072 | 256 | True | 216.59 | 691.4 | `4fff987d…50fd9f2` |
-| code256, 256K context | 262,144 | 256 | True | 216.20 | 690.6 | `4fff987d…50fd9f2` |
+```bash
+# Qwen4 matched-slice PPL (8 x 2048, stride 1024 -> 8,192 scored tokens)
+./build/citrus_cli \
+  --model models/gsq-rco-q3-k/Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf \
+  --tokens-file <eval_tokens.u32> --ppl \
+  --window 2048 --stride 1024 --chunks 8 \
+  --hybrid-mode int8 --kv-mode k6v4rot --chunk 2048 --cuda-graph \
+  --expert-profile configs/expert_freq_balanced.bin \
+  --dynamic-hot 0 --max-seq-len 8192 --json ppl_q3k.json
 
-- `dflash2` and `dflash2+suffix` produce bit-identical tokens.
-- `det_2x=true` across repeated runs.
-- `code256` token SHA is identical at 8K, 128K and 256K context.
+# Same command with --model models/qwen4-exl3-4.17bpw for the EXL3 gate
 
-## 6. Vision quality
+# Qwen4 deterministic repeat (det_2x) probe
+./build/citrus_cli \
+  --model models/gsq-rco-q3-k/Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf \
+  --ids <prompt_token_ids> --gen 128 --repeats 2 \
+  --hybrid-mode int8 --kv-mode k6v4rot --chunk 2048 --cuda-graph \
+  --expert-profile configs/expert_freq_balanced.bin --dynamic-hot 0 \
+  --max-seq-len 8192 --json det_q3k.json
 
-Vision stack: GGUF BF16 `mmproj` (M-RoPE, 32-px resize) and EXL3 6-bit `model.visual.*`. Feature parity is measured against reference feature dumps on chart and diagram images; live QA checks exact chart numbers.
+# Mistral 5 WikiText-2 NLL gate (32 x 2048)
+./build/citrus_m5 \
+  --model models/nemochonk-iq3s/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
+  --nll-tokens-file <wikitext2_tokens.u32> \
+  --nll-window 2048 --nll-stride 1024 --nll-chunks 32 \
+  --kv-mode k8v4rot --nll-out nll_iq3s.json
 
-| Case | cos | relL2 | max_abs | det_2x | VRAM leak | Warm ms | Result |
-|---|---:|---:|---:|---|---:|---:|---|
-| gguf_chart | 1.000000000 | 4.10182e-06 | 6.10203e-06 | True | 0 B | 413.3 | PASS |
-| gguf_diagram | 1.000000000 | 6.98550e-06 | 1.51917e-05 | True | 0 B | 562.2 | PASS |
-| exl3_chart | 1.000000000 | 5.26571e-06 | 1.09971e-05 | True | 0 B | 549.9 | PASS |
-| exl3_diagram | 1.000000000 | 8.04723e-06 | 1.58697e-05 | True | 0 B | 709.4 | PASS |
+# Host-only and self-test gates
+./build/citrus_server_host_test --tiktoken bench/tiktoken.model
+./build/citrus_m5_sampler_test
+./build/citrus_qsa_g1_test
+./build/m5_prefill_bench \
+  --model models/nemochonk-iq3s/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
+  --selftest
+```
 
-- All four cases: `cos = 1.000000000`, `relL2 = 4.10e-6…8.05e-6`, `det_2x=true`, **0 B VRAM leak**.
-- Live chart Q&A returns the exact numbers **42 / 7 / 9** for both Q3_K + mmproj and EXL3 + `model.visual.*`.
-- High-resolution `2560×1462` and `4K` screenshots are supported through transient VRAM borrowing (`vision-yield` / `vision-restore`) with 0 B leak.
-
-## 7. 10-minute continuous soak
-
-23 iterations / 627.0 s / 99.9% decode duty; each iteration loads the model once and runs one batch of essay (512), code (2048), edit (1024) and agent_short (779) with the reference flags and speculative decoding.
-
-| Metric | Measured |
-|---|---|
-| Iterations / wall / duty | 23 / 627.0 s / 99.9% |
-| Crashes / nonzero exits | 0 |
-| GPU temp min / mean / max | 55.0 / 69.6 / **73.0 °C** |
-| GPU power min / mean / max | 28.9 / 91.2 / 112.9 W |
-| SM clock min / mean / max | 1335 / 1335 / 1335 MHz |
-| GPU utilization mean / max | 90.2% / 100.0% |
-| VRAM used baseline → final | 15 → 15 MiB (**Δ +0 MiB**) |
-| `free_after_init` min / max | 1398.1 / 1398.1 MiB |
-| Unique token SHA per workload | 1 each (23/23 baseline-equal) |
-| Aggregate decode drift | **−0.03%** (first 3 vs. last 3 iterations) |
-| Result | **PASS** |
-
-Per-workload mean decode throughput during soak:
-
-| Workload | Decode tok/s (min–max) | Drift |
-|---|---:|---:|
-| essay | 130.5 (130.4–130.6) | −0.01% |
-| code | 251.0 (250.7–251.1) | −0.02% |
-| edit | 360.3 (359.7–360.5) | −0.09% |
-| agent_short | 186.7 (186.4–186.8) | −0.02% |
-
-## 8. Build and unit gates
-
-- **0 bytes of spill stores/loads** across all ptxas-reported CUDA functions on the reference `sm_86` build.
-- No stray AVX-512 instructions outside runtime-dispatched host regions; AVX-512 VNNI / AVX2 / scalar parity checks pass.
-- Unit and integration binaries in the repository:
-  - `citrus_elastic_kv_test` (Elastic KV / VMM behavior)
-  - `citrus_portability_test` (CPU dispatch and digest parity)
-  - `citrus_server_host_test` (HTTP framing, tokenizer, chat template, tools, streaming)
-  - `citrus_gguf_test` (GGUF loader/dequant/parity; requires downloaded GGUF + EXL3 models)
-  - `citrus_p2a_test` (kernel/dense/MoE unit checks; requires EXL3 model)
-  - `citrus_vision_test` (vision parity; requires mmproj or EXL3 visual weights)
-  - `citrus_p5e1a_test`, `citrus_p5e1b_test` (MTP/EXL3 schema checks; require EXL3 model)
-
-## 9. Limitations and open checks
-
-- **EXL3 drift:** a separate public-benchmark A-B-A drift check on EXL3 `tg512@8K` measured −4.09% repeat drift (outside the ±3% gate), while the 8-minute EXL3 soak showed +0.39% drift. See [BENCHMARKS.md](BENCHMARKS.md).
-- **Q3_K WikiText-2 PPL:** 6.55007 vs. ~6.50–6.51 cluster; reported verbatim above.
-- **EXL3 hot-expert sensitivity:** PPL and outputs can shift at hot-expert boundaries; keep the planner profile consistent when comparing runs.
-- **Coverage:** the listed checks are from the reference Qwen4-35B-A3B release. Broader third-party model/quantization coverage is on the roadmap.
+Expected final-locked values: Q3_K PPL `2.90975489` (`det_2x=True`), EXL3 PPL `2.91097674` (`det_2x=True`), IQ3_S PPL `6.0463524317`, IQ3_XXS PPL `6.0805354221`, M5 selftest 15 checks/0 failures, sampler `failures=0`, M5 NIAH `9/9`, 0 ptxas spill bytes.

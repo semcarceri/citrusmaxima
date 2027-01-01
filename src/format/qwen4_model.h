@@ -270,6 +270,26 @@ bool load_qwen4_schema(const std::string& model_dir, Qwen4Model& out, std::strin
 // Alias kept for callers that want an explicit open-by-path entry point.
 bool open_qwen4_model(const std::string& path, Qwen4Model& out, std::string& err);
 
+// W5A: EXL3 PLE n-gram shard mapping helpers (safetensors mmap). Mirrors the
+// GGUF L1 page-policy / background prefault path: MADV_RANDOM avoids
+// multi-MiB readahead on the random n-gram row table; prefetch warms the OS
+// page cache and process page tables before the first request.
+struct NgramPrefetchResult {
+    bool ok = false;
+    bool skipped = false;
+    size_t bytes = 0;
+    size_t resident_bytes = 0;
+    double resident_frac = 0.0;
+    std::string err;
+};
+bool advise_qwen4_ngram_mapping(const Qwen4Model& model, bool willneed);
+NgramPrefetchResult prefetch_qwen4_ngram(const Qwen4Model& model, int nthreads,
+                                         size_t chunk_bytes, bool skip_if_resident);
+// Wave 7B: pin the n-gram shard span in host RAM (mlock) so randomly accessed
+// rows never pay page-cache reclaim/page faults at long-context decode.
+bool lock_qwen4_ngram_mapping(const Qwen4Model& model, size_t& locked_bytes,
+                              std::string& err);
+
 // ---- Phase 5E: native MTP sidecar (mtp4.safetensors, 3,131 tensors) ----
 struct MtpLayerHost {
     QsaLayerHost qsa;

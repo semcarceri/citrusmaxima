@@ -6,6 +6,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
+# Deterministic M5 server test hook is a regression-test-only facility and is
+# compiled out of release builds unless explicitly requested.
+option(CITRUS_ENABLE_TEST_HOOKS "Compile the M5 server deterministic test hook (M5_SERVER_ENABLE_TEST_HOOK)" OFF)
+
 # Phase 8F: configurable multi-arch CUDA fatbin. Default "86" keeps fast dev
 # builds; pass -DCITRUS_CUDA_ARCHS="80;86;89;90;120" for a consumer-GPU fatbin.
 set(CITRUS_CUDA_ARCHS "86" CACHE STRING "CUDA fatbin architectures (semicolon-separated, e.g. 80;86;89;90;120)")
@@ -31,6 +35,7 @@ set(CITRUS_HOST_SOURCES
   src/vision/vision_model.cpp
   src/vision/multimodal.cpp
   src/format/gguf_loader.cpp
+  src/m5/m5_quant.cpp
   src/format/safetensors.cpp
   src/format/model.cpp
   src/format/qwen4_model.cpp
@@ -192,6 +197,22 @@ target_compile_options(citrus_gguf_test PRIVATE
 target_link_libraries(citrus_gguf_test PRIVATE citrus_host CUDA::cudart CUDA::cuda_driver Threads::Threads)
 target_link_options(citrus_gguf_test PRIVATE -pthread)
 
+# ---- G1: QSA linear pool-score / select bitwise exactness (legacy vs multi-CTA) ----
+add_executable(citrus_qsa_g1_test
+  bench/test_qsa_g1.cu
+  src/kernels/cuda/qsa.cu
+  src/kernels/cuda/dense_ops.cu
+)
+set_target_properties(citrus_qsa_g1_test PROPERTIES CUDA_ARCHITECTURES "${CITRUS_CUDA_ARCHS}")
+target_include_directories(citrus_qsa_g1_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(citrus_qsa_g1_test PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Xptxas=-O3,-v --expt-relaxed-constexpr
+    -Xcompiler=-O3,-mavx2,-mfma,-mf16c,-fno-math-errno,-pthread>
+  $<$<COMPILE_LANGUAGE:CXX>:${CITRUS_HOST_CPU_FLAGS}>
+)
+target_link_libraries(citrus_qsa_g1_test PRIVATE CUDA::cudart CUDA::cuda_driver Threads::Threads)
+target_link_options(citrus_qsa_g1_test PRIVATE -pthread)
+
 # ---- Phase 8F: runtime CPUID dispatch + multi-arch portability parity test ----
 add_executable(citrus_portability_test bench/test_portability.cpp src/kernels/cuda/dense_ops.cu)
 set_target_properties(citrus_portability_test PROPERTIES CUDA_ARCHITECTURES "${CITRUS_CUDA_ARCHS}")
@@ -251,3 +272,129 @@ target_include_directories(citrus_server_host_test PRIVATE ${CMAKE_CURRENT_SOURC
 target_compile_options(citrus_server_host_test PRIVATE ${CITRUS_HOST_CPU_FLAGS})
 target_link_libraries(citrus_server_host_test PRIVATE Threads::Threads)
 target_link_options(citrus_server_host_test PRIVATE -pthread)
+
+# ---- Mistral 5 Nano (NemoChonk 95B-A7B) CUDA engine + CLI + self-tests ----
+add_executable(citrus_m5
+  src/m5/m5_gpu.cu
+  src/m5/m5_mtp.cu
+  src/m5/m5_prefill.cu
+  src/m5/m5_kv_vmm.cpp
+  src/m5/m5_cli_gpu.cpp
+  src/m5/m5_host_avx512.cpp
+  src/m5/m5_host_down_portable.cpp
+  src/m5/m5_quant.cpp
+  src/m5/m5_model.cpp
+  src/m5/m5_cpu.cpp
+  src/format/gguf_loader.cpp
+)
+set_source_files_properties(src/m5/m5_host_avx512.cpp PROPERTIES COMPILE_OPTIONS
+  "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vbmi;-mf16c;-mfma")
+set_target_properties(citrus_m5 PROPERTIES CUDA_ARCHITECTURES "${CITRUS_CUDA_ARCHS}")
+target_include_directories(citrus_m5 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CUDAToolkit_INCLUDE_DIRS})
+target_compile_options(citrus_m5 PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Xptxas=-O3,-v --expt-relaxed-constexpr
+    -Xcompiler=-O3,-mavx2,-mfma,-mf16c,-fno-math-errno,-pthread>
+  $<$<COMPILE_LANGUAGE:CXX>:-O3 -mavx2 -mfma -mf16c -fno-math-errno -pthread -fopenmp>
+)
+target_link_libraries(citrus_m5 PRIVATE CUDA::cudart CUDA::cuda_driver Threads::Threads)
+target_link_options(citrus_m5 PRIVATE -pthread -fopenmp)
+
+# Mistral 5 Nano OpenAI-compatible HTTP server (same CUDA engine, no CLI).
+# Includes the Phase M5-4 Pixtral vision encoder (0 B permanent VRAM).
+add_executable(citrus_m5_server
+  src/m5/m5_gpu.cu
+  src/m5/m5_mtp.cu
+  src/m5/m5_prefill.cu
+  src/m5/m5_kv_vmm.cpp
+  src/m5/m5_server.cpp
+  src/m5/m5_sampler.cpp
+  src/m5/m5_tokenizer.cpp
+  src/m5/m5_vision.cpp
+  src/m5/m5_vision.cu
+  src/m5/m5_host_avx512.cpp
+  src/m5/m5_host_down_portable.cpp
+  src/m5/m5_quant.cpp
+  src/m5/m5_model.cpp
+  src/m5/m5_cpu.cpp
+  src/vision/image_io.cpp
+  src/format/gguf_loader.cpp
+)
+set_source_files_properties(src/m5/m5_host_avx512.cpp PROPERTIES COMPILE_OPTIONS
+  "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vbmi;-mf16c;-mfma")
+set_target_properties(citrus_m5_server PROPERTIES CUDA_ARCHITECTURES "${CITRUS_CUDA_ARCHS}")
+target_include_directories(citrus_m5_server PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CUDAToolkit_INCLUDE_DIRS})
+target_compile_options(citrus_m5_server PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Xptxas=-O3,-v --expt-relaxed-constexpr
+    -Xcompiler=-O3,-mavx2,-mfma,-mf16c,-fno-math-errno,-pthread>
+  $<$<COMPILE_LANGUAGE:CXX>:-O3 -mavx2 -mfma -mf16c -fno-math-errno -pthread -fopenmp>
+)
+target_link_libraries(citrus_m5_server PRIVATE CUDA::cudart CUDA::cuda_driver Threads::Threads)
+target_link_options(citrus_m5_server PRIVATE -pthread -fopenmp)
+if(CITRUS_ENABLE_TEST_HOOKS)
+  target_compile_definitions(citrus_m5_server PRIVATE CITRUS_ENABLE_TEST_HOOKS=1)
+endif()
+
+# Host-only CPU self-test for the exact M5 sampler / rejection logic.
+add_executable(citrus_m5_sampler_test
+  src/m5/m5_sampler.cpp
+  bench/test_m5_sampler.cpp
+)
+target_include_directories(citrus_m5_sampler_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(citrus_m5_sampler_test PRIVATE ${CITRUS_HOST_CPU_FLAGS})
+target_link_libraries(citrus_m5_sampler_test PRIVATE Threads::Threads)
+target_link_options(citrus_m5_sampler_test PRIVATE -pthread)
+
+# ---- Wave M5-2c/2d prefill selftest/micro/benchmark (m5_prefill_bench) ----
+add_executable(m5_prefill_bench
+  src/m5/m5_prefill_bench.cu
+  src/m5/m5_prefill.cu
+  src/m5/m5_kv_vmm.cpp
+  src/m5/m5_host_avx512.cpp
+  src/m5/m5_host_down_portable.cpp
+  src/m5/m5_quant.cpp
+  src/m5/m5_model.cpp
+  src/format/gguf_loader.cpp
+)
+set_target_properties(m5_prefill_bench PROPERTIES CUDA_ARCHITECTURES "${CITRUS_CUDA_ARCHS}")
+target_include_directories(m5_prefill_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CUDAToolkit_INCLUDE_DIRS})
+target_compile_options(m5_prefill_bench PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Xptxas=-O3,-v --expt-relaxed-constexpr
+    -Xcompiler=-O3,-mavx2,-mfma,-mf16c,-fno-math-errno,-pthread>
+  $<$<COMPILE_LANGUAGE:CXX>:-O3 -mavx2 -mfma -mf16c -fno-math-errno -pthread -fopenmp>
+)
+target_link_libraries(m5_prefill_bench PRIVATE CUDA::cudart CUDA::cuda_driver Threads::Threads)
+target_link_options(m5_prefill_bench PRIVATE -pthread -fopenmp)
+
+# ---- Host-only M5 repacked-down sidecar generator (CPU; no GPU required) ----
+# Portable baseline build: no -mavx512* / -mavx2 flags, so the tool runs on
+# AVX2-only x86-64 CPUs (Zen 3 / Intel 10th-gen) without SIGILL.
+add_executable(m5_host_down_sidecar
+  src/m5/m5_host_down_sidecar.cpp
+  src/m5/m5_host_down_portable.cpp
+  src/m5/m5_quant.cpp
+  src/m5/m5_model.cpp
+  src/format/gguf_loader.cpp
+)
+target_include_directories(m5_host_down_sidecar PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(m5_host_down_sidecar PRIVATE
+  -O3 -fno-math-errno -pthread -fopenmp
+)
+target_link_libraries(m5_host_down_sidecar PRIVATE Threads::Threads)
+target_link_options(m5_host_down_sidecar PRIVATE -pthread -fopenmp)
+
+# ---- Phase M5-4: Pixtral vision encoder standalone verification/benchmark ----
+add_executable(citrus_m5_vision_test
+  bench/test_m5_vision.cpp
+  src/m5/m5_vision.cpp
+  src/m5/m5_vision.cu
+  src/vision/image_io.cpp
+)
+set_target_properties(citrus_m5_vision_test PROPERTIES CUDA_ARCHITECTURES "${CITRUS_CUDA_ARCHS}")
+target_include_directories(citrus_m5_vision_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(citrus_m5_vision_test PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Xptxas=-O3,-v --expt-relaxed-constexpr
+    -Xcompiler=-O3,-mavx2,-mfma,-mf16c,-fno-math-errno,-pthread>
+  $<$<COMPILE_LANGUAGE:CXX>:-O3 -mavx2 -mfma -mf16c -fno-math-errno -pthread -fopenmp>
+)
+target_link_libraries(citrus_m5_vision_test PRIVATE CUDA::cudart Threads::Threads)
+target_link_options(citrus_m5_vision_test PRIVATE -pthread -fopenmp)

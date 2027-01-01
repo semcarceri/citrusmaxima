@@ -9,6 +9,7 @@
 // Shards are auto-discovered from the `*-NNNNN-of-MMMMM.gguf` naming scheme.
 // Every tensor view points directly into an mmap'd shard (zero-copy).
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -26,6 +27,12 @@ enum GgufType : uint32_t {
     GGUF_TYPE_Q4_K = 12,
     GGUF_TYPE_Q5_K = 13,
     GGUF_TYPE_Q6_K = 14,
+    GGUF_TYPE_IQ2_XXS = 16,
+    GGUF_TYPE_IQ2_XS = 17,
+    GGUF_TYPE_IQ3_XXS = 18,
+    GGUF_TYPE_IQ3_S = 21,
+    GGUF_TYPE_IQ2_S = 22,
+    GGUF_TYPE_IQ4_XS = 23,
     GGUF_TYPE_BF16 = 30,
     GGUF_TYPE_Q2_0 = 42,
 };
@@ -101,6 +108,25 @@ public:
     int n_shards() const { return int(shards_.size()); }
     uint64_t file_bytes() const { return file_bytes_total_; }
     const std::string& architecture() const { return architecture_; }
+
+    // L1: advisory / page-cache prefetch helpers for a mapped tensor range.
+    // `advise_tensor_mapping` applies a page-rounded POSIX madvise() hint to
+    // the tensor's shard mapping (Random clears MADV_HUGEPAGE first so cold
+    // random faults stay single-page). `prefetch_tensor_pages` optionally
+    // checks page-cache residency with mincore() and then reads the tensor's
+    // file range sequentially with `nthreads` pread() streams.
+    enum class GgufMmapAdvice { Sequential, Random, WillNeed };
+    struct GgufPrefetchResult {
+        bool ok = false;
+        bool skipped_resident = false;
+        size_t bytes = 0;
+        size_t resident_bytes = 0;
+        double resident_frac = 0.0;
+        std::string err;
+    };
+    bool advise_tensor_mapping(std::string_view name, GgufMmapAdvice advice) const;
+    GgufPrefetchResult prefetch_tensor_pages(std::string_view name, int nthreads,
+                                             size_t chunk_bytes, bool skip_if_resident) const;
 
     bool has_kv(std::string_view key) const;
     bool get_u64(std::string_view key, uint64_t& out) const;

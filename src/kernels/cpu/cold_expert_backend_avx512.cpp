@@ -109,6 +109,19 @@ static void rotate_suh_fwht128(const float* x, const uint16_t* suh, int I, float
     }
 }
 
+// W7B: same rotation from IEEE binary16 x (FP16 x_host transfer).
+static void rotate_suh_fwht128_f16(const uint16_t* x, const uint16_t* suh, int I,
+                                   float* out) {
+    for (int b = 0; b < I; b += 128) {
+        for (int k = 0; k < 128; k += 16) {
+            const __m512 xv = load_half16_as_float(x + b + k);
+            const __m512 sv = load_half16_as_float(suh + b + k);
+            _mm512_storeu_ps(out + b + k, _mm512_mul_ps(xv, sv));
+        }
+        fwht128_avx512(out + b);
+    }
+}
+
 // y = svh * H128(y) per 128-block, in place.
 static void scale_svh_fwht128(float* y, int O, const uint16_t* svh) {
     for (int b = 0; b < O; b += 128) {
@@ -398,6 +411,97 @@ static void int8_linear_range_wide_m(const int8_t* __restrict__ W,
     }
 }
 
+// W7B: wide batch (M=17..32). Splits the token batch into two <=16-row
+// halves INSIDE the 128-block (b) loop: each 2 KiB weight block wb is streamed
+// from DRAM once for the first half and re-read from L1 for the second half,
+// while keeping at most 16 int32 accumulators live (0 spills). Per-token math
+// and accumulation order are identical to int8_linear_range_wide_m
+// (same b order, same c-loop vpdpbusd order, same fp32 fma epilogue) =>
+// bit-exact.
+template <int M, int I>
+static void int8_linear_range_b32_m(const int8_t* __restrict__ W,
+                                    const int16_t* __restrict__ rowsum,
+                                    const uint16_t* __restrict__ wscale,
+                                    int og_begin, int og_count,
+                                    const float* const* __restrict__ xr,
+                                    float* const* __restrict__ yr,
+                                    uint8_t* __restrict__ act, float sx[M][16]) {
+    constexpr int NB = I / 128;
+    constexpr int N0 = (M < 16) ? M : 16;
+    constexpr int N1 = (M > 16) ? (M - 16) : 0;
+    for (int m = 0; m < M; ++m) {
+        quantize_act_to_buf(xr[m], I, act + size_t(m) * I, sx[m]);
+    }
+    const __m512 z = _mm512_setzero_ps();
+    for (int og = 0; og < og_count; ++og) {
+        const int ogg = og_begin + og;
+        const int8_t* wbase = W + size_t(ogg) * NB * 32 * 64;
+        const uint16_t* sbase = wscale + size_t(ogg) * NB * 16;
+        const int16_t* rbase = rowsum + size_t(ogg) * NB * 16;
+#pragma unroll
+        for (int m = 0; m < M; ++m) _mm512_storeu_ps(yr[m] + size_t(og) * 16, z);
+        for (int b = 0; b < NB; ++b) {
+            const int8_t* wb = wbase + size_t(b) * 32 * 64;
+            const __m512 sw = _mm512_cvtph_ps(_mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(sbase + size_t(b) * 16)));
+            const __m512i rs = _mm512_cvtepi16_epi32(_mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(rbase + size_t(b) * 16)));
+            const __m512i rs128 = _mm512_slli_epi32(rs, 7);
+            // First half: tokens [0, N0).
+            {
+                __m512i acc[N0];
+#pragma unroll
+                for (int m = 0; m < N0; ++m) acc[m] = _mm512_setzero_si512();
+#pragma unroll 4
+                for (int c = 0; c < 32; ++c) {
+                    const __m512i wv = _mm512_loadu_si512(wb + size_t(c) * 64);
+#pragma unroll
+                    for (int m = 0; m < N0; ++m) {
+                        int32_t ab;
+                        std::memcpy(&ab, act + size_t(m) * I + size_t(b) * 128 + c * 4, 4);
+                        acc[m] = dpbusd_u8s8(acc[m], wv, _mm512_set1_epi32(ab));
+                    }
+                }
+#pragma unroll
+                for (int m = 0; m < N0; ++m) {
+                    const __m512i comp = _mm512_sub_epi32(acc[m], rs128);
+                    const __m512 f = _mm512_cvtepi32_ps(comp);
+                    const __m512 sc = _mm512_mul_ps(sw, _mm512_set1_ps(sx[m][b]));
+                    float* yp = yr[m] + size_t(og) * 16;
+                    _mm512_storeu_ps(yp, _mm512_fmadd_ps(f, sc, _mm512_loadu_ps(yp)));
+                }
+            }
+            // Second half: tokens [16, 16+N1); wb is L1-resident from above.
+            if constexpr (N1 > 0) {
+                __m512i acc[N1];
+#pragma unroll
+                for (int m = 0; m < N1; ++m) acc[m] = _mm512_setzero_si512();
+#pragma unroll 4
+                for (int c = 0; c < 32; ++c) {
+                    const __m512i wv = _mm512_loadu_si512(wb + size_t(c) * 64);
+#pragma unroll
+                    for (int m = 0; m < N1; ++m) {
+                        int32_t ab;
+                        std::memcpy(&ab, act + size_t(16 + m) * I + size_t(b) * 128 + c * 4, 4);
+                        acc[m] = dpbusd_u8s8(acc[m], wv, _mm512_set1_epi32(ab));
+                    }
+                }
+#pragma unroll
+                for (int m = 0; m < N1; ++m) {
+                    const __m512i comp = _mm512_sub_epi32(acc[m], rs128);
+                    const __m512 f = _mm512_cvtepi32_ps(comp);
+                    const __m512 sc = _mm512_mul_ps(sw, _mm512_set1_ps(sx[16 + m][b]));
+                    float* yp = yr[16 + m] + size_t(og) * 16;
+                    _mm512_storeu_ps(yp, _mm512_fmadd_ps(f, sc, _mm512_loadu_ps(yp)));
+                }
+            }
+            // Keep yr in L1 instead of forwarding all M fp32 outputs through
+            // zmm registers across the b loop.
+            asm volatile("" ::: "memory");
+        }
+    }
+}
+
 template <int M>
 static void int8_linear_m(const int8_t* __restrict__ W, const int16_t* __restrict__ rowsum,
                           const uint16_t* __restrict__ wscale, int I, int O,
@@ -405,11 +509,16 @@ static void int8_linear_m(const int8_t* __restrict__ W, const int16_t* __restric
                           uint8_t* __restrict__ act, float sx[M][16]) {
     if constexpr (M <= 8) {
         int8_linear_range_m<M>(W, rowsum, wscale, I, 0, O / 16, xr, yr, act, sx);
-    } else {
+    } else if constexpr (M <= 16) {
         if (I == 2048)
             int8_linear_range_wide_m<M, 2048>(W, rowsum, wscale, 0, O / 16, xr, yr, act, sx);
         else
             int8_linear_range_wide_m<M, 512>(W, rowsum, wscale, 0, O / 16, xr, yr, act, sx);
+    } else {
+        if (I == 2048)
+            int8_linear_range_b32_m<M, 2048>(W, rowsum, wscale, 0, O / 16, xr, yr, act, sx);
+        else
+            int8_linear_range_b32_m<M, 512>(W, rowsum, wscale, 0, O / 16, xr, yr, act, sx);
     }
 }
 
@@ -680,20 +789,28 @@ static void expert_forward_int8_m(const ExpertHost& ex, const int8_t* wgate, con
                                   const int16_t* gsum, const int16_t* usum,
                                   const int16_t* dsum, Scratch& sc,
                                   const float* const* xin, float* const* out,
-                                  const float* wgt) {
+                                  const float* wgt, bool xf16, bool of16) {
     const float* xr[kMaxBatch];
     float* yr[kMaxBatch];
     alignas(64) float sx[kMaxBatch][16];
 #pragma unroll
     for (int m = 0; m < M; ++m) {
-        rotate_suh_fwht128(xin[m], ex.gate.suh, 2048, sc.xrot + m * 2048);
+        if (xf16)
+            rotate_suh_fwht128_f16(reinterpret_cast<const uint16_t*>(xin[m]), ex.gate.suh,
+                                   2048, sc.xrot + m * 2048);
+        else
+            rotate_suh_fwht128(xin[m], ex.gate.suh, 2048, sc.xrot + m * 2048);
         xr[m] = sc.xrot + m * 2048;
         yr[m] = sc.yg + m * 512;
     }
     int8_linear_m<M>(wgate, gsum, sgate, 2048, 512, xr, yr, sc.act, sx);
 #pragma unroll
     for (int m = 0; m < M; ++m) {
-        rotate_suh_fwht128(xin[m], ex.up.suh, 2048, sc.xrot + m * 2048);
+        if (xf16)
+            rotate_suh_fwht128_f16(reinterpret_cast<const uint16_t*>(xin[m]), ex.up.suh,
+                                   2048, sc.xrot + m * 2048);
+        else
+            rotate_suh_fwht128(xin[m], ex.up.suh, 2048, sc.xrot + m * 2048);
         yr[m] = sc.yu + m * 512;
     }
     int8_linear_m<M>(wup, usum, sup, 2048, 512, xr, yr, sc.act, sx);
@@ -721,9 +838,21 @@ static void expert_forward_int8_m(const ExpertHost& ex, const int8_t* wgate, con
         float* yd = sc.yd + m * 2048;
         scale_svh_fwht128(yd, 2048, ex.down.svh);
         const __m512 vw = _mm512_set1_ps(wgt[m]);
-        float* o = out[m];
-        for (int i = 0; i < 2048; i += 16) {
-            _mm512_storeu_ps(o + i, _mm512_mul_ps(_mm512_loadu_ps(yd + i), vw));
+        if (of16) {
+            // W7B: write the weighted expert partial directly as IEEE binary16
+            // (first 4 KiB of the route's 8 KiB partial_host row).
+            uint16_t* o16 = reinterpret_cast<uint16_t*>(out[m]);
+            for (int i = 0; i < 2048; i += 16) {
+                const __m512 v = _mm512_mul_ps(_mm512_loadu_ps(yd + i), vw);
+                const __m256i h =
+                    _mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(o16 + i), h);
+            }
+        } else {
+            float* o = out[m];
+            for (int i = 0; i < 2048; i += 16) {
+                _mm512_storeu_ps(o + i, _mm512_mul_ps(_mm512_loadu_ps(yd + i), vw));
+            }
         }
     }
 }
@@ -832,9 +961,22 @@ int validate_mul1_impl(const float* lut) {
 
 // ---- Backend table glue ----
 void be_fwht128(float* v) { fwht128_avx512(v); }
+void be_f32_to_f16(const float* src, uint16_t* dst, int n) {
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512 v = _mm512_loadu_ps(src + i);
+        const __m256i h =
+            _mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), h);
+    }
+    for (; i < n; ++i) dst[i] = float_to_half_bits(src[i]);
+}
 
 void be_rotate(const float* x, const uint16_t* suh, int I, float* out) {
     rotate_suh_fwht128(x, suh, I, out);
+}
+void be_rotate_f16(const uint16_t* x, const uint16_t* suh, int I, float* out) {
+    rotate_suh_fwht128_f16(x, suh, I, out);
 }
 void be_scale(float* y, int O, const uint16_t* svh) { scale_svh_fwht128(y, O, svh); }
 void be_quant_act(const float* x, int I, uint8_t* act, float* sx) {
@@ -868,28 +1010,44 @@ void be_forward_direct(int M, const ExpertHost& ex, Scratch& sc, const float* co
         default: break;
     }
 }
-void be_forward_int8(int M, const ExpertHost& ex, const int8_t* wg, const int8_t* wu,
-                     const int8_t* wd, const uint16_t* sg, const uint16_t* su,
-                     const uint16_t* sd, const int16_t* gs, const int16_t* us,
-                     const int16_t* ds, Scratch& sc, const float* const* xin,
-                     float* const* out, const float* wgt) {
+void be_forward_int8(int M, bool xf16, bool of16, const ExpertHost& ex, const int8_t* wg,
+                     const int8_t* wu, const int8_t* wd, const uint16_t* sg,
+                     const uint16_t* su, const uint16_t* sd, const int16_t* gs,
+                     const int16_t* us, const int16_t* ds, Scratch& sc,
+                     const float* const* xin, float* const* out, const float* wgt) {
     switch (M) {
-        case 1: expert_forward_int8_m<1>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 2: expert_forward_int8_m<2>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 3: expert_forward_int8_m<3>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 4: expert_forward_int8_m<4>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 5: expert_forward_int8_m<5>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 6: expert_forward_int8_m<6>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 7: expert_forward_int8_m<7>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 8: expert_forward_int8_m<8>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 9: expert_forward_int8_m<9>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 10: expert_forward_int8_m<10>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 11: expert_forward_int8_m<11>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 12: expert_forward_int8_m<12>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 13: expert_forward_int8_m<13>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 14: expert_forward_int8_m<14>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 15: expert_forward_int8_m<15>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 16: expert_forward_int8_m<16>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
+        case 1: expert_forward_int8_m<1>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 2: expert_forward_int8_m<2>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 3: expert_forward_int8_m<3>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 4: expert_forward_int8_m<4>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 5: expert_forward_int8_m<5>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 6: expert_forward_int8_m<6>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 7: expert_forward_int8_m<7>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 8: expert_forward_int8_m<8>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 9: expert_forward_int8_m<9>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 10: expert_forward_int8_m<10>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 11: expert_forward_int8_m<11>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 12: expert_forward_int8_m<12>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 13: expert_forward_int8_m<13>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 14: expert_forward_int8_m<14>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 15: expert_forward_int8_m<15>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 16: expert_forward_int8_m<16>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 17: expert_forward_int8_m<17>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 18: expert_forward_int8_m<18>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 19: expert_forward_int8_m<19>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 20: expert_forward_int8_m<20>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 21: expert_forward_int8_m<21>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 22: expert_forward_int8_m<22>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 23: expert_forward_int8_m<23>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 24: expert_forward_int8_m<24>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 25: expert_forward_int8_m<25>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 26: expert_forward_int8_m<26>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 27: expert_forward_int8_m<27>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 28: expert_forward_int8_m<28>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 29: expert_forward_int8_m<29>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 30: expert_forward_int8_m<30>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 31: expert_forward_int8_m<31>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 32: expert_forward_int8_m<32>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
         default: break;
     }
 }
@@ -920,7 +1078,7 @@ void be_forward_fp16(int M, const uint16_t* wg, const uint16_t* wu, const uint16
 const Backend kBackend = {
     "avx512vnni", be_fwht128, be_rotate, be_scale, be_quant_act, be_int8_q_m1,
     be_quant_f32_mat, be_decode_range, be_forward_direct, be_forward_int8,
-    be_forward_fp16, validate_mul1_impl,
+    be_rotate_f16, be_forward_fp16, validate_mul1_impl, be_f32_to_f16,
 };
 
 }  // namespace

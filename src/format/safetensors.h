@@ -33,6 +33,10 @@ public:
     const std::vector<TensorView>& tensors() const { return tensors_; }
     const std::string& path() const { return path_; }
     size_t file_size() const { return size_; }
+    // Mapping accessors for advisory hints / page-cache prefault.
+    int fd() const { return fd_; }
+    const void* mapping() const { return map_; }
+    size_t mapping_size() const { return size_; }
 
 private:
     std::string path_;

@@ -3,7 +3,7 @@
 // Usage (Phase 11 wiring):
 //   citrus_server --host 0.0.0.0 --port 8088
 //     --model models/qwen4-exl3-4.17bpw --drafter dflash2+suffix
-//     --max-seq-len 131072 --kv-mode k6v4rot --prefix-anchors 4
+//     --max-seq-len 131072 --kv-mode k6v4rot --prefix-anchors 8
 //
 // Built with -DCITRUS_ENABLE_CUDA_ENGINE=1 it drives q4::CitrusEngine via
 // run_gen (and, once Phase 11 adds the streaming/snapshot hooks documented in
@@ -25,12 +25,15 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #ifdef CITRUS_ENABLE_CUDA_ENGINE
 #include "runtime/citrus_engine.h"
+#include "server/sha256.h"
 #include "vision/multimodal.h"
 #include "vision/vision_model.h"
 #include <cuda_runtime.h>
@@ -213,6 +216,9 @@ public:
         }
         return true;
     }
+    void reset_sequence() override {
+        if (ready_) engine_.reset_sequence();
+    }
     std::string model_name() const override { return "Qwen4-35B-A3B"; }
     int max_seq_len() const override {
         return ready_ ? engine_.options().max_ctx_tokens : opts_.max_ctx_tokens;
@@ -255,68 +261,199 @@ public:
         return false;
     }
 
+    struct VisionCacheEntry {
+        std::shared_ptr<const q4::vision::PreparedVisionImage> img;
+        uint64_t bytes = 0;
+        uint64_t stamp = 0;
+    };
+
+    struct MmPayload {
+        q4::MultimodalInput mm;
+        std::vector<std::string> image_hashes;  // per image span (64-hex sha256)
+    };
+
+    static constexpr size_t kVisionCacheMaxEntries = 16;
+    static constexpr uint64_t kVisionCacheMaxBytes = 256ull << 20;
+
+    VisionCacheStats vision_cache_stats() const override {
+        VisionCacheStats st;
+        st.hits = vision_cache_hits_;
+        st.misses = vision_cache_misses_;
+        st.evictions = vision_cache_evictions_;
+        st.entries = vision_cache_.size();
+        st.bytes = vision_cache_bytes_;
+        st.max_entries = kVisionCacheMaxEntries;
+        st.max_bytes = kVisionCacheMaxBytes;
+        return st;
+    }
+
+    // Bounded content-hash vision embedding cache: key = SHA-256(raw image
+    // bytes || mmproj source path || resize/geometry caps). Identical images
+    // across requests reuse the encoded embeddings (~0 ms vs ~1.5 s encode).
+    bool prepare_multimodal(const GenRequest& req, MultimodalPrep& out,
+                            std::string& err) override {
+        out = MultimodalPrep{};
+        if (req.image_refs.empty()) {
+            out.vision_cache_hit = false;
+            err.clear();
+            return true;
+        }
+        if (!vision_loaded_) {
+            std::string verr;
+            if (!q4::vision::VisionWeights::load_auto(opts_.model_dir, mmproj_path_, vision_,
+                                                      verr)) {
+                err = "vision weights: " + verr;
+                return false;
+            }
+            vision_loaded_ = true;
+        }
+        const auto t_prep = std::chrono::steady_clock::now();
+        q4::vision::VisionVramHooks vhooks;
+        vhooks.ensure = [this](uint64_t needed, std::string& verr) -> bool {
+            return engine_.ensure_vision_vram(needed, verr);
+        };
+        vhooks.release = [this](std::string& verr) -> bool {
+            return engine_.release_vision_vram(verr);
+        };
+        std::vector<std::shared_ptr<const q4::vision::PreparedVisionImage>> held;
+        std::vector<const q4::vision::PreparedVisionImage*> ptrs;
+        std::vector<std::string> hashes;
+        held.reserve(req.image_refs.size());
+        ptrs.reserve(req.image_refs.size());
+        hashes.reserve(req.image_refs.size());
+        bool all_hit = true;
+        int total_tokens = 0;
+        for (const auto& ref : req.image_refs) {
+            std::vector<uint8_t> raw;
+            std::string rerr;
+            if (!q4::vision::resolve_image_ref_bytes(ref, raw, rerr)) {
+                err = "vision encode: " + rerr;
+                return false;
+            }
+            const std::string key = vision_cache_key(raw);
+            const std::string key_short = key.substr(0, 16);
+            auto it = vision_cache_.find(key);
+            if (it != vision_cache_.end()) {
+                it->second.stamp = ++vision_cache_stamp_;
+                ++vision_cache_hits_;
+                const auto& pi = *it->second.img;
+                std::printf("[vision] cache=HIT key=%s src=%dx%d resized=%dx%d grid=%dx%d "
+                            "tokens=%d saved_encode_ms=%.1f\n",
+                            key_short.c_str(), pi.src_width, pi.src_height, pi.width,
+                            pi.height, pi.nx, pi.ny, pi.nx * pi.ny,
+                            pi.encode_ms + pi.decode_ms + pi.prepare_ms);
+                std::fflush(stdout);
+                held.push_back(it->second.img);
+                ptrs.push_back(it->second.img.get());
+                hashes.push_back(key);
+                total_tokens += pi.nx * pi.ny;
+            } else {
+                all_hit = false;
+                ++vision_cache_misses_;
+                const auto td0 = std::chrono::steady_clock::now();
+                q4::vision::rgb_image img;
+                if (!q4::vision::decode_image_memory(raw.data(), raw.size(), img, rerr)) {
+                    err = "vision encode: " + rerr;
+                    return false;
+                }
+                const double dec_ms =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - td0)
+                        .count();
+                auto pi = std::make_shared<q4::vision::PreparedVisionImage>();
+                if (!q4::vision::encode_rgb_image(vision_, img, *pi, rerr, &vhooks)) {
+                    err = "vision encode: " + rerr;
+                    return false;
+                }
+                pi->decode_ms = dec_ms;
+                std::printf("[vision] cache=MISS key=%s src=%dx%d resized=%dx%d grid=%dx%d "
+                            "tokens=%d decode_ms=%.1f prep_ms=%.1f encode_ms=%.1f "
+                            "gpu_ms=%.1f peak=%.1fMiB\n",
+                            key_short.c_str(), pi->src_width, pi->src_height, pi->width,
+                            pi->height, pi->nx, pi->ny, pi->nx * pi->ny, pi->decode_ms,
+                            pi->prepare_ms, pi->encode_ms, pi->gpu_ms,
+                            double(pi->peak_alloc_bytes) / 1048576.0);
+                std::fflush(stdout);
+                vision_cache_put(key, pi, uint64_t(pi->embd.size()) * sizeof(float));
+                held.push_back(pi);
+                ptrs.push_back(pi.get());
+                hashes.push_back(key);
+                total_tokens += pi->nx * pi->ny;
+            }
+        }
+        auto payload = std::make_shared<MmPayload>();
+        payload->image_hashes = hashes;
+        std::string verr;
+        if (!q4::vision::build_multimodal_prompt_ptrs(req.prompt_tokens, ptrs,
+                                                      out.expanded_tokens, payload->mm,
+                                                      verr)) {
+            err = verr;
+            return false;
+        }
+        // Deterministic prefix-anchor key: text tokens keep their id; each image
+        // span becomes a hash-derived sentinel sequence (>= 2^31) unique to the
+        // image content so different images never collide at the same position
+        // while identical conversation history matches byte-for-byte.
+        out.prefix_key = out.expanded_tokens;
+        for (size_t ii = 0; ii < payload->mm.images.size(); ++ii) {
+            const q4::MmImageSpan& span = payload->mm.images[ii];
+            const std::string& hx = payload->image_hashes[ii];
+            uint32_t hw[8] = {};
+            for (int w = 0; w < 8; ++w) {
+                uint32_t v = 0;
+                for (int k = 0; k < 4; ++k) {
+                    auto hv = [](char c) -> uint32_t {
+                        return (c >= '0' && c <= '9') ? uint32_t(c - '0')
+                             : (c >= 'a' && c <= 'f') ? uint32_t(c - 'a' + 10)
+                                                      : 0u;
+                    };
+                    v = (v << 4) | hv(hx[size_t(w * 8 + k)]);
+                }
+                hw[w] = v;
+            }
+            for (int k = 0; k < span.n_tokens; ++k) {
+                uint32_t x = hw[0] ^ (uint32_t(k + 1) * 0x9E3779B9u);
+                x ^= (hw[1] + 0x7F4A7C15u + (x << 6) + (x >> 2));
+                x ^= hw[size_t(2 + (k & 3))];
+                x *= 0x85EBCA6Bu;
+                x ^= x >> 13;
+                x *= 0xC2B2AE35u;
+                x ^= x >> 16;
+                out.prefix_key[size_t(span.token_start + k)] = 0x80000000u | x;
+            }
+        }
+        out.image_count = int(ptrs.size());
+        out.image_tokens = total_tokens;
+        out.vision_s = std::chrono::duration<double>(
+                           std::chrono::steady_clock::now() - t_prep)
+                           .count();
+        out.vision_cache_hit = all_hit;
+        out.vision_all_hit = all_hit;
+        out.payload = payload;
+        err.clear();
+        return true;
+    }
+
     bool generate(const GenRequest& req, const GenCallbacks& cb, GenerationMetrics& out,
                   std::string& err) override {
         if (!ready_) {
             err = "engine not initialized";
             return false;
         }
-        // Phase 8V: multimodal path (images passed with the prompt). The vision
-        // tower runs on demand from host-mapped weights and frees all GPU
-        // working buffers before LLM prefill; text-only requests below take
-        // the unchanged run_gen_stream text path (with O8 anchors).
-        if (!req.image_refs.empty()) {
-            if (req.resume_prefix_len != 0) {
-                err = "multimodal requests do not support prefix resume";
+        // Phase 8V + shared decode: multimodal requests use the same streaming
+        // path (DFlash2/suffix, CUDA graphs, prefix anchors, live on_token) with
+        // the expanded prompt and M-RoPE decode offset.
+        if (req.multimodal != nullptr) {
+            const MultimodalPrep& prep = *req.multimodal;
+            const MmPayload* payload =
+                static_cast<const MmPayload*>(prep.payload.get());
+            if (payload == nullptr) {
+                err = "multimodal payload missing";
                 return false;
             }
-            if (!vision_loaded_) {
-                std::string verr;
-                if (!q4::vision::VisionWeights::load_auto(opts_.model_dir, mmproj_path_,
-                                                          vision_, verr)) {
-                    err = "vision weights: " + verr;
-                    return false;
-                }
-                vision_loaded_ = true;
-            }
-            std::vector<q4::vision::PreparedVisionImage> prepared;
-            prepared.reserve(req.image_refs.size());
-            // Phase 12C: transient elastic VRAM borrow around each on-demand
-            // vision encode (no-op when free VRAM already covers peak + 64 MiB;
-            // yields/restores lendable hot-expert tail chunks on tight EXL3).
-            q4::vision::VisionVramHooks vhooks;
-            vhooks.ensure = [this](uint64_t needed, std::string& verr) -> bool {
-                return engine_.ensure_vision_vram(needed, verr);
-            };
-            vhooks.release = [this](std::string& verr) -> bool {
-                return engine_.release_vision_vram(verr);
-            };
-            for (const auto& ref : req.image_refs) {
-                q4::vision::PreparedVisionImage pi;
-                std::string verr;
-                if (!q4::vision::encode_image_ref(vision_, ref, pi, verr, &vhooks)) {
-                    err = "vision encode: " + verr;
-                    return false;
-                }
-                std::printf("[vision] src=%dx%d resized=%dx%d grid=%dx%d tokens=%d "
-                            "decode_ms=%.1f prep_ms=%.1f encode_ms=%.1f gpu_ms=%.1f "
-                            "peak=%.1fMiB\n",
-                            pi.src_width, pi.src_height, pi.width, pi.height, pi.nx, pi.ny,
-                            pi.nx * pi.ny, pi.decode_ms, pi.prepare_ms, pi.encode_ms,
-                            pi.gpu_ms, double(pi.peak_alloc_bytes) / 1048576.0);
-                std::fflush(stdout);
-                prepared.push_back(std::move(pi));
-            }
-            std::vector<uint32_t> expanded;
-            q4::MultimodalInput mm;
-            std::string verr;
-            if (!q4::vision::build_multimodal_prompt(req.prompt_tokens, prepared, expanded, mm,
-                                                     verr)) {
-                err = verr;
-                return false;
-            }
-            if (int(expanded.size()) + req.max_tokens > engine_.options().max_ctx_tokens) {
-                err = "multimodal prompt (" + std::to_string(expanded.size()) +
+            if (int(prep.expanded_tokens.size()) + req.max_tokens >
+                engine_.options().max_ctx_tokens) {
+                err = "multimodal prompt (" + std::to_string(prep.expanded_tokens.size()) +
                       " tokens) + max_tokens exceeds context";
                 return false;
             }
@@ -328,19 +465,41 @@ public:
             sp.frequency_penalty = req.frequency_penalty;
             sp.repetition_penalty = req.repetition_penalty;
             sp.seed = req.seed;
+            sp.ignore_eos = req.ignore_eos;
             q4::GenResult res;
-            if (!engine_.run_gen_mm(expanded, mm, req.max_tokens, 1, res, err, sp))
+            q4::GenStreamCallbacks scb;
+            scb.on_token = [&](uint32_t token_id, int index) -> bool {
+                return cb.on_token ? cb.on_token(token_id, index) : true;
+            };
+            scb.on_prefill_checkpoint = [&](size_t pos) -> bool {
+                return cb.on_anchor_checkpoint ? cb.on_anchor_checkpoint(pos) : true;
+            };
+            scb.is_cancelled = [&]() -> bool {
+                return cb.is_cancelled ? cb.is_cancelled() : false;
+            };
+            if (!engine_.run_gen_stream_mm(prep.expanded_tokens, payload->mm, req.max_tokens,
+                                           req.resume_prefix_len, req.capture_positions, scb,
+                                           res, err, sp)) {
+                out.cancelled = res.cancelled;
+                if (res.cancelled && err.empty()) err = "cancelled";
                 return false;
-            if (cb.on_token) {
-                for (size_t i = 0; i < res.tokens.size(); ++i) {
-                    if (!cb.on_token(res.tokens[i], int(i))) break;
-                }
             }
-            fill_metrics(res, req.max_tokens, out);
-            out.prefix_hit = false;
-            out.prefix_hit_tokens = 0;
+            fill_metrics(res, req.max_tokens, out, req.ignore_eos);
+            out.prefix_hit = req.resume_prefix_len > 0;
+            out.prefix_hit_tokens = int(req.resume_prefix_len);
+            out.vision_s = prep.vision_s;
+            out.vision_cache_hit = prep.vision_cache_hit;
+            out.vision_tokens = prep.image_tokens;
             err.clear();
             return true;
+        }
+        if (!req.image_refs.empty()) {
+            // Direct backend callers without prepare_multimodal: prepare here.
+            MultimodalPrep prep;
+            if (!prepare_multimodal(req, prep, err)) return false;
+            GenRequest r2 = req;
+            r2.multimodal = &prep;
+            return generate(r2, cb, out, err);
         }
         q4::SamplingParams sp;
         sp.temperature = req.temperature;
@@ -350,6 +509,7 @@ public:
         sp.frequency_penalty = req.frequency_penalty;
         sp.repetition_penalty = req.repetition_penalty;
         sp.seed = req.seed;
+        sp.ignore_eos = req.ignore_eos;
 #if defined(CITRUS_ENGINE_HAS_STREAM_API)
         q4::GenResult res;
         q4::GenStreamCallbacks scb;
@@ -360,8 +520,13 @@ public:
         scb.on_prefill_checkpoint = [&](size_t pos) -> bool {
             return cb.on_anchor_checkpoint ? cb.on_anchor_checkpoint(pos) : true;
         };
+        scb.is_cancelled = [&]() -> bool {
+            return cb.is_cancelled ? cb.is_cancelled() : false;
+        };
         if (!engine_.run_gen_stream(req.prompt_tokens, req.max_tokens, req.resume_prefix_len,
                                     req.capture_positions, scb, res, err, sp)) {
+            out.cancelled = res.cancelled;
+            if (res.cancelled && err.empty()) err = "cancelled";
             return false;
         }
 #else
@@ -376,7 +541,7 @@ public:
             }
         }
 #endif
-        fill_metrics(res, req.max_tokens, out);
+        fill_metrics(res, req.max_tokens, out, req.ignore_eos);
         out.prefix_hit = req.resume_prefix_len > 0;
         out.prefix_hit_tokens = int(req.resume_prefix_len);
         err.clear();
@@ -384,7 +549,59 @@ public:
     }
 
 private:
-    void fill_metrics(const q4::GenResult& res, int max_tokens, GenerationMetrics& out) const {
+    std::string vision_cache_key(const std::vector<uint8_t>& raw) const {
+        q4::server::Sha256 h;
+        static const char kTag[] = "citrus-vision-embed-v1";
+        h.update(kTag, sizeof(kTag));
+        const std::string& sp = vision_.source_path();
+        const uint64_t sp_len = sp.size();
+        h.update(&sp_len, sizeof(sp_len));
+        h.update(sp.data(), sp.size());
+        const q4::vision::VisionGeometry& g = vision_.geom();
+        const int32_t geo[12] = {g.patch_size,      g.spatial_merge, g.temporal_patch,
+                                 g.in_channels,     g.hidden_size,   g.depth,
+                                 g.pos_count,       g.out_hidden,    g.min_pixels,
+                                 g.max_pixels,      g.patch_size * g.spatial_merge, 0};
+        h.update(geo, sizeof(geo));
+        const uint64_t raw_len = raw.size();
+        h.update(&raw_len, sizeof(raw_len));
+        h.update(raw.data(), raw.size());
+        return q4::server::Sha256::hex(h.finish());
+    }
+
+    void vision_cache_put(const std::string& key,
+                          std::shared_ptr<const q4::vision::PreparedVisionImage> img,
+                          uint64_t bytes) {
+        auto it = vision_cache_.find(key);
+        if (it != vision_cache_.end()) {
+            vision_cache_bytes_ -= it->second.bytes;
+            it->second.img = std::move(img);
+            it->second.bytes = bytes;
+            it->second.stamp = ++vision_cache_stamp_;
+            vision_cache_bytes_ += bytes;
+        } else {
+            VisionCacheEntry e;
+            e.img = std::move(img);
+            e.bytes = bytes;
+            e.stamp = ++vision_cache_stamp_;
+            vision_cache_.emplace(key, std::move(e));
+            vision_cache_bytes_ += bytes;
+        }
+        while (vision_cache_.size() > 1 &&
+               (vision_cache_.size() > kVisionCacheMaxEntries ||
+                vision_cache_bytes_ > kVisionCacheMaxBytes)) {
+            auto victim = vision_cache_.begin();
+            for (auto i = vision_cache_.begin(); i != vision_cache_.end(); ++i) {
+                if (i->second.stamp < victim->second.stamp) victim = i;
+            }
+            vision_cache_bytes_ -= victim->second.bytes;
+            vision_cache_.erase(victim);
+            ++vision_cache_evictions_;
+        }
+    }
+
+    void fill_metrics(const q4::GenResult& res, int max_tokens, GenerationMetrics& out,
+                      bool ignore_eos = false) const {
         out.prompt_tokens = res.prompt_tokens;
         out.gen_tokens = res.gen_tokens;
         out.prefill_s = res.prefill_layers_s;
@@ -408,7 +625,7 @@ private:
             out.spec_accept_rate =
                 std::min(1.0, double(res.mtp_accepted_drafts) / std::max(1.0, denom));
         }
-        out.stopped_on_eos = !res.tokens.empty() &&
+        out.stopped_on_eos = !ignore_eos && !res.tokens.empty() &&
                              (res.tokens.back() == uint32_t(q4::Qwen4Config::kEosTokenId) ||
                               res.tokens.back() == 248046u);
         out.hit_max_tokens = !out.stopped_on_eos && res.gen_tokens >= max_tokens;
@@ -442,6 +659,12 @@ private:
     std::string mmproj_path_;
     q4::vision::VisionWeights vision_;  // lazy: loaded on first image request
     bool vision_loaded_ = false;
+    std::unordered_map<std::string, VisionCacheEntry> vision_cache_;
+    uint64_t vision_cache_bytes_ = 0;
+    uint64_t vision_cache_stamp_ = 0;
+    uint64_t vision_cache_hits_ = 0;
+    uint64_t vision_cache_misses_ = 0;
+    uint64_t vision_cache_evictions_ = 0;
     bool ready_ = false;
 #if defined(CITRUS_ENGINE_HAS_PREFIX_SNAPSHOT)
     PrefixBridge prefix_bridge_{this};
@@ -452,7 +675,7 @@ private:
 void print_usage() {
     std::printf(
         "usage: citrus_server [options]\n"
-        "  --host <addr>              listen address (default 0.0.0.0)\n"
+        "  --host <addr>              listen address (default 127.0.0.1; 0.0.0.0 for LAN)\n"
         "  --port <n>                 listen port (default 8088)\n"
         "  --model <dir>              model directory (default $Q4_MODEL_DIR or\n"
         "                             models/qwen4-exl3-4.17bpw)\n"
@@ -465,7 +688,7 @@ void print_usage() {
         "  --max-seq-len N            context capacity (default 8192)\n"
         "  --kv-mode <mode>           k6v4rot (default) | int8 | q4rot | ...\n"
         "  --hybrid-mode int8|direct  --expert-profile <path> --chunk 1..1024\n"
-        "  --prefix-anchors N         O8 host prefix anchors (default 4, 0 disables)\n"
+        "  --prefix-anchors N         O8 host prefix anchors (default 8, 0 disables)\n"
         "  --anchor-stride N          periodic anchor stride tokens (default 2048)\n"
         "  --default-max-tokens N     default max_tokens (default 512)\n"
         "  --default-temperature F    default temperature when omitted (default 0.6; 0 = greedy)\n"
@@ -484,7 +707,7 @@ void print_usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string host = "0.0.0.0";
+    std::string host = "127.0.0.1";
     int port = 8088;
     std::string model_dir;
     if (const char* env = std::getenv("Q4_MODEL_DIR")) model_dir = env;
@@ -507,7 +730,7 @@ int main(int argc, char** argv) {
     int ple_threads = 8;
     bool cuda_graph = false;
     int dynamic_hot = 1;
-    int prefix_anchors = 4;
+    int prefix_anchors = 8;
     int anchor_stride = 2048;
     int default_max_tokens = 512;
     double default_temperature = 0.6;
@@ -646,6 +869,11 @@ int main(int argc, char** argv) {
         eopts.ple_threads = ple_threads;
         eopts.cuda_graph = cuda_graph;
         eopts.dynamic_hot = (dynamic_hot != 0);
+        // L1: default server startup applies MADV_RANDOM + background
+        // sequential prefault to the GGUF PLE n-gram shard (Q4_PLE_PREFETCH
+        // overrides: off|random|willneed|read).
+        eopts.ple_ngram_prefetch = "read";
+        if (const char* pv = std::getenv("Q4_PLE_PREFETCH")) eopts.ple_ngram_prefetch = pv;
         auto eng = std::make_unique<CitrusEngineBackend>();
         if (!eng->init(eopts, mmproj_path, err)) {
             std::fprintf(stderr, "engine init failed: %s\n", err.c_str());
@@ -690,6 +918,29 @@ int main(int argc, char** argv) {
 #endif
     anchor_opts.bytes_per_anchor = anchor_bytes;
     PrefixAnchorCache anchors(anchor_opts);
+    // L2: eagerly allocate the full pinned anchor pool at startup instead of
+    // lazily inside the first capture (4K request) path.
+    {
+        const auto ta0 = std::chrono::steady_clock::now();
+        std::string perr;
+        const size_t pre = anchors.preallocate_blobs(perr);
+        const double pms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - ta0)
+                               .count();
+        if (!perr.empty()) {
+            std::fprintf(stderr,
+                         "[anchors] preallocated %zu/%zu pinned slots (%.1f MiB) ms=%.1f: %s\n",
+                         pre, size_t(std::max(0, prefix_anchors)),
+                         double(pre) * double(anchor_opts.bytes_per_anchor) / 1048576.0, pms,
+                         perr.c_str());
+            std::fflush(stderr);
+        } else if (prefix_anchors > 0) {
+            std::printf("[anchors] preallocated %zu x %.1f MiB pinned slots (%.1f MiB) ms=%.1f\n",
+                        pre, double(anchor_opts.bytes_per_anchor) / 1048576.0,
+                        double(pre) * double(anchor_opts.bytes_per_anchor) / 1048576.0, pms);
+            std::fflush(stdout);
+        }
+    }
 
     CitrusServerOptions sopts;
     sopts.served_model_name = served_model_name;
@@ -717,6 +968,68 @@ int main(int argc, char** argv) {
     HttpServer server(hopts);
     CitrusServer citrus(*backend, tokenizer, anchors, sopts);
     citrus.register_routes(server);
+
+    // Full-chunk startup warmup: a 2048-token chunk prefill + 2 greedy decode
+    // tokens exercises the steady-state prefill/decode kernels and GPU clock
+    // ramp before the HTTP listener starts. Then reset_sequence() + anchors.clear()
+    // leave a clean sequence state and empty anchor cache. Never captures anchors.
+    if (!demo_echo) {
+        const auto tw0 = std::chrono::steady_clock::now();
+        const int max_seq = backend->max_seq_len();
+        int warm_n = 2048;
+        if (max_seq > 0) warm_n = std::min(warm_n, std::max(16, max_seq - 64));
+        std::vector<uint32_t> wtoks;
+        wtoks.reserve(size_t(warm_n));
+        {
+            // L1: diverse deterministic normal-vocab token stream instead of a
+            // single repeated "warmup" word: exercises all 256 hot experts and
+            // a broad PLE n-gram working set before /health. Sampling inside
+            // [0, 200000) stays in the base BPE vocabulary and avoids all
+            // special/EOS ids (248044+). Keep the final tokens as the old
+            // "warmup warmup warmup" tail so the 2 greedy decode warm-up steps
+            // still run.
+            std::vector<uint32_t> tail = tokenizer.encode_segment("warmup warmup warmup", false);
+            if (tail.empty()) tail.push_back(220u);
+            if (int(tail.size()) > warm_n) tail.resize(size_t(warm_n));
+            const int rand_n = warm_n - int(tail.size());
+            const uint32_t span = 200000u;
+            uint64_t s = 0x9E3779B97F4A7C15ull;
+            for (int i = 0; i < rand_n; ++i) {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                wtoks.push_back(uint32_t(s % span));
+            }
+            for (uint32_t t : tail) wtoks.push_back(t);
+            if (int(wtoks.size()) < warm_n) wtoks.resize(size_t(warm_n), 220u);
+        }
+        GenRequest wreq;
+        wreq.prompt_tokens = wtoks;
+        wreq.max_tokens = 2;
+        wreq.temperature = 0.0;
+        wreq.top_p = 1.0;
+        wreq.top_k = 0;
+        wreq.presence_penalty = 0.0;
+        wreq.frequency_penalty = 0.0;
+        wreq.repetition_penalty = 1.0;
+        GenerationMetrics wm;
+        std::string werr;
+        GenCallbacks wcb;
+        const bool wok = backend->generate(wreq, wcb, wm, werr);
+        backend->reset_sequence();
+        anchors.clear();
+        const double total_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - tw0)
+                                    .count();
+        const double prefill_tps =
+            wm.prefill_s > 0.0 ? double(wtoks.size()) / wm.prefill_s : 0.0;
+        std::printf("[warmup] ok=%d tokens=%d gen=%d prefill_ms=%.1f prefill_tok_s=%.1f "
+                    "total_ms=%.1f%s%s\n",
+                    wok ? 1 : 0, int(wtoks.size()), wm.gen_tokens,
+                    wm.prefill_s * 1000.0, prefill_tps, total_ms,
+                    werr.empty() ? "" : " err=", werr.c_str());
+        std::fflush(stdout);
+    }
 
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);

@@ -1,0 +1,59 @@
+name: Feature request
+description: Suggest an improvement or new capability for CitrusMaxima
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea. CitrusMaxima prioritizes clean-room implementations,
+        Ampere `sm_86` 16 GB+ performance, exactness/quality gates and zero-spill
+        kernels. Please explain the use case before the proposed implementation.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Qwen4 engine / kernels
+        - Mistral 5 Nano engine / kernels
+        - OpenAI-compatible HTTP API
+        - Vision / multimodal
+        - Speculative decoding / drafters
+        - Prefix caching / session snapshots
+        - Model downloader / launchers
+        - Terminal Cockpit Dashboard v2
+        - Build / CI / tooling
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and what is missing or painful today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior or interface you would like. Include example commands, flags or API fields if relevant.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds or different designs you have considered.
+  - type: textarea
+    id: context
+    attributes:
+      label: Hardware / workload context
+      description: GPU, VRAM, context size, model checkpoint, client/harness and expected usage.
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Compatibility expectations
+      options:
+        - label: This can be implemented as a clean-room original change without copying another inference engine.
+        - label: I understand any kernel change must keep the zero-spill `ptxas -v` rule and preserve correctness/quality gates.
+        - label: I am willing to help test on my hardware.

@@ -66,6 +66,15 @@ static void rotate_suh_fwht128_scalar(const float* x, const uint16_t* suh, int I
     }
 }
 
+static void rotate_suh_fwht128_f16_scalar(const uint16_t* x, const uint16_t* suh, int I,
+                                          float* out) {
+    for (int b = 0; b < I; b += 128) {
+        for (int k = 0; k < 128; ++k)
+            out[b + k] = half_to_float(x[b + k]) * half_to_float(suh[b + k]);
+        fwht128_scalar(out + b);
+    }
+}
+
 static void scale_svh_fwht128_scalar(float* y, int O, const uint16_t* svh) {
     for (int b = 0; b < O; b += 128) {
         fwht128_scalar(y + b);
@@ -392,16 +401,24 @@ static void expert_forward_int8_m_scalar(const ExpertHost& ex, const int8_t* wga
                                          const uint16_t* sdown, const int16_t* gsum,
                                          const int16_t* usum, const int16_t* dsum, Scratch& sc,
                                          int M, const float* const* xin, float* const* out,
-                                         const float* wgt) {
+                                         const float* wgt, bool xf16, bool of16) {
     alignas(64) float sx[kMaxBatch][16];
     for (int m = 0; m < M; ++m) {
-        rotate_suh_fwht128_scalar(xin[m], ex.gate.suh, 2048, sc.xrot + m * 2048);
+        if (xf16)
+            rotate_suh_fwht128_f16_scalar(reinterpret_cast<const uint16_t*>(xin[m]),
+                                          ex.gate.suh, 2048, sc.xrot + m * 2048);
+        else
+            rotate_suh_fwht128_scalar(xin[m], ex.gate.suh, 2048, sc.xrot + m * 2048);
         quantize_act_to_buf_scalar(sc.xrot + m * 2048, 2048, sc.act + size_t(m) * 2048, sx[m]);
         int8_linear_one_scalar(wgate, gsum, sgate, 2048, 512, sc.act + size_t(m) * 2048, sx[m],
                                sc.yg + m * 512);
     }
     for (int m = 0; m < M; ++m) {
-        rotate_suh_fwht128_scalar(xin[m], ex.up.suh, 2048, sc.xrot + m * 2048);
+        if (xf16)
+            rotate_suh_fwht128_f16_scalar(reinterpret_cast<const uint16_t*>(xin[m]),
+                                          ex.up.suh, 2048, sc.xrot + m * 2048);
+        else
+            rotate_suh_fwht128_scalar(xin[m], ex.up.suh, 2048, sc.xrot + m * 2048);
         quantize_act_to_buf_scalar(sc.xrot + m * 2048, 2048, sc.act + size_t(m) * 2048, sx[m]);
         int8_linear_one_scalar(wup, usum, sup, 2048, 512, sc.act + size_t(m) * 2048, sx[m],
                                sc.yu + m * 512);
@@ -427,8 +444,13 @@ static void expert_forward_int8_m_scalar(const ExpertHost& ex, const int8_t* wga
         float* yd = sc.yd + m * 2048;
         scale_svh_fwht128_scalar(yd, 2048, ex.down.svh);
         const float vw = wgt[m];
-        float* o = out[m];
-        for (int i = 0; i < 2048; ++i) o[i] = yd[i] * vw;
+        if (of16) {
+            uint16_t* o16 = reinterpret_cast<uint16_t*>(out[m]);
+            for (int i = 0; i < 2048; ++i) o16[i] = float_to_half_bits(yd[i] * vw);
+        } else {
+            float* o = out[m];
+            for (int i = 0; i < 2048; ++i) o[i] = yd[i] * vw;
+        }
     }
 }
 
@@ -499,8 +521,14 @@ int validate_mul1_impl_scalar(const float* lut) {
 
 // ---- Backend table glue ----
 void be_fwht128(float* v) { fwht128_scalar(v); }
+void be_f32_to_f16(const float* src, uint16_t* dst, int n) {
+    for (int i = 0; i < n; ++i) dst[i] = float_to_half_bits(src[i]);
+}
 void be_rotate(const float* x, const uint16_t* suh, int I, float* out) {
     rotate_suh_fwht128_scalar(x, suh, I, out);
+}
+void be_rotate_f16(const uint16_t* x, const uint16_t* suh, int I, float* out) {
+    rotate_suh_fwht128_f16_scalar(x, suh, I, out);
 }
 void be_scale(float* y, int O, const uint16_t* svh) { scale_svh_fwht128_scalar(y, O, svh); }
 void be_quant_act(const float* x, int I, uint8_t* act, float* sx) {
@@ -523,12 +551,13 @@ void be_forward_direct(int M, const ExpertHost& ex, Scratch& sc, const float* co
                        float* const* out, const float* wgt) {
     expert_forward_direct_m_scalar(ex, sc, M, xin, out, wgt);
 }
-void be_forward_int8(int M, const ExpertHost& ex, const int8_t* wg, const int8_t* wu,
-                     const int8_t* wd, const uint16_t* sg, const uint16_t* su,
-                     const uint16_t* sd, const int16_t* gs, const int16_t* us,
-                     const int16_t* ds, Scratch& sc, const float* const* xin,
-                     float* const* out, const float* wgt) {
-    expert_forward_int8_m_scalar(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, M, xin, out, wgt);
+void be_forward_int8(int M, bool xf16, bool of16, const ExpertHost& ex, const int8_t* wg,
+                     const int8_t* wu, const int8_t* wd, const uint16_t* sg,
+                     const uint16_t* su, const uint16_t* sd, const int16_t* gs,
+                     const int16_t* us, const int16_t* ds, Scratch& sc,
+                     const float* const* xin, float* const* out, const float* wgt) {
+    expert_forward_int8_m_scalar(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, M, xin, out, wgt,
+                                 xf16, of16);
 }
 void be_forward_fp16(int M, const uint16_t* wg, const uint16_t* wu, const uint16_t* wd,
                      Scratch& sc, const float* const* xin, float* const* out,
@@ -547,8 +576,10 @@ const Backend kBackend = {
     be_decode_range,
     be_forward_direct,
     be_forward_int8,
+    be_rotate_f16,
     be_forward_fp16,
     validate_mul1_impl_scalar,
+    be_f32_to_f16,
 };
 
 }  // namespace

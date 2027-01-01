@@ -172,13 +172,19 @@ struct QsaContext {
     // [max_ctx_tokens][3]. nullptr selects the exact text path (scalar
     // position = cell index, bit-identical to Phase 8F).
     const int32_t* mrope_pos3 = nullptr;
+    // Multimodal decode RoPE offset (device scalar). Text decode tokens after a
+    // multimodal prompt carry uniform (t,h,w) = slot + delta; decode/verify
+    // kernels add *rope_pos_off to the RoPE scalar only (KV/pool slot indexing
+    // stays on the un-offset position). Zero keeps text paths bit-identical.
+    int32_t* rope_pos_off = nullptr;
     int attn_splits = 16;
     // Phase 7C-5B: shared large-M prefill raw indexer reach scratch (layers run
-    // sequentially; 512 tokens max per sub-slice). Allocated at context init
-    // (worst-case INT8 raw width) and reused by all layers.
-    int8_t* idx_raw_l = nullptr;       // [512][128] bytes
-    uint16_t* idx_raw_sc_l = nullptr;  // [512][4] f16
-    static constexpr int kIdxRawCap = 512;
+    // sequentially; sized for the full super-chunk pf_slice of 2048 tokens).
+    // Allocated at context init (worst-case INT8 raw width) and reused by all
+    // layers.
+    int8_t* idx_raw_l = nullptr;       // [kIdxRawCap][128] bytes
+    uint16_t* idx_raw_sc_l = nullptr;  // [kIdxRawCap][4] f16
+    static constexpr int kIdxRawCap = 2048;
     // Phase 7C-5B TIER 1A-2 diagnostic (env Q4_PROBE_KV_LRU=1): per-layer /
     // per-round / per-token kept_cells capture for kept-cell LRU overlap study.
     int probe_enabled = 0;

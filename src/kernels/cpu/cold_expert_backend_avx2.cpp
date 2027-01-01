@@ -95,6 +95,21 @@ static void rotate_suh_fwht128_avx2(const float* x, const uint16_t* suh, int I, 
     }
 }
 
+// W7B: same rotation from IEEE binary16 x (FP16 x_host transfer).
+static void rotate_suh_fwht128_f16_avx2(const uint16_t* x, const uint16_t* suh, int I,
+                                        float* out) {
+    for (int b = 0; b < I; b += 128) {
+        for (int k = 0; k < 128; k += 8) {
+            const __m256 xv = _mm256_cvtph_ps(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + b + k)));
+            const __m256 sv = _mm256_cvtph_ps(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(suh + b + k)));
+            _mm256_storeu_ps(out + b + k, _mm256_mul_ps(xv, sv));
+        }
+        fwht128_avx2(out + b);
+    }
+}
+
 static void scale_svh_fwht128_avx2(float* y, int O, const uint16_t* svh) {
     for (int b = 0; b < O; b += 128) {
         fwht128_avx2(y + b);
@@ -728,19 +743,27 @@ static void expert_forward_int8_m_avx2(const ExpertHost& ex, const int8_t* wgate
                                        const uint16_t* sdown, const int16_t* gsum,
                                        const int16_t* usum, const int16_t* dsum, Scratch& sc,
                                        const float* const* xin, float* const* out,
-                                       const float* wgt) {
+                                       const float* wgt, bool xf16, bool of16) {
     const float* xr[kMaxBatch];
     float* yr[kMaxBatch];
     alignas(64) float sx[kMaxBatch][16];
     for (int m = 0; m < M; ++m) {
-        rotate_suh_fwht128_avx2(xin[m], ex.gate.suh, 2048, sc.xrot + m * 2048);
+        if (xf16)
+            rotate_suh_fwht128_f16_avx2(reinterpret_cast<const uint16_t*>(xin[m]),
+                                        ex.gate.suh, 2048, sc.xrot + m * 2048);
+        else
+            rotate_suh_fwht128_avx2(xin[m], ex.gate.suh, 2048, sc.xrot + m * 2048);
         xr[m] = sc.xrot + m * 2048;
         yr[m] = sc.yg + m * 512;
     }
     quantize_tokens(xr, M, 2048, sc.act, sx);
     int8_linear_tokens_avx2(wgate, gsum, sgate, 2048, 512, M, sc.act, sx, yr);
     for (int m = 0; m < M; ++m) {
-        rotate_suh_fwht128_avx2(xin[m], ex.up.suh, 2048, sc.xrot + m * 2048);
+        if (xf16)
+            rotate_suh_fwht128_f16_avx2(reinterpret_cast<const uint16_t*>(xin[m]),
+                                        ex.up.suh, 2048, sc.xrot + m * 2048);
+        else
+            rotate_suh_fwht128_avx2(xin[m], ex.up.suh, 2048, sc.xrot + m * 2048);
         xr[m] = sc.xrot + m * 2048;
         yr[m] = sc.yu + m * 512;
     }
@@ -768,8 +791,19 @@ static void expert_forward_int8_m_avx2(const ExpertHost& ex, const int8_t* wgate
         float* yd = sc.yd + m * 2048;
         scale_svh_fwht128_avx2(yd, 2048, ex.down.svh);
         const float vw = wgt[m];
-        float* o = out[m];
-        for (int i = 0; i < 2048; ++i) o[i] = yd[i] * vw;
+        if (of16) {
+            uint16_t* o16 = reinterpret_cast<uint16_t*>(out[m]);
+            const __m256 vw8 = _mm256_set1_ps(vw);
+            for (int i = 0; i < 2048; i += 8) {
+                const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(yd + i), vw8);
+                const __m128i h =
+                    _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(o16 + i), h);
+            }
+        } else {
+            float* o = out[m];
+            for (int i = 0; i < 2048; ++i) o[i] = yd[i] * vw;
+        }
     }
 }
 
@@ -831,8 +865,21 @@ int validate_mul1_impl_avx2(const float* lut) {
 
 // ---- Backend table glue ----
 void be_fwht128(float* v) { fwht128_avx2(v); }
+void be_f32_to_f16(const float* src, uint16_t* dst, int n) {
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(src + i);
+        const __m128i h =
+            _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), h);
+    }
+    for (; i < n; ++i) dst[i] = float_to_half_bits(src[i]);
+}
 void be_rotate(const float* x, const uint16_t* suh, int I, float* out) {
     rotate_suh_fwht128_avx2(x, suh, I, out);
+}
+void be_rotate_f16(const uint16_t* x, const uint16_t* suh, int I, float* out) {
+    rotate_suh_fwht128_f16_avx2(x, suh, I, out);
 }
 void be_scale(float* y, int O, const uint16_t* svh) { scale_svh_fwht128_avx2(y, O, svh); }
 void be_quant_act(const float* x, int I, uint8_t* act, float* sx) {
@@ -865,28 +912,51 @@ void be_forward_direct(int M, const ExpertHost& ex, Scratch& sc, const float* co
         default: break;
     }
 }
-void be_forward_int8(int M, const ExpertHost& ex, const int8_t* wg, const int8_t* wu,
-                     const int8_t* wd, const uint16_t* sg, const uint16_t* su,
-                     const uint16_t* sd, const int16_t* gs, const int16_t* us,
-                     const int16_t* ds, Scratch& sc, const float* const* xin,
-                     float* const* out, const float* wgt) {
+void be_forward_int8(int M, bool xf16, bool of16, const ExpertHost& ex, const int8_t* wg,
+                     const int8_t* wu, const int8_t* wd, const uint16_t* sg,
+                     const uint16_t* su, const uint16_t* sd, const int16_t* gs,
+                     const int16_t* us, const int16_t* ds, Scratch& sc,
+                     const float* const* xin, float* const* out, const float* wgt) {
+    // W7B: kMaxBatch is 32; AVX2 keeps the 16-row kernel and runs two chained
+    // batches (bit-identical per-row math).
+    if (M > 16) {
+        const float* xin0[kMaxBatch];
+        float* out0[kMaxBatch];
+        float wgt0[kMaxBatch];
+        for (int i = 0; i < 16; ++i) {
+            xin0[i] = xin[i];
+            out0[i] = out[i];
+            wgt0[i] = wgt[i];
+        }
+        be_forward_int8(16, xf16, of16, ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin0, out0,
+                        wgt0);
+        const int m1 = M - 16;
+        for (int i = 0; i < m1; ++i) {
+            xin0[i] = xin[16 + i];
+            out0[i] = out[16 + i];
+            wgt0[i] = wgt[16 + i];
+        }
+        be_forward_int8(m1, xf16, of16, ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin0, out0,
+                        wgt0);
+        return;
+    }
     switch (M) {
-        case 1: expert_forward_int8_m_avx2<1>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 2: expert_forward_int8_m_avx2<2>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 3: expert_forward_int8_m_avx2<3>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 4: expert_forward_int8_m_avx2<4>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 5: expert_forward_int8_m_avx2<5>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 6: expert_forward_int8_m_avx2<6>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 7: expert_forward_int8_m_avx2<7>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 8: expert_forward_int8_m_avx2<8>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 9: expert_forward_int8_m_avx2<9>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 10: expert_forward_int8_m_avx2<10>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 11: expert_forward_int8_m_avx2<11>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 12: expert_forward_int8_m_avx2<12>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 13: expert_forward_int8_m_avx2<13>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 14: expert_forward_int8_m_avx2<14>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 15: expert_forward_int8_m_avx2<15>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
-        case 16: expert_forward_int8_m_avx2<16>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt); break;
+        case 1: expert_forward_int8_m_avx2<1>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 2: expert_forward_int8_m_avx2<2>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 3: expert_forward_int8_m_avx2<3>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 4: expert_forward_int8_m_avx2<4>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 5: expert_forward_int8_m_avx2<5>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 6: expert_forward_int8_m_avx2<6>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 7: expert_forward_int8_m_avx2<7>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 8: expert_forward_int8_m_avx2<8>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 9: expert_forward_int8_m_avx2<9>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 10: expert_forward_int8_m_avx2<10>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 11: expert_forward_int8_m_avx2<11>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 12: expert_forward_int8_m_avx2<12>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 13: expert_forward_int8_m_avx2<13>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 14: expert_forward_int8_m_avx2<14>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 15: expert_forward_int8_m_avx2<15>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
+        case 16: expert_forward_int8_m_avx2<16>(ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt, xf16, of16); break;
         default: break;
     }
 }
@@ -925,8 +995,10 @@ const Backend kBackend = {
     be_decode_range,
     be_forward_direct,
     be_forward_int8,
+    be_rotate_f16,
     be_forward_fp16,
     validate_mul1_impl_avx2,
+    be_f32_to_f16,
 };
 
 }  // namespace

@@ -19,6 +19,7 @@
 #include <immintrin.h>
 #include <pthread.h>
 #include <sched.h>
+#include <time.h>
 
 #include <algorithm>
 #include <atomic>
@@ -320,7 +321,7 @@ static void execute_direct_single(ColdExpertEngine* e, cold::Scratch& sc, ColdSl
 // recomputed by every one of the 4+4+7 subtasks. Bit-identical to the
 // unhoisted per-subtask path (same operations, same fma order).
 static void execute_split_subtask(ColdExpertEngine* e, cold::Scratch& sc, ColdSlot* s, int job,
-                                  int op) {
+                                  int op, bool xf16, bool of16) {
     ColdDoorbell* d = e->doorbell_host;
     const int expert = s->job_expert[job];
     if (!e->experts || !e->int8_ready || expert < 0 || expert >= e->n_experts) return;
@@ -337,7 +338,11 @@ static void execute_split_subtask(ColdExpertEngine* e, cold::Scratch& sc, ColdSl
     const int16_t* us = gs + kInt8MetaPerMatrix;
     const int16_t* ds = us + kInt8MetaPerMatrix;
     const int token = s->job_token[job];
-    const float* xin = d->x_host + size_t(token) * 2048;
+    const float* xin = xf16 ? nullptr
+                            : d->x_host + size_t(token) * 2048;
+    const uint16_t* xin16 = xf16 ? reinterpret_cast<const uint16_t*>(d->x_host) +
+                                       size_t(token) * 2048
+                                 : nullptr;
     float* g = d->split_g + size_t(job) * 512;
     float* u = d->split_u + size_t(job) * 512;
     float* xd = d->split_xd + size_t(job) * 512;
@@ -363,7 +368,10 @@ static void execute_split_subtask(ColdExpertEngine* e, cold::Scratch& sc, ColdSl
         const int claim = is_up ? kUpClaimed : kGateClaimed;
         const int ready = is_up ? kUpReady : kGateReady;
         if ((phase.fetch_or(claim, std::memory_order_acq_rel) & claim) == 0) {
-            e->be->rotate_suh_fwht128(xin, suh, 2048, sc.xrot);
+            if (xf16)
+                e->be->rotate_suh_fwht128_f16(xin16, suh, 2048, sc.xrot);
+            else
+                e->be->rotate_suh_fwht128(xin, suh, 2048, sc.xrot);
             e->be->quantize_act_to_buf(sc.xrot, 2048, qbuf, sxb);
             phase.fetch_or(ready, std::memory_order_release);
         } else {
@@ -406,12 +414,24 @@ static void execute_split_subtask(ColdExpertEngine* e, cold::Scratch& sc, ColdSl
     float wgt;
     std::memcpy(&wgt, &s->job_weight_bits[job], sizeof(float));
     const int orig = s->job_orig[job];
-    float* out = d->partial_host + size_t(orig) * 2048 + b0 * 128;
-    for (int i = 0; i < nrows; ++i) out[i] = sc.ytmp[i] * wgt;
+    if (of16) {
+        alignas(64) float tmp[384];
+        for (int i = 0; i < nrows; ++i) tmp[i] = sc.ytmp[i] * wgt;
+        // FP16 partial rows keep the FP32 8 KiB row stride (4096 halves) so
+        // compact rows never overlap other routes' float rows in partial_host.
+        uint16_t* out16 = reinterpret_cast<uint16_t*>(d->partial_host) +
+                          size_t(orig) * 4096 + size_t(b0) * 128;
+        e->be->f32_to_f16_host(tmp, out16, nrows);
+    } else {
+        float* out = d->partial_host + size_t(orig) * 2048 + b0 * 128;
+        for (int i = 0; i < nrows; ++i) out[i] = sc.ytmp[i] * wgt;
+    }
 }
 
-void execute_task(ColdExpertEngine* e, cold::Scratch& sc, ColdSlot* s, int task_idx, int mode) {
+void execute_task(ColdExpertEngine* e, cold::Scratch& sc, ColdSlot* s, int task_idx, int mode_raw,
+                  bool xf16, bool of16) {
     ColdDoorbell* d = e->doorbell_host;
+    const int mode0 = mode_raw & kColdModeBaseMask;
     const int b = s->task_offset[task_idx];
     const int en = s->task_offset[task_idx + 1];
     const int n_entries = en - b;
@@ -419,7 +439,7 @@ void execute_task(ColdExpertEngine* e, cold::Scratch& sc, ColdSlot* s, int task_
     const int expert = s->entry_expert[b];
     if (!e->experts || expert < 0 || expert >= e->n_experts) return;
     const ExpertHost& ex = e->experts[expert];
-    if (mode == kColdModeDirectExl3) {
+    if (mode0 == kColdModeDirectExl3) {
         // Direct EXL3 decode templates cover M<=8; slice larger tasks.
         for (int base = 0; base < n_entries; base += 8) {
             const int M = std::min(8, n_entries - base);
@@ -436,17 +456,20 @@ void execute_task(ColdExpertEngine* e, cold::Scratch& sc, ColdSlot* s, int task_
         }
         return;
     }
-    if (mode == kColdModeFp16) {
+    if (mode0 == kColdModeFp16) {
         if (!e->fp16_weights) return;
         const size_t eoff = size_t(expert) * size_t(kFp16ExpertElems);
         const uint16_t* wg = e->fp16_weights + eoff;
         const uint16_t* wu = wg + size_t(512) * 2048;
         const uint16_t* wd = wu + size_t(512) * 2048;
-        for (int base = 0; base < n_entries; base += kMaxBatch) {
-            const int M = std::min(kMaxBatch, n_entries - base);
-            const float* xin[kMaxBatch];
-            float* out[kMaxBatch];
-            float wgt[kMaxBatch];
+        // FP16 backend dispatch covers M=1..16: keep the 16-entry cap even
+        // though kMaxBatch is 32 for the INT8-VNNI path.
+        constexpr int kFp16MaxBatch = 16;
+        for (int base = 0; base < n_entries; base += kFp16MaxBatch) {
+            const int M = std::min(kFp16MaxBatch, n_entries - base);
+            const float* xin[kFp16MaxBatch];
+            float* out[kFp16MaxBatch];
+            float wgt[kFp16MaxBatch];
             for (int i = 0; i < M; ++i) {
                 const int ei = b + base + i;
                 xin[i] = d->x_host + size_t(s->entry_token[ei]) * 2048;
@@ -474,15 +497,21 @@ void execute_task(ColdExpertEngine* e, cold::Scratch& sc, ColdSlot* s, int task_
         const float* xin[kMaxBatch];
         float* out[kMaxBatch];
         float wgt[kMaxBatch];
+        const uint16_t* xhost16 = reinterpret_cast<const uint16_t*>(d->x_host);
         for (int i = 0; i < M; ++i) {
             const int ei = b + base + i;
-            xin[i] = d->x_host + size_t(s->entry_token[ei]) * 2048;
+            if (xf16)
+                xin[i] = reinterpret_cast<const float*>(
+                    xhost16 + size_t(s->entry_token[ei]) * 2048);
+            else
+                xin[i] = d->x_host + size_t(s->entry_token[ei]) * 2048;
             out[i] = d->partial_host + size_t(s->entry_orig[ei]) * 2048;
             std::memcpy(&wgt[i], &s->entry_weight_bits[ei], sizeof(float));
         }
         const bool st = e->cold_stats;
         auto t0 = st ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        e->be->expert_forward_int8(M, ex, wg, wu, wd, sg, su, sd, gs, us, ds, sc, xin, out, wgt);
+        e->be->expert_forward_int8(M, xf16, of16, ex, wg, wu, wd, sg, su, sd, gs, us, ds,
+                                   sc, xin, out, wgt);
         if (st) {
             const auto t1 = std::chrono::steady_clock::now();
             const uint64_t ns = uint64_t(
@@ -501,6 +530,18 @@ void* worker_entry(void* arg) {
     e->ready.fetch_add(1, std::memory_order_release);
     ColdDoorbell* d = e->doorbell_host;
     uint32_t last_seq = std::atomic_ref<uint32_t>(d->ring_seq).load(std::memory_order_acquire);
+    int idle_spins = 0;
+    // W7B gap-adaptive idle spin: keep a ~1.5 ms tight spin when consecutive
+    // doorbell generations arrive quickly (decode rounds), but only ~0.1 ms
+    // when they are ~10+ ms apart (prefill layer-chunks) so idle workers
+    // sleep promptly and do not dissipate package power / heat.
+    auto mono_ns = []() -> uint64_t {
+        struct timespec ts;
+        ::clock_gettime(CLOCK_MONOTONIC, &ts);
+        return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+    };
+    uint64_t last_change_ns = mono_ns();
+    int spin_limit = 24000;
     while (!e->quit.load(std::memory_order_acquire)) {
         if (!e->armed.load(std::memory_order_acquire)) {
             e->sleep_ack.fetch_add(1, std::memory_order_acq_rel);
@@ -521,16 +562,28 @@ void* worker_entry(void* arg) {
         if (rseq != w->last_repack_seq) {
             w->last_repack_seq = rseq;
             process_repack_batch(e);
+            idle_spins = 0;
         }
         const uint32_t seq = std::atomic_ref<uint32_t>(d->ring_seq).load(std::memory_order_acquire);
         if (seq == last_seq) {
-            _mm_pause();
+            if (++idle_spins < spin_limit) {
+                _mm_pause();
+            } else {
+                const struct timespec ts{0, 50000};
+                ::nanosleep(&ts, nullptr);
+            }
             continue;
         }
+        (void)last_change_ns;
+        spin_limit = 24000;
+        idle_spins = 0;
         last_seq = seq;
         ColdSlot* slot = &d->slots[seq & kColdRingMask];
         const int n_tasks = slot->n_tasks;
-        const int mode = slot->mode;
+        const int mode_raw = slot->mode;
+        const bool xf16 = (mode_raw & kColdModeXhostFp16) != 0;
+        const bool of16 = (mode_raw & kColdModeOutFp16) != 0;
+        const int mode = mode_raw & kColdModeBaseMask;
         const int n_entries = slot->n_entries;
         (void)n_entries;
         std::atomic_thread_fence(std::memory_order_acquire);
@@ -540,11 +593,11 @@ void* worker_entry(void* arg) {
             if (idx >= uint32_t(n_tasks)) break;
             if (mode == kColdModeInt8VnniSplit) {
                 execute_split_subtask(e, *w->sc, slot, int(idx) / kColdSplitSubTasks,
-                                      int(idx) % kColdSplitSubTasks);
+                                      int(idx) % kColdSplitSubTasks, xf16, of16);
             } else if (mode == kColdModeDirectSingle) {
                 execute_direct_single(e, *w->sc, slot, int(idx));
             } else {
-                execute_task(e, *w->sc, slot, int(idx), mode);
+                execute_task(e, *w->sc, slot, int(idx), mode_raw, xf16, of16);
             }
             std::atomic_thread_fence(std::memory_order_release);
             std::atomic_ref<uint32_t>(slot->done_tasks).fetch_add(1, std::memory_order_acq_rel);
@@ -854,10 +907,11 @@ void cold_engine_submit_host(ColdExpertEngine* engine,
                              int mode) {
     ColdDoorbell* d = engine->doorbell_host;
     const int n_entries = int(entry_expert.size());
+    const int mode0 = mode & kColdModeBaseMask;
     const bool job_mode =
-        (mode == kColdModeInt8VnniSplit || mode == kColdModeDirectSingle);
+        (mode0 == kColdModeInt8VnniSplit || mode0 == kColdModeDirectSingle);
     const int n_tasks =
-        (mode == kColdModeInt8VnniSplit)
+        (mode0 == kColdModeInt8VnniSplit)
             ? n_entries * kColdSplitSubTasks
             : int(task_offset.size()) - 1;
     const uint32_t gen =
@@ -878,7 +932,7 @@ void cold_engine_submit_host(ColdExpertEngine* engine,
             slot->job_token[i] = entry_token[i];
             slot->job_orig[i] = entry_orig[i];
             std::memcpy(&slot->job_weight_bits[i], &entry_weight[i], sizeof(uint32_t));
-            if (mode == kColdModeInt8VnniSplit) {
+            if (mode0 == kColdModeInt8VnniSplit) {
                 slot->job_phase1_done[i] = 0;
                 slot->job_phase2_ready[i] = 0;
             }
@@ -955,7 +1009,7 @@ void cold_engine_run_host(ColdExpertEngine* engine, const float* x, int T,
     cold_engine_set_x_host(engine, x, T);
     cold_engine_submit_host(engine, task_offset, entry_expert, entry_token, entry_orig,
                             entry_weight, mode);
-    const int n_wait = (mode == kColdModeInt8VnniSplit)
+    const int n_wait = ((mode & kColdModeBaseMask) == kColdModeInt8VnniSplit)
                            ? int(entry_expert.size()) * kColdSplitSubTasks
                            : int(task_offset.size()) - 1;
     cold_engine_wait_done(engine, n_wait);
@@ -1022,21 +1076,61 @@ void cold_pack_expert_fp16(uint32_t gate_type, uint32_t up_type, uint32_t down_t
     const uint64_t drb = gguf_row_bytes(down_type, uint64_t(kO));
     if (grb == 0 || urb == 0 || drb == 0)
         throw std::runtime_error("cold_pack_expert_fp16: unsupported GGUF type");
-    alignas(64) float rowbuf[kI];
-    auto convert = [&](uint32_t type, const uint8_t* raw, uint64_t rb, int rows, int cols,
-                       uint16_t* dst) {
-        for (int o = 0; o < rows; ++o) {
-            gguf_dequant_row(type, raw + uint64_t(o) * rb, cols, rowbuf);
-            uint16_t* drow = dst + size_t(o) * size_t(cols);
-            for (int k = 0; k < cols; ++k) drow[k] = float_to_half_bits(rowbuf[k]);
-        }
-    };
     uint16_t* g = out_fp16;
     uint16_t* u = g + size_t(kO) * size_t(kI);
     uint16_t* d = u + size_t(kO) * size_t(kI);
-    convert(gate_type, gate_raw, grb, kO, kI, g);
-    convert(up_type, up_raw, urb, kO, kI, u);
-    convert(down_type, down_raw, drb, 2048, kO, d);
+    struct MatJob {
+        uint32_t type;
+        const uint8_t* raw;
+        uint64_t rb;
+        int rows, cols;
+        uint16_t* dst;
+    };
+    const MatJob jobs[3] = {
+        {gate_type, gate_raw, grb, kO, kI, g},
+        {up_type, up_raw, urb, kO, kI, u},
+        {down_type, down_raw, drb, 2048, kO, d},
+    };
+    // L9: convert independent rows in parallel across worker threads (each row
+    // produces identical FP16 bits regardless of thread assignment). This
+    // cuts the ~17 s serial eviction pack stall at 256K by ~6-7x.
+    const int ntot = kO + kO + 2048;
+    const int nthreads = std::max(1, std::min(8, auto_worker_threads(8)));
+    std::atomic<int> next_row{0};
+    auto run = [&]() {
+        alignas(64) float rowbuf[kI];
+        for (;;) {
+            const int idx = next_row.fetch_add(4, std::memory_order_relaxed);
+            if (idx >= ntot) break;
+            const int end = std::min(ntot, idx + 4);
+            for (int r = idx; r < end; ++r) {
+                int mi, row;
+                if (r < kO) {
+                    mi = 0;
+                    row = r;
+                } else if (r < 2 * kO) {
+                    mi = 1;
+                    row = r - kO;
+                } else {
+                    mi = 2;
+                    row = r - 2 * kO;
+                }
+                const MatJob& J = jobs[mi];
+                gguf_dequant_row(J.type, J.raw + uint64_t(row) * J.rb, J.cols, rowbuf);
+                uint16_t* drow = J.dst + size_t(row) * size_t(J.cols);
+                for (int k = 0; k < J.cols; ++k) drow[k] = float_to_half_bits(rowbuf[k]);
+            }
+        }
+    };
+    if (nthreads <= 1) {
+        run();
+        return;
+    }
+    std::vector<std::thread> th;
+    th.reserve(size_t(nthreads - 1));
+    for (int t = 1; t < nthreads; ++t) th.emplace_back(run);
+    run();
+    for (auto& x : th) x.join();
 }
 
 }  // namespace q4

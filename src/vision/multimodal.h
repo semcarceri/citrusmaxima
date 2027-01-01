@@ -40,11 +40,14 @@ struct PreparedVisionImage {
 // Phase 12C: optional transient-VRAM hooks around the vision encode.
 //   ensure(peak_bytes, err): runs after prepare_image (so the exact patch /
 //     token counts are known) and before vision_encode allocates any GPU
-//     scratch.  The server engine uses this to reclaim grown elastic KV and,
-//     only if free VRAM < peak + 64 MiB, yield lendable hot-expert tail VM
-//     chunks until the encode fits.
+//     scratch. When free VRAM < peak + 64 MiB the server engine FIRST yields
+//     lendable hot-expert tail VM chunks (KV pages untouched, kv_reset_epoch
+//     unchanged, so prefix anchors survive new-image requests); reclaiming
+//     grown KV is only a last resort when yielding all lendable experts
+//     cannot fit the encode.
 //   release(err): runs after vision_encode has freed every device buffer (on
-//     both success and failure), restoring any yielded hot-expert slots.
+//     both success and failure), restoring exactly the borrowed hot-expert
+//     slots before any LLM token runs.
 // When ensure is not provided, encode behavior is bit-identical to before.
 struct VisionVramHooks {
     std::function<bool(uint64_t needed_bytes, std::string& err)> ensure;
@@ -67,5 +70,11 @@ bool build_multimodal_prompt(const std::vector<uint32_t>& prompt_with_pads,
                              const std::vector<PreparedVisionImage>& images,
                              std::vector<uint32_t>& expanded_ids, MultimodalInput& mm,
                              std::string& err);
+// Pointer overload: avoids copying cached PreparedVisionImage entries into a
+// temporary vector (the caller keeps the pointed-to images alive during call).
+bool build_multimodal_prompt_ptrs(const std::vector<uint32_t>& prompt_with_pads,
+                                  const std::vector<const PreparedVisionImage*>& images,
+                                  std::vector<uint32_t>& expanded_ids, MultimodalInput& mm,
+                                  std::string& err);
 
 }  // namespace q4::vision

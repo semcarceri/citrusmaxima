@@ -229,7 +229,9 @@ bool base64_decode(const std::string& in, std::vector<uint8_t>& out, std::string
     return true;
 }
 
-bool decode_image_ref(const std::string& ref, rgb_image& out, std::string& err) {
+bool resolve_image_ref_bytes(const std::string& ref, std::vector<uint8_t>& bytes,
+                             std::string& err) {
+    bytes.clear();
     std::string r = ref;
     if (r.empty()) {
         err = "image reference is empty";
@@ -246,9 +248,7 @@ bool decode_image_ref(const std::string& ref, rgb_image& out, std::string& err) 
             err = "data URI is not base64-encoded";
             return false;
         }
-        std::vector<uint8_t> bytes;
-        if (!base64_decode(r.substr(comma + 1), bytes, err)) return false;
-        return decode_image_memory(bytes.data(), bytes.size(), out, err);
+        return base64_decode(r.substr(comma + 1), bytes, err);
     }
     if (r.rfind("http://", 0) == 0 || r.rfind("https://", 0) == 0) {
         err = "http(s) image_url is not supported; pass a data: URI or local file";
@@ -256,19 +256,33 @@ bool decode_image_ref(const std::string& ref, rgb_image& out, std::string& err) 
     }
     if (r.rfind("file://", 0) == 0) r = r.substr(7);
     {
-        std::ifstream probe(r, std::ios::binary);
-        if (probe.good()) return decode_image_file(r, out, err);
+        std::ifstream f(r, std::ios::binary | std::ios::ate);
+        if (f) {
+            const std::streamoff sz = f.tellg();
+            if (sz <= 0) {
+                err = "empty image file: " + r;
+                return false;
+            }
+            bytes.resize(static_cast<size_t>(sz));
+            f.seekg(0);
+            if (!f.read(reinterpret_cast<char*>(bytes.data()), sz)) {
+                err = "cannot read image: " + r;
+                bytes.clear();
+                return false;
+            }
+            return true;
+        }
     }
     // Fall back to raw base64 payload.
-    std::vector<uint8_t> bytes;
-    if (base64_decode(ref, bytes, err) && bytes.size() >= 8) {
-        std::string derr;
-        if (decode_image_memory(bytes.data(), bytes.size(), out, derr)) return true;
-        err = derr;
-        return false;
-    }
+    if (base64_decode(ref, bytes, err) && bytes.size() >= 8) return true;
     err = "cannot resolve image reference (not a data URI, existing file, or base64 image)";
     return false;
+}
+
+bool decode_image_ref(const std::string& ref, rgb_image& out, std::string& err) {
+    std::vector<uint8_t> bytes;
+    if (!resolve_image_ref_bytes(ref, bytes, err)) return false;
+    return decode_image_memory(bytes.data(), bytes.size(), out, err);
 }
 
 image_size vision_smart_resize(int width, int height, int factor, int min_pixels,

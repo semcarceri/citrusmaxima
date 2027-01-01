@@ -240,18 +240,25 @@ __global__ void qsa_q_prepare_kernel(const float* __restrict__ qg,
                                      const float* __restrict__ q_norm_g,
                                      float* __restrict__ qn, float theta_step, int T,
                                      const int32_t* __restrict__ pos_dev,
-                                     const int32_t* __restrict__ p3 = nullptr) {
+                                     const int32_t* __restrict__ p3,
+                                     const int32_t* __restrict__ rope_off) {
     const int blk = blockIdx.x;
     const int t = blk / kHeads;
     const int h = blk % kHeads;
     if (t >= T) return;
     const int pos0 = *pos_dev;
+    const int slot = pos0 + t;
     const int lane = threadIdx.x & 31;
     const float* src = qg + size_t(t) * 8192 + h * 512;
     float* dst = qn + (size_t(t) * kHeads + h) * kD;
     const int32_t* tokp = nullptr;
-    if constexpr (MROPE) tokp = p3 + 3 * size_t(pos0 + t);
-    warp_norm_rope_store<256, false, MROPE>(src, dst, q_norm_g, pos0 + t, theta_step, lane,
+    int eff = slot;
+    if constexpr (MROPE) {
+        tokp = p3 + 3 * size_t(slot);
+    } else {
+        eff += (rope_off != nullptr) ? *rope_off : 0;
+    }
+    warp_norm_rope_store<256, false, MROPE>(src, dst, q_norm_g, eff, theta_step, lane,
                                             tokp);
 }
 
@@ -270,7 +277,8 @@ __global__ void qsa_kv_index_kernel(const float* __restrict__ kproj,
                                     const int32_t* __restrict__ pt,
                                     float* __restrict__ qidx, float theta_step,
                                     const int32_t* __restrict__ pos_dev, int T,
-                                    const int32_t* __restrict__ p3 = nullptr) {
+                                    const int32_t* __restrict__ p3,
+                                    const int32_t* __restrict__ rope_off) {
     const int blk = blockIdx.x;
     const int t = blk / 9;
     const int role = blk % 9;
@@ -281,13 +289,15 @@ __global__ void qsa_kv_index_kernel(const float* __restrict__ kproj,
     const int page = pt[pos >> 7];
     const int off = pos & 127;
     const size_t cell = size_t(page) * kPage + size_t(off);
+    int eff = pos;
+    if constexpr (!MROPE) eff += (rope_off != nullptr) ? *rope_off : 0;
     if (role < 2) {
         const int g = role;
         const float* src = kproj + size_t(t) * kKvDim + g * kD;
         const int32_t* tokp = nullptr;
         if constexpr (MROPE) tokp = p3 + 3 * size_t(pos);
         warp_norm_rope_quant_store_256<MROPE>(src, k_pool + cell * kKvDim + g * kD,
-                                              k_scale + cell * 16 + g * 8, k_norm_g, pos,
+                                              k_scale + cell * 16 + g * 8, k_norm_g, eff,
                                               theta_step, lane, tokp);
     } else if (role < 4) {
         const int g = role - 2;
@@ -300,7 +310,7 @@ __global__ void qsa_kv_index_kernel(const float* __restrict__ kproj,
         float* dst = qidx + (size_t(t) * kIdxHeads + j) * kIdxDim;
         const int32_t* tokp = nullptr;
         if constexpr (MROPE) tokp = p3 + 3 * size_t(pos);
-        warp_norm_rope_store<128, false, MROPE>(src, dst, iq_norm_g, pos, theta_step, lane,
+        warp_norm_rope_store<128, false, MROPE>(src, dst, iq_norm_g, eff, theta_step, lane,
                                                 tokp);
     } else {
         const float* src = idx_qk + size_t(t) * 640 + 512;
@@ -320,7 +330,8 @@ __global__ void qsa_pool_kernel(const int8_t* __restrict__ idx_ring,
                                 uint16_t* __restrict__ idx_scale,
                                 const float* __restrict__ ik_norm_g,
                                 float theta_step, const int32_t* __restrict__ pos_dev, int T,
-                                const int32_t* __restrict__ p3 = nullptr) {
+                                const int32_t* __restrict__ p3,
+                                const int32_t* __restrict__ rope_off) {
     const int t = blockIdx.x;
     if (t >= T) return;
     const int pos0 = *pos_dev;
@@ -348,8 +359,13 @@ __global__ void qsa_pool_kernel(const int8_t* __restrict__ idx_ring,
     // RMSNorm then IMRoPE at the first member's position (text: p_first).
     const int p_first = p - 3;
     const int32_t* f3 = nullptr;
-    if constexpr (MROPE) f3 = p3 + 3 * size_t(p_first);
-    float phi = mrope_phi_base<MROPE>(lane, p_first, f3);
+    int eff_first = p_first;
+    if constexpr (MROPE) {
+        f3 = p3 + 3 * size_t(p_first);
+    } else {
+        eff_first += (rope_off != nullptr) ? *rope_off : 0;
+    }
+    float phi = mrope_phi_base<MROPE>(lane, eff_first, f3);
     for (int j = 0; j < lane; ++j) phi *= theta_step;
     const float cs = cosf(phi);
     const float sn = sinf(phi);
@@ -472,6 +488,52 @@ __global__ void __launch_bounds__(128) qsa_pool_score_kernel(
     }
     const int w0 = part * 4 + warp;  // 0..31 within this token
     for (int j = w0; j < n_vis; j += kScoreBlocks * 4) {
+        const uint32_t raw =
+            *reinterpret_cast<const uint32_t*>(idx_pool + size_t(j) * 128 + lane * 4);
+        const float s = h2f(idx_scale[size_t(j) * 4 + (lane >> 3)]);
+        const float f0 = float(static_cast<int8_t>(raw)) * s;
+        const float f1 = float(static_cast<int8_t>(raw >> 8)) * s;
+        const float f2 = float(static_cast<int8_t>(raw >> 16)) * s;
+        const float f3 = float(static_cast<int8_t>(raw >> 24)) * s;
+        float a = 0.0f;
+#pragma unroll
+        for (int h = 0; h < kIdxHeads; ++h) {
+            float dot = fmaf(qreg[h][0], f0, fmaf(qreg[h][1], f1, fmaf(qreg[h][2], f2, qreg[h][3] * f3)));
+            dot = warp_sum_f(dot);
+            a = fmaf(fmaxf(dot, 0.0f), kIdxScale, a);
+        }
+        if (lane == 0) pool_scores[size_t(t) * max_pools + j] = a;
+    }
+}
+
+// Linear/decode multi-CTA pool-score kernel: identical per-(t,j) body to
+// qsa_pool_score_kernel (one warp owns pool j, fixed h=0..3 fmaf + warp_sum_f
+// + ReLU/kIdxScale order), but a 2-D grid (pool-worker block, token) so
+// decode fills all SMs instead of T * kScoreBlocks CTAs. Every (t,j) is
+// still computed by exactly one warp in the same arithmetic order, so
+// pool_scores is bit-identical.
+__global__ void __launch_bounds__(128) qsa_pool_score_multi_kernel(
+    const float* __restrict__ qidx, const int8_t* __restrict__ idx_pool,
+    const uint16_t* __restrict__ idx_scale, float* __restrict__ pool_scores,
+    int max_pools, int T, const int32_t* __restrict__ pos_dev) {
+    const int part = blockIdx.x;
+    const int t = blockIdx.y;
+    if (t >= T) return;
+    const int p = (*pos_dev) + t;
+    const int n_vis = (p + 1) >> 2;
+    if (n_vis <= kMaxSelPools) return;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const float* qbase = qidx + size_t(t) * kIdxHeads * kIdxDim;
+    float qreg[4][4];
+#pragma unroll
+    for (int h = 0; h < kIdxHeads; ++h) {
+        const float4 qv = *reinterpret_cast<const float4*>(qbase + h * kIdxDim + lane * 4);
+        qreg[h][0] = qv.x; qreg[h][1] = qv.y; qreg[h][2] = qv.z; qreg[h][3] = qv.w;
+    }
+    const int w0 = part * 4 + warp;
+    const int wstride = int(gridDim.x) * 4;
+    for (int j = w0; j < n_vis; j += wstride) {
         const uint32_t raw =
             *reinterpret_cast<const uint32_t*>(idx_pool + size_t(j) * 128 + lane * 4);
         const float s = h2f(idx_scale[size_t(j) * 4 + (lane >> 3)]);
@@ -1182,16 +1244,18 @@ __global__ void qsa_probe_record_kernel(int slot, int32_t* round_dev, int32_t* b
 __global__ void qsa_q_prepare_tree_kernel(const float* __restrict__ qg,
                                           const float* __restrict__ q_norm_g,
                                           float* __restrict__ qn, float theta_step,
-                                          const TreeMeta* __restrict__ meta, int T) {
+                                          const TreeMeta* __restrict__ meta, int T,
+                                          const int32_t* __restrict__ rope_off) {
     const int blk = blockIdx.x;
     const int t = blk / kHeads;
     const int h = blk % kHeads;
     if (t >= T) return;
     const int pos = meta->pos[t];
+    const int eff = pos + ((rope_off != nullptr) ? *rope_off : 0);
     const int lane = threadIdx.x & 31;
     const float* src = qg + size_t(t) * 8192 + h * 512;
     float* dst = qn + (size_t(t) * kHeads + h) * kD;
-    warp_norm_rope_store<256, false>(src, dst, q_norm_g, pos, theta_step, lane);
+    warp_norm_rope_store<256, false>(src, dst, q_norm_g, eff, theta_step, lane);
 }
 
 __global__ void qsa_kv_tree_index_kernel(const float* __restrict__ kproj,
@@ -1206,19 +1270,21 @@ __global__ void qsa_kv_tree_index_kernel(const float* __restrict__ kproj,
                                          int8_t* __restrict__ idx_tree,
                                          uint16_t* __restrict__ idx_tree_sc,
                                          float* __restrict__ qidx, float theta_step,
-                                         const TreeMeta* __restrict__ meta, int slot, int T) {
+                                         const TreeMeta* __restrict__ meta, int slot, int T,
+                                         const int32_t* __restrict__ rope_off) {
     const int blk = blockIdx.x;
     const int t = blk / 9;
     const int role = blk % 9;
     if (t >= T) return;
     const int pos = meta->pos[t];
+    const int eff = pos + ((rope_off != nullptr) ? *rope_off : 0);
     const int lane = threadIdx.x & 31;
     const size_t node = size_t(slot) * 16 + size_t(t);
     if (role < 2) {
         const int g = role;
         const float* src = kproj + size_t(t) * kKvDim + g * kD;
         warp_norm_rope_quant_store_256(src, k_tree + node * kKvDim + g * kD,
-                                       k_tree_sc + node * 16 + g * 8, k_norm_g, pos,
+                                       k_tree_sc + node * 16 + g * 8, k_norm_g, eff,
                                        theta_step, lane);
     } else if (role < 4) {
         const int g = role - 2;
@@ -1229,7 +1295,7 @@ __global__ void qsa_kv_tree_index_kernel(const float* __restrict__ kproj,
         const int j = role - 4;
         const float* src = idx_qk + size_t(t) * 640 + j * kIdxDim;
         float* dst = qidx + (size_t(t) * kIdxHeads + j) * kIdxDim;
-        warp_norm_rope_store<128, false>(src, dst, iq_norm_g, pos, theta_step, lane);
+        warp_norm_rope_store<128, false>(src, dst, iq_norm_g, eff, theta_step, lane);
     } else {
         const float* src = idx_qk + size_t(t) * 640 + 512;
         warp_quant_store_128(src, idx_tree + node * kIdxDim, idx_tree_sc + node * 4, lane);
@@ -1243,7 +1309,8 @@ __global__ void qsa_tree_pool_kernel(const int8_t* __restrict__ idx_ring,
                                      int8_t* __restrict__ pool_tree,
                                      uint16_t* __restrict__ pool_tree_sc,
                                      const float* __restrict__ ik_norm_g, float theta_step,
-                                     const TreeMeta* __restrict__ meta, int slot, int T) {
+                                     const TreeMeta* __restrict__ meta, int slot, int T,
+                                     const int32_t* __restrict__ rope_off) {
     const int t = blockIdx.x;
     if (t >= T) return;
     const int pos = meta->pos[t];
@@ -1279,7 +1346,8 @@ __global__ void qsa_tree_pool_kernel(const int8_t* __restrict__ idx_ring,
     ss = warp_sum_f(ss);
     const float inv = 1.0f / sqrtf(ss / 128.0f + kEps);
     const int p_first = pos - 3;
-    float phi = float(p_first);
+    const int eff_first = p_first + ((rope_off != nullptr) ? *rope_off : 0);
+    float phi = float(eff_first);
     for (int j = 0; j < lane; ++j) phi *= theta_step;
     const float cs = cosf(phi);
     const float sn = sinf(phi);
@@ -1857,19 +1925,26 @@ __global__ void qsa_q_prepare_q4_kernel(const float* __restrict__ qg,
                                         const float* __restrict__ q_norm_g,
                                         float* __restrict__ qn, float theta_step, int T,
                                         const int32_t* __restrict__ pos_dev,
-                                        const int32_t* __restrict__ p3 = nullptr) {
+                                        const int32_t* __restrict__ p3,
+                                        const int32_t* __restrict__ rope_off) {
     const int blk = blockIdx.x;
     const int t = blk / kHeads;
     const int h = blk % kHeads;
     if (t >= T) return;
     const int pos0 = *pos_dev;
+    const int slot = pos0 + t;
     const int lane = threadIdx.x & 31;
     const float* src = qg + size_t(t) * 8192 + h * 512;
     float* dst = qn + (size_t(t) * kHeads + h) * kD;
     float v0[4], v1[4];
     const int32_t* tokp = nullptr;
-    if constexpr (MROPE) tokp = p3 + 3 * size_t(pos0 + t);
-    qsa_norm_rope_rot_256<MROPE>(src, q_norm_g, pos0 + t, theta_step, lane, v0, v1, tokp);
+    int eff = slot;
+    if constexpr (MROPE) {
+        tokp = p3 + 3 * size_t(slot);
+    } else {
+        eff += (rope_off != nullptr) ? *rope_off : 0;
+    }
+    qsa_norm_rope_rot_256<MROPE>(src, q_norm_g, eff, theta_step, lane, v0, v1, tokp);
     qsa_store4(dst, lane, v0);
     qsa_store4(dst + 128, lane, v1);
 }
@@ -1877,17 +1952,19 @@ __global__ void qsa_q_prepare_q4_kernel(const float* __restrict__ qg,
 __global__ void qsa_q_prepare_tree_q4_kernel(const float* __restrict__ qg,
                                              const float* __restrict__ q_norm_g,
                                              float* __restrict__ qn, float theta_step,
-                                             const TreeMeta* __restrict__ meta, int T) {
+                                             const TreeMeta* __restrict__ meta, int T,
+                                             const int32_t* __restrict__ rope_off) {
     const int blk = blockIdx.x;
     const int t = blk / kHeads;
     const int h = blk % kHeads;
     if (t >= T) return;
     const int pos = meta->pos[t];
+    const int eff = pos + ((rope_off != nullptr) ? *rope_off : 0);
     const int lane = threadIdx.x & 31;
     const float* src = qg + size_t(t) * 8192 + h * 512;
     float* dst = qn + (size_t(t) * kHeads + h) * kD;
     float v0[4], v1[4];
-    qsa_norm_rope_rot_256(src, q_norm_g, pos, theta_step, lane, v0, v1);
+    qsa_norm_rope_rot_256(src, q_norm_g, eff, theta_step, lane, v0, v1);
     qsa_store4(dst, lane, v0);
     qsa_store4(dst + 128, lane, v1);
 }
@@ -1907,7 +1984,8 @@ __global__ void qsa_kv_index_q4_kernel(const float* __restrict__ kproj,
                                        const int32_t* __restrict__ pt,
                                        float* __restrict__ qidx, float theta_step,
                                        const int32_t* __restrict__ pos_dev, int T,
-                                       const int32_t* __restrict__ p3 = nullptr) {
+                                       const int32_t* __restrict__ p3,
+                                       const int32_t* __restrict__ rope_off) {
     const int blk = blockIdx.x;
     const int t = blk / 9;
     const int role = blk % 9;
@@ -1918,13 +1996,15 @@ __global__ void qsa_kv_index_q4_kernel(const float* __restrict__ kproj,
     const int page = pt[pos >> 7];
     const int off = pos & 127;
     const size_t cell = size_t(page) * kPage + size_t(off);
+    int eff = pos;
+    if constexpr (!MROPE) eff += (rope_off != nullptr) ? *rope_off : 0;
     if (role < 2) {
         const int g = role;
         const float* src = kproj + size_t(t) * kKvDim + g * kD;
         float v0[4], v1[4];
         const int32_t* tokp = nullptr;
         if constexpr (MROPE) tokp = p3 + 3 * size_t(pos);
-        qsa_norm_rope_rot_256<MROPE>(src, k_norm_g, pos, theta_step, lane, v0, v1, tokp);
+        qsa_norm_rope_rot_256<MROPE>(src, k_norm_g, eff, theta_step, lane, v0, v1, tokp);
         uint16_t* sc = k_scale + cell * 16 + g * 8;
         if constexpr (KB == 4) {
             uint8_t* dst = reinterpret_cast<uint8_t*>(k_pool) + cell * 256 + g * 128;
@@ -1973,7 +2053,7 @@ __global__ void qsa_kv_index_q4_kernel(const float* __restrict__ kproj,
         float v[4];
         const int32_t* tokp = nullptr;
         if constexpr (MROPE) tokp = p3 + 3 * size_t(pos);
-        qsa_norm_rope_rot_128<MROPE>(src, iq_norm_g, pos, theta_step, lane, v, tokp);
+        qsa_norm_rope_rot_128<MROPE>(src, iq_norm_g, eff, theta_step, lane, v, tokp);
         qsa_store4(dst, lane, v);
     } else {
         const float* src = idx_qk + size_t(t) * 640 + 512;
@@ -2007,19 +2087,20 @@ __global__ void qsa_kv_tree_index_q4_kernel(const float* __restrict__ kproj,
                                             uint16_t* __restrict__ idx_tree_sc,
                                             float* __restrict__ qidx, float theta_step,
                                             const TreeMeta* __restrict__ meta, int slot,
-                                            int T) {
+                                            int T, const int32_t* __restrict__ rope_off) {
     const int blk = blockIdx.x;
     const int t = blk / 9;
     const int role = blk % 9;
     if (t >= T) return;
     const int pos = meta->pos[t];
+    const int eff = pos + ((rope_off != nullptr) ? *rope_off : 0);
     const int lane = threadIdx.x & 31;
     const size_t tnode = size_t(slot) * 16 + size_t(t);
     if (role < 2) {
         const int g = role;
         const float* src = kproj + size_t(t) * kKvDim + g * kD;
         float v0[4], v1[4];
-        qsa_norm_rope_rot_256(src, k_norm_g, pos, theta_step, lane, v0, v1);
+        qsa_norm_rope_rot_256(src, k_norm_g, eff, theta_step, lane, v0, v1);
         uint16_t* sc = k_tree_sc + tnode * 16 + g * 8;
         if constexpr (KB == 4) {
             uint8_t* dst = reinterpret_cast<uint8_t*>(k_tree) + tnode * 256 + g * 128;
@@ -2066,7 +2147,7 @@ __global__ void qsa_kv_tree_index_q4_kernel(const float* __restrict__ kproj,
         const float* src = idx_qk + size_t(t) * 640 + j * kIdxDim;
         float* dst = qidx + (size_t(t) * kIdxHeads + j) * kIdxDim;
         float v[4];
-        qsa_norm_rope_rot_128(src, iq_norm_g, pos, theta_step, lane, v);
+        qsa_norm_rope_rot_128(src, iq_norm_g, eff, theta_step, lane, v);
         qsa_store4(dst, lane, v);
     } else {
         const float* src = idx_qk + size_t(t) * 640 + 512;
@@ -2093,7 +2174,7 @@ __global__ void qsa_pool_q4_kernel(
     int8_t* __restrict__ idx_pool, uint16_t* __restrict__ idx_scale,
     const float* __restrict__ ik_norm_g, float theta_step,
     const int32_t* __restrict__ pos_dev, int T,
-    const int32_t* __restrict__ p3 = nullptr) {
+    const int32_t* __restrict__ p3, const int32_t* __restrict__ rope_off) {
     const int t = blockIdx.x;
     if (t >= T) return;
     const int pos0 = *pos_dev;
@@ -2134,8 +2215,10 @@ __global__ void qsa_pool_q4_kernel(
     r[0] = (r[0] * inv) * g.x; r[1] = (r[1] * inv) * g.y;
     r[2] = (r[2] * inv) * g.z; r[3] = (r[3] * inv) * g.w;
     const int32_t* f3 = nullptr;
+    int eff_first = p - 3;
     if constexpr (MROPE) f3 = p3 + 3 * size_t(p - 3);
-    qsa_rope64_4pl<MROPE>(r, lane, p - 3, theta_step, f3);
+    else eff_first += (rope_off != nullptr) ? *rope_off : 0;
+    qsa_rope64_4pl<MROPE>(r, lane, eff_first, theta_step, f3);
     q4cuda::fwht128_warp(r, lane);
     const size_t j = size_t(p >> 2);
     if constexpr (IB == 4) {
@@ -2228,7 +2311,8 @@ __global__ void qsa_tree_pool_q4_kernel(
     const int8_t* __restrict__ idx_tree, const uint16_t* __restrict__ idx_tree_sc,
     int8_t* __restrict__ pool_tree, uint16_t* __restrict__ pool_tree_sc,
     const float* __restrict__ ik_norm_g, float theta_step,
-    const TreeMeta* __restrict__ meta, int slot, int T) {
+    const TreeMeta* __restrict__ meta, int slot, int T,
+    const int32_t* __restrict__ rope_off) {
     const int t = blockIdx.x;
     if (t >= T) return;
     const int pos = meta->pos[t];
@@ -2289,7 +2373,8 @@ __global__ void qsa_tree_pool_q4_kernel(
     const float4 g = *reinterpret_cast<const float4*>(ik_norm_g + lane * 4);
     r[0] = (r[0] * inv) * g.x; r[1] = (r[1] * inv) * g.y;
     r[2] = (r[2] * inv) * g.z; r[3] = (r[3] * inv) * g.w;
-    qsa_rope64_4pl(r, lane, pos - 3, theta_step);
+    const int eff_first = pos - 3 + ((rope_off != nullptr) ? *rope_off : 0);
+    qsa_rope64_4pl(r, lane, eff_first, theta_step);
     q4cuda::fwht128_warp(r, lane);
     const size_t tnode = size_t(slot) * 16 + size_t(t);
     if constexpr (IB == 4) {
@@ -2323,6 +2408,62 @@ __global__ void __launch_bounds__(128) qsa_pool_score_q4_kernel(
     }
     const int w0 = part * 4 + warp;
     for (int j = w0; j < n_vis; j += kScoreBlocks * 4) {
+        const float s = h2f(idx_scale[size_t(j) * 4 + (lane >> 3)]);
+        float f0, f1, f2, f3;
+        if constexpr (IB == 4) {
+            const uint16_t raw = *reinterpret_cast<const uint16_t*>(
+                reinterpret_cast<const uint8_t*>(idx_pool) + size_t(j) * 64 + lane * 2);
+            f0 = float(int(raw & 0xFu) - 8) * s;
+            f1 = float(int((raw >> 4) & 0xFu) - 8) * s;
+            f2 = float(int((raw >> 8) & 0xFu) - 8) * s;
+            f3 = float(int((raw >> 12) & 0xFu) - 8) * s;
+        } else {
+            const uint8_t raw = *reinterpret_cast<const uint8_t*>(
+                reinterpret_cast<const uint8_t*>(idx_pool) + size_t(j) * 32 + lane);
+            f0 = qsa_q2_level(int(raw & 3u)) * s;
+            f1 = qsa_q2_level(int((raw >> 2) & 3u)) * s;
+            f2 = qsa_q2_level(int((raw >> 4) & 3u)) * s;
+            f3 = qsa_q2_level(int((raw >> 6) & 3u)) * s;
+        }
+        float a = 0.0f;
+#pragma unroll
+        for (int h = 0; h < kIdxHeads; ++h) {
+            float dot = fmaf(qreg[h][0], f0,
+                             fmaf(qreg[h][1], f1, fmaf(qreg[h][2], f2, qreg[h][3] * f3)));
+            dot = warp_sum_f(dot);
+            a = fmaf(fmaxf(dot, 0.0f), kIdxScale, a);
+        }
+        if (lane == 0) pool_scores[size_t(t) * max_pools + j] = a;
+    }
+}
+
+// Linear/decode multi-CTA Q4/Q2 pool-score kernel: identical per-(t,j) body
+// to qsa_pool_score_q4_kernel (one warp owns pool j, fixed h=0..3 fmaf +
+// warp_sum_f + ReLU/kIdxScale order); only the warp->pool assignment changes
+// (2-D grid: pool-worker block, token), so pool_scores is bit-identical.
+template <int IB>
+__global__ void __launch_bounds__(128) qsa_pool_score_multi_q4_kernel(
+    const float* __restrict__ qidx, const int8_t* __restrict__ idx_pool,
+    const uint16_t* __restrict__ idx_scale, float* __restrict__ pool_scores,
+    int max_pools, int T, const int32_t* __restrict__ pos_dev) {
+    const int part = blockIdx.x;
+    const int t = blockIdx.y;
+    if (t >= T) return;
+    const int p = (*pos_dev) + t;
+    const int n_vis = (p + 1) >> 2;
+    if (n_vis <= kMaxSelPools) return;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const float* qbase = qidx + size_t(t) * kIdxHeads * kIdxDim;
+    float qreg[kIdxHeads][4];
+#pragma unroll
+    for (int h = 0; h < kIdxHeads; ++h) {
+        const float4 qv = *reinterpret_cast<const float4*>(qbase + h * kIdxDim + lane * 4);
+        qreg[h][0] = qv.x; qreg[h][1] = qv.y; qreg[h][2] = qv.z; qreg[h][3] = qv.w;
+    }
+    const int w0 = part * 4 + warp;
+    const int wstride = int(gridDim.x) * 4;
+    for (int j = w0; j < n_vis; j += wstride) {
         const float s = h2f(idx_scale[size_t(j) * 4 + (lane >> 3)]);
         float f0, f1, f2, f3;
         if constexpr (IB == 4) {
@@ -2443,11 +2584,14 @@ __global__ void __launch_bounds__(128) qsa_pool_score_tree_q4_multi_kernel(
     const uint16_t* __restrict__ idx_scale, const int8_t* __restrict__ pool_tree,
     const uint16_t* __restrict__ pool_tree_sc, float* __restrict__ pool_scores,
     int max_pools, const TreeMeta* __restrict__ meta, int slot, int T) {
-    // Each warp owns one token (tok = wglob % T) and a pool worker stripe
-    // (wglob / T), keeping that token's 4-head q_idx in registers (16 floats)
-    // instead of reloading it from shared memory for every pool. Warps with
-    // adjacent wglob share the same pool stripe across tokens, so their key
-    // loads coalesce in L1/L2 (single compact 64 B/pool read per L1 line).
+    // W4A: 16 lanes per pool (two pools per warp), exact reduction order.
+    // Each lane owns original-lane pair {r, r+16} (r = lane & 15) and keeps
+    // both 4-element dot partials; the local sum (d_r + d_{r+16}) reproduces
+    // the first xor-16 level of warp_sum_f, then width-16 xor 8/4/2/1 shuffles
+    // reproduce the remaining levels bit-for-bit (lanes 0..15 evolve
+    // independently after xor16). This keeps q in registers (32 floats) and
+    // cuts the per-pool shuffle count from 20 to 8 while halving warp_sum_f
+    // latency chains per pool.
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -2455,44 +2599,77 @@ __global__ void __launch_bounds__(128) qsa_pool_score_tree_q4_multi_kernel(
     const int nworkers = int(gridDim.x) * 4 / T;
     const int tok = wglob % T;
     const int pworker = wglob / T;
+    const int r = lane & 15;
+    const int g = lane >> 4;  // 0: pool j0, 1: pool j1
     const int start = meta->start;
     const int n_past = start >> 2;
     const int nvis_t = (meta->pos[tok] + 1) >> 2;
     if (nvis_t > kMaxSelPools) {
-        float qreg[kIdxHeads][4];
+        // q for original lanes r and r+16 for all 4 heads (32 floats).
+        float q0[kIdxHeads][8];
+        const float* qb = qidx + size_t(tok) * kIdxHeads * kIdxDim;
 #pragma unroll
         for (int h = 0; h < kIdxHeads; ++h) {
-            const float4 qv = *reinterpret_cast<const float4*>(
-                qidx + size_t(tok) * kIdxHeads * kIdxDim + h * kIdxDim + lane * 4);
-            qreg[h][0] = qv.x; qreg[h][1] = qv.y; qreg[h][2] = qv.z; qreg[h][3] = qv.w;
+            const float4 a = *reinterpret_cast<const float4*>(qb + h * kIdxDim + r * 4);
+            const float4 b =
+                *reinterpret_cast<const float4*>(qb + h * kIdxDim + (r + 16) * 4);
+            q0[h][0] = a.x; q0[h][1] = a.y; q0[h][2] = a.z; q0[h][3] = a.w;
+            q0[h][4] = b.x; q0[h][5] = b.y; q0[h][6] = b.z; q0[h][7] = b.w;
         }
-        for (int j = pworker; j < n_past; j += nworkers) {
-            const float s = h2f(idx_scale[size_t(j) * 4 + (lane >> 3)]);
-            float f0, f1, f2, f3;
+        const int sj0 = r >> 3;  // scale slot for original lane r (0/1)
+        const int sj1 = 2 + sj0;  // scale slot for original lane r+16 (2/3)
+        for (int jp = 2 * pworker; jp < n_past; jp += 2 * nworkers) {
+            const int jw = jp + g;
+            const int j = (jw < n_past) ? jw : jp;  // clamp read for idle half
+            const float s0 = h2f(idx_scale[size_t(j) * 4 + sj0]);
+            const float s1 = h2f(idx_scale[size_t(j) * 4 + sj1]);
+            float f0[4], f1[4];
             if constexpr (IB == 4) {
-                const uint16_t raw = *reinterpret_cast<const uint16_t*>(
-                    reinterpret_cast<const uint8_t*>(idx_pool) + size_t(j) * 64 + lane * 2);
-                f0 = float(int(raw & 0xFu) - 8) * s;
-                f1 = float(int((raw >> 4) & 0xFu) - 8) * s;
-                f2 = float(int((raw >> 8) & 0xFu) - 8) * s;
-                f3 = float(int((raw >> 12) & 0xFu) - 8) * s;
+                const uint16_t raw0 = *reinterpret_cast<const uint16_t*>(
+                    reinterpret_cast<const uint8_t*>(idx_pool) + size_t(j) * 64 + r * 2);
+                const uint16_t raw1 = *reinterpret_cast<const uint16_t*>(
+                    reinterpret_cast<const uint8_t*>(idx_pool) + size_t(j) * 64 +
+                    (r + 16) * 2);
+                f0[0] = float(int(raw0 & 0xFu) - 8) * s0;
+                f0[1] = float(int((raw0 >> 4) & 0xFu) - 8) * s0;
+                f0[2] = float(int((raw0 >> 8) & 0xFu) - 8) * s0;
+                f0[3] = float(int((raw0 >> 12) & 0xFu) - 8) * s0;
+                f1[0] = float(int(raw1 & 0xFu) - 8) * s1;
+                f1[1] = float(int((raw1 >> 4) & 0xFu) - 8) * s1;
+                f1[2] = float(int((raw1 >> 8) & 0xFu) - 8) * s1;
+                f1[3] = float(int((raw1 >> 12) & 0xFu) - 8) * s1;
             } else {
-                const uint8_t raw = *reinterpret_cast<const uint8_t*>(
-                    reinterpret_cast<const uint8_t*>(idx_pool) + size_t(j) * 32 + lane);
-                f0 = qsa_q2_level(int(raw & 3u)) * s;
-                f1 = qsa_q2_level(int((raw >> 2) & 3u)) * s;
-                f2 = qsa_q2_level(int((raw >> 4) & 3u)) * s;
-                f3 = qsa_q2_level(int((raw >> 6) & 3u)) * s;
+                const uint8_t raw0 = *reinterpret_cast<const uint8_t*>(
+                    reinterpret_cast<const uint8_t*>(idx_pool) + size_t(j) * 32 + r);
+                const uint8_t raw1 = *reinterpret_cast<const uint8_t*>(
+                    reinterpret_cast<const uint8_t*>(idx_pool) + size_t(j) * 32 + r + 16);
+                f0[0] = qsa_q2_level(int(raw0 & 3u)) * s0;
+                f0[1] = qsa_q2_level(int((raw0 >> 2) & 3u)) * s0;
+                f0[2] = qsa_q2_level(int((raw0 >> 4) & 3u)) * s0;
+                f0[3] = qsa_q2_level(int((raw0 >> 6) & 3u)) * s0;
+                f1[0] = qsa_q2_level(int(raw1 & 3u)) * s1;
+                f1[1] = qsa_q2_level(int((raw1 >> 2) & 3u)) * s1;
+                f1[2] = qsa_q2_level(int((raw1 >> 4) & 3u)) * s1;
+                f1[3] = qsa_q2_level(int((raw1 >> 6) & 3u)) * s1;
             }
             float a = 0.0f;
 #pragma unroll
             for (int h = 0; h < kIdxHeads; ++h) {
-                float dot = fmaf(qreg[h][0], f0,
-                                 fmaf(qreg[h][1], f1, fmaf(qreg[h][2], f2, qreg[h][3] * f3)));
-                dot = warp_sum_f(dot);
-                a = fmaf(fmaxf(dot, 0.0f), kIdxScale, a);
+                const float d0 = fmaf(q0[h][0], f0[0],
+                                      fmaf(q0[h][1], f0[1],
+                                           fmaf(q0[h][2], f0[2], q0[h][3] * f0[3])));
+                const float d1 = fmaf(q0[h][4], f1[0],
+                                      fmaf(q0[h][5], f1[1],
+                                           fmaf(q0[h][6], f1[2], q0[h][7] * f1[3])));
+                float v = d0 + d1;
+                v += __shfl_xor_sync(0xffffffffu, v, 8, 16);
+                v += __shfl_xor_sync(0xffffffffu, v, 4, 16);
+                v += __shfl_xor_sync(0xffffffffu, v, 2, 16);
+                v += __shfl_xor_sync(0xffffffffu, v, 1, 16);
+                a = fmaf(fmaxf(v, 0.0f), kIdxScale, a);
             }
-            if (lane == 0) pool_scores[size_t(tok) * max_pools + j] = a;
+            if (r == 0 && jw < n_past)
+                pool_scores[size_t(tok) * max_pools + jw] = a;
         }
     }
     // Tree-side pools j >= n_past (at most 4 per token) use the ancestor's
@@ -2573,6 +2750,11 @@ __device__ __forceinline__ void qsa_pool_ldm_x2(uint32_t& r0, uint32_t& r1, uint
 //     free. Output rows are tokens 0..15, cols are the 8 pools of the warp.
 // Only q is rounded to fp16 (rms rel err ~1.4e-4); key nibbles/scales, ReLU,
 // per-head kIdxScale accumulation and store guards follow the FP32 reference.
+// G1/L4: one CTA scores up to kMmaTokenSub x 16 tokens against the same 64
+// pooled keys staged once in shared, reusing sk/sscale and cutting the
+// nibble->fp16 key unpack traffic/conversion proportionally (the per-(t,j)
+// arithmetic order is unchanged -> bit-identical pool_scores).
+constexpr int kMmaTokenSub = 4;
 template <int IB>
 __global__ void __launch_bounds__(256) qsa_pool_score_tiled_mma_kernel(
     const float* __restrict__ qidx, const int8_t* __restrict__ idx_pool,
@@ -2623,30 +2805,6 @@ __global__ void __launch_bounds__(256) qsa_pool_score_tiled_mma_kernel(
         }
         *reinterpret_cast<float4*>(sscale + pl * 4) = sc;
     }
-    // --- Stage 16 query tokens x 4 heads x 128 dims as fp16 ---
-    const int tbase = int(blockIdx.y) * 16;
-#pragma unroll
-    for (int it = 0; it < 8; ++it) {
-        const int g4 = tid + it * 256;
-        const int row = g4 >> 5;  // token*4 + head
-        const int d4 = g4 & 31;   // float4 index along 128 dims
-        const int tloc = row >> 2;
-        const int h = row & 3;
-        const int tglob = tbase + tloc;
-        float4 qv = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (tglob < tb)
-            qv = *reinterpret_cast<const float4*>(qidx + size_t(tglob) * 512 + h * 128 +
-                                                  d4 * 4);
-        const __half2 h0 = __floats2half2_rn(qv.x, qv.y);
-        const __half2 h1 = __floats2half2_rn(qv.z, qv.w);
-        const uint32_t u0 = *reinterpret_cast<const uint32_t*>(&h0);
-        const uint32_t u1 = *reinterpret_cast<const uint32_t*>(&h1);
-        uint32_t* qdst =
-            reinterpret_cast<uint32_t*>(sq + (h * 16 + tloc) * kS + d4 * 4);
-        qdst[0] = u0;
-        qdst[1] = u1;
-    }
-    __syncthreads();
     // --- Tensor Core m16n8k16 over 4 heads x 4 32-dim blocks ---
     const int group = lane >> 2;
     const int tib = lane & 3;
@@ -2658,54 +2816,84 @@ __global__ void __launch_bounds__(256) qsa_pool_score_tiled_mma_kernel(
     const int qa_col = ((lane >> 4) & 1) << 3;
     const int kb_row = warp * 8 + (lane & 7);
     const int kb_col = ((lane >> 3) & 1) << 3;
-    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-#pragma unroll
-    for (int h = 0; h < 4; ++h) {
-        float h0 = 0.f, h1 = 0.f, h2 = 0.f, h3 = 0.f;
-#pragma unroll
-        for (int blk = 0; blk < 4; ++blk) {
-            float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
-#pragma unroll
-            for (int kk = 0; kk < 2; ++kk) {
-                const int dim0 = blk * 32 + kk * 16;
-                uint32_t fa0, fa1, fa2, fa3, fb0, fb1;
-                qsa_pool_ldm_x4(
-                    fa0, fa1, fa2, fa3,
-                    qsa_pool_smem_u32(sq + (h * 16 + qa_row) * kS + dim0 + qa_col));
-                qsa_pool_ldm_x2(
-                    fb0, fb1,
-                    qsa_pool_smem_u32(sk + kb_row * kS + dim0 + kb_col));
-                asm volatile(
-                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-                    : "r"(fa0), "r"(fa1), "r"(fa2), "r"(fa3), "r"(fb0), "r"(fb1));
-            }
-            const float s0 = sscale[(warp * 8 + 2 * tib) * 4 + blk];
-            const float s1 = sscale[(warp * 8 + 2 * tib + 1) * 4 + blk];
-            h0 = fmaf(d0, s0, h0);
-            h1 = fmaf(d1, s1, h1);
-            h2 = fmaf(d2, s0, h2);
-            h3 = fmaf(d3, s1, h3);
-        }
-        a0 = fmaf(fmaxf(h0, 0.f), kIdxScale, a0);
-        a1 = fmaf(fmaxf(h1, 0.f), kIdxScale, a1);
-        a2 = fmaf(fmaxf(h2, 0.f), kIdxScale, a2);
-        a3 = fmaf(fmaxf(h3, 0.f), kIdxScale, a3);
-    }
-    // --- Store (rows = tokens, cols = 8 pools/warp) ---
     const int pos_base = (*pos_dev) + batch_off;
-    const int ta = tbase + group;
-    if (ta < tb) {
-        const int nvis = (pos_base + ta + 1) >> 2;
-        if (jc < nvis) pool_scores[size_t(ta) * max_pools + jc] = a0;
-        if (jc + 1 < nvis) pool_scores[size_t(ta) * max_pools + jc + 1] = a1;
-    }
-    const int tb_tok = ta + 8;
-    if (tb_tok < tb) {
-        const int nvis = (pos_base + tb_tok + 1) >> 2;
-        if (jc < nvis) pool_scores[size_t(tb_tok) * max_pools + jc] = a2;
-        if (jc + 1 < nvis) pool_scores[size_t(tb_tok) * max_pools + jc + 1] = a3;
+    const int tok_block = int(blockIdx.y) * (16 * kMmaTokenSub);
+#pragma unroll 1
+    for (int sub = 0; sub < kMmaTokenSub; ++sub) {
+        const int tbase = tok_block + sub * 16;
+        if (tbase >= tb) break;
+        if (sub > 0) __syncthreads();  // previous sub-tile done reading sq
+        // --- Stage 16 query tokens x 4 heads x 128 dims as fp16 ---
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int g4 = tid + it * 256;
+            const int row = g4 >> 5;  // token*4 + head
+            const int d4 = g4 & 31;   // float4 index along 128 dims
+            const int tloc = row >> 2;
+            const int h = row & 3;
+            const int tglob = tbase + tloc;
+            float4 qv = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (tglob < tb)
+                qv = *reinterpret_cast<const float4*>(qidx + size_t(tglob) * 512 + h * 128 +
+                                                      d4 * 4);
+            const __half2 h0 = __floats2half2_rn(qv.x, qv.y);
+            const __half2 h1 = __floats2half2_rn(qv.z, qv.w);
+            const uint32_t u0 = *reinterpret_cast<const uint32_t*>(&h0);
+            const uint32_t u1 = *reinterpret_cast<const uint32_t*>(&h1);
+            uint32_t* qdst =
+                reinterpret_cast<uint32_t*>(sq + (h * 16 + tloc) * kS + d4 * 4);
+            qdst[0] = u0;
+            qdst[1] = u1;
+        }
+        __syncthreads();
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            float h0 = 0.f, h1 = 0.f, h2 = 0.f, h3 = 0.f;
+#pragma unroll
+            for (int blk = 0; blk < 4; ++blk) {
+                float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+#pragma unroll
+                for (int kk = 0; kk < 2; ++kk) {
+                    const int dim0 = blk * 32 + kk * 16;
+                    uint32_t fa0, fa1, fa2, fa3, fb0, fb1;
+                    qsa_pool_ldm_x4(
+                        fa0, fa1, fa2, fa3,
+                        qsa_pool_smem_u32(sq + (h * 16 + qa_row) * kS + dim0 + qa_col));
+                    qsa_pool_ldm_x2(
+                        fb0, fb1,
+                        qsa_pool_smem_u32(sk + kb_row * kS + dim0 + kb_col));
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                        : "r"(fa0), "r"(fa1), "r"(fa2), "r"(fa3), "r"(fb0), "r"(fb1));
+                }
+                const float s0 = sscale[(warp * 8 + 2 * tib) * 4 + blk];
+                const float s1 = sscale[(warp * 8 + 2 * tib + 1) * 4 + blk];
+                h0 = fmaf(d0, s0, h0);
+                h1 = fmaf(d1, s1, h1);
+                h2 = fmaf(d2, s0, h2);
+                h3 = fmaf(d3, s1, h3);
+            }
+            a0 = fmaf(fmaxf(h0, 0.f), kIdxScale, a0);
+            a1 = fmaf(fmaxf(h1, 0.f), kIdxScale, a1);
+            a2 = fmaf(fmaxf(h2, 0.f), kIdxScale, a2);
+            a3 = fmaf(fmaxf(h3, 0.f), kIdxScale, a3);
+        }
+        // --- Store (rows = tokens, cols = 8 pools/warp) ---
+        const int ta = tbase + group;
+        if (ta < tb) {
+            const int nvis = (pos_base + ta + 1) >> 2;
+            if (jc < nvis) pool_scores[size_t(ta) * max_pools + jc] = a0;
+            if (jc + 1 < nvis) pool_scores[size_t(ta) * max_pools + jc + 1] = a1;
+        }
+        const int tb_tok = ta + 8;
+        if (tb_tok < tb) {
+            const int nvis = (pos_base + tb_tok + 1) >> 2;
+            if (jc < nvis) pool_scores[size_t(tb_tok) * max_pools + jc] = a2;
+            if (jc + 1 < nvis) pool_scores[size_t(tb_tok) * max_pools + jc + 1] = a3;
+        }
     }
 }
 
@@ -3926,21 +4114,43 @@ qsa_attn_prefill_mma_q4_kernel(const float* __restrict__ qn,
 
     for (int base = 0; base < count; base += 16) {
         const int ncell = (count - base < 16) ? (count - base) : 16;
+        // Warp w owns cells warp*4 .. warp*4+3. kept_cells emits aligned
+        // 4-cell groups (pool*4 + (i&3), dense indices, or the trailing tail
+        // cells) whose ids are consecutive and always share one 128-cell page,
+        // so one index load + one page-table lookup per warp replaces 4 + 4
+        // dependent global loads and yields the 4 physical cells as phys0+j.
+        const int ci0 = warp * 4;
+        const bool full = (ci0 + 4 <= ncell);
+        int phys0 = 0;
+        if (full) {
+            int cid0;
+            if constexpr (DENSE) {
+                cid0 = base + ci0;
+            } else {
+                cid0 = kc_row[base + ci0];
+            }
+            phys0 = (pt[cid0 >> 7] << 7) + (cid0 & 127);
+        }
         // ---- (0) issue K and V raw loads for this warp's 4 cells ----
         uint32_t kr0[4], kr1[4], vr[4];
         uint16_t ksc[4], vsc[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const int ci = warp * 4 + j;
-            const bool valid = (ci < ncell);
-            const int ci_s = valid ? ci : 0;
-            int cid;
-            if constexpr (DENSE) {
-                cid = base + ci_s;
+            const int ci = ci0 + j;
+            const bool valid = full || (ci < ncell);
+            int phys;
+            if (full) {
+                phys = phys0 + j;
             } else {
-                cid = kc_row[base + ci_s];
+                const int ci_s = valid ? ci : 0;
+                int cid;
+                if constexpr (DENSE) {
+                    cid = base + ci_s;
+                } else {
+                    cid = kc_row[base + ci_s];
+                }
+                phys = (pt[cid >> 7] << 7) + (cid & 127);
             }
-            const int phys = (pt[cid >> 7] << 7) + (cid & 127);
             const size_t ph = size_t(phys);
             const uint8_t* kp = reinterpret_cast<const uint8_t*>(k_pool) +
                                 ph * kKCell + size_t(kv) * kKHead;
@@ -4127,6 +4337,295 @@ qsa_attn_prefill_mma_q4_kernel(const float* __restrict__ qn,
     }
 }
 
+// W5A: Tensor Core hi/lo MMA decode tree split-K attention (replaces the
+// scalar FP32 qsa_attention_split_tree_q4_group_kernel). Mirrors the proven
+// prefill MMA kernel above: 8 Q heads share one N=8 MMA against 16-cell chunks
+// (score GEMM A=K cells x K-dim, B=Q hi/lo; online softmax over cells; output
+// GEMM A=V^T dims x cells, B=P split hi/lo scaled by per-cell V scales), with
+// the pool/tree ancestor cell source and split-K partial output [m,l,O].
+template <int KB, int VB>
+__global__ void __launch_bounds__(128, 5)
+qsa_attention_split_tree_mma_q4_kernel(
+    const float* __restrict__ qn, const int32_t* __restrict__ kept_cells,
+    const int32_t* __restrict__ kept_count, const int32_t* __restrict__ pt,
+    const int8_t* __restrict__ k_pool, const uint16_t* __restrict__ k_scale,
+    const int8_t* __restrict__ v_pool, const uint16_t* __restrict__ v_scale,
+    const int8_t* __restrict__ k_tree, const uint16_t* __restrict__ k_tree_sc,
+    const int8_t* __restrict__ v_tree, const uint16_t* __restrict__ v_tree_sc,
+    float* __restrict__ partial, int splits, int T, int slot,
+    const TreeMeta* __restrict__ meta) {
+    constexpr size_t kKCell = KB == 4 ? 256 : (KB == 5 ? 320 : (KB == 6 ? 384 : 512));
+    constexpr size_t kKHead = KB == 4 ? 128 : (KB == 5 ? 160 : (KB == 6 ? 192 : 256));
+    constexpr size_t kVStride = VB == 4 ? 256 : (VB == 2 ? 128 : (VB == 3 ? 192 : 512));
+    constexpr size_t kVHead = VB == 4 ? 128 : (VB == 2 ? 64 : (VB == 3 ? 96 : 256));
+    const int block = blockIdx.x;
+    const int kv = block % kKvHeads;
+    const int t = (block / kKvHeads) % T;
+    const int s = block / (kKvHeads * T);
+    if (t >= T) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ QsaMmaSmem sm;
+
+    // ---- load Q [8 heads][256] -> half hi/lo sQ/sQl ----
+    {
+        const float* qbase = qn + (size_t(t) * kHeads + kv * 8) * kD;
+        for (int i = tid; i < 512; i += 128) {
+            const int h = i >> 6;
+            const int c4 = i & 63;
+            const float4 v = *reinterpret_cast<const float4*>(qbase + h * kD + c4 * 4);
+            uint32_t* dh = reinterpret_cast<uint32_t*>(&sm.u.q.sQ[h][c4 * 4]);
+            uint32_t* dl = reinterpret_cast<uint32_t*>(&sm.u.q.sQl[h][c4 * 4]);
+            qsa_f2h2_split(v.x, v.y, dh[0], dl[0]);
+            qsa_f2h2_split(v.z, v.w, dh[1], dl[1]);
+        }
+    }
+    __syncthreads();
+    uint32_t qh[4][2], ql[4][2];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d0 = warp * 64 + i * 16;
+        qsa_ldm_x2(qh[i][0], qh[i][1],
+                   qsa_smem_u32(&sm.u.q.sQ[lane & 7][d0 + (((lane >> 3) & 1) << 3)]));
+        qsa_ldm_x2(ql[i][0], ql[i][1],
+                   qsa_smem_u32(&sm.u.q.sQl[lane & 7][d0 + (((lane >> 3) & 1) << 3)]));
+    }
+    __syncthreads();
+
+    float acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) acc[i][k] = 0.0f;
+
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+    const int h0 = 2 * tig;
+    const int h1 = h0 + 1;
+    const int sh = tid >> 4;
+    const int sci = tid & 15;
+    const int sS_st0 = g * 8 + (h0 ^ (((g >> 2) & 3) << 1));
+    const int sS_st1 = (g + 8) * 8 + (h0 ^ ((((g + 8) >> 2) & 3) << 1));
+    const int sS_rd = sci * 8 + (sh ^ (((sci >> 2) & 3) << 1));
+    const int pf_m = ((sh >> 1) & 1) | (((sh >> 2) & 1) << 3);
+    const int pf_wr = sh * 16 + (sci ^ pf_m);
+    const int pf_mr = ((g >> 1) & 1) | (((g >> 2) & 1) << 3);
+    const int pf_rd = (g << 4) | ((2 * tig) ^ pf_mr);
+    float m_run = -INFINITY, l_run = 0.0f;
+
+    const int count = kept_count[t];
+    const int begin = (count * s) / splits;
+    const int end = (count * (s + 1)) / splits;
+    const int32_t* kc_row = kept_cells + size_t(t) * 2052;
+    const int start = meta->start;
+
+    for (int base = begin; base < end; base += 16) {
+        const int ncell = (end - base < 16) ? (end - base) : 16;
+        const int ci0 = warp * 4;
+        const bool full = (ci0 + 4 <= ncell);
+        // ---- (0) load raw K/V for this warp's 4 cells ----
+        uint32_t kr0[4], kr1[4], vr[4];
+        uint16_t ksc[4], vsc[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int ci = ci0 + j;
+            const bool valid = full || (ci < ncell);
+            const int ci_s = valid ? ci : 0;
+            const int cidx = kc_row[base + ci_s];
+            const uint8_t* kp;
+            const uint8_t* vp;
+            uint16_t ksu, vsu;
+            if (cidx < start) {
+                const int page = pt[cidx >> 7];
+                const int off = cidx & 127;
+                const size_t cell = size_t(page) * kPage + size_t(off);
+                kp = reinterpret_cast<const uint8_t*>(k_pool) + cell * kKCell +
+                     size_t(kv) * kKHead;
+                vp = reinterpret_cast<const uint8_t*>(v_pool) + cell * kVStride +
+                     size_t(kv) * kVHead;
+                ksu = k_scale[cell * 16 + kv * 8 + (lane >> 2)];
+                vsu = v_scale[cell * 16 + kv * 8 + (lane >> 2)];
+            } else {
+                const int u = tree_ancestor_at_depth(meta, t, cidx - start);
+                const size_t tnode = size_t(slot) * 16 + size_t(u);
+                kp = reinterpret_cast<const uint8_t*>(k_tree) + tnode * kKCell +
+                     size_t(kv) * kKHead;
+                vp = reinterpret_cast<const uint8_t*>(v_tree) + tnode * kVStride +
+                     size_t(kv) * kVHead;
+                ksu = k_tree_sc[tnode * 16 + kv * 8 + (lane >> 2)];
+                vsu = v_tree_sc[tnode * 16 + kv * 8 + (lane >> 2)];
+            }
+            if (!valid) { ksu = 0; vsu = 0; }
+            ksc[j] = ksu;
+            vsc[j] = vsu;
+            if constexpr (KB == 4) {
+                kr0[j] = valid ? *reinterpret_cast<const uint32_t*>(kp + lane * 4) : 0u;
+                kr1[j] = 0u;
+            } else if constexpr (KB == 5) {
+                kr0[j] = valid ? *reinterpret_cast<const uint32_t*>(kp + lane * 4) : 0u;
+                kr1[j] = valid ? uint32_t(kp[128 + lane]) : 0u;
+            } else if constexpr (KB == 6) {
+                kr0[j] = valid ? *reinterpret_cast<const uint32_t*>(kp + lane * 4) : 0u;
+                kr1[j] = valid ? uint32_t(*reinterpret_cast<const uint16_t*>(
+                                    kp + 128 + lane * 2)) : 0u;
+            } else {
+                const uint2 kw = valid
+                    ? *reinterpret_cast<const uint2*>(kp + lane * 8) : make_uint2(0u, 0u);
+                kr0[j] = kw.x;
+                kr1[j] = kw.y;
+            }
+            if constexpr (VB == 4) {
+                vr[j] = valid ? *reinterpret_cast<const uint32_t*>(vp + lane * 4) : 0u;
+            } else if constexpr (VB == 3) {
+                vr[j] = valid ? (uint32_t(*reinterpret_cast<const uint16_t*>(vp + lane * 2)) |
+                                 (uint32_t(vp[64 + lane]) << 16)) : 0u;
+            } else {
+                vr[j] = valid ? uint32_t(*reinterpret_cast<const uint16_t*>(vp + lane * 2))
+                              : 0u;
+            }
+        }
+        // ---- (1) K dequant -> sK ----
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int ci = ci0 + j;
+            const uint4 out = qsa_mma_pack_k<KB>(kr0[j], kr1[j]);
+            if ((lane & 3) == 0) sm.sKsc[ci][lane >> 2] = ksc[j];
+            *reinterpret_cast<uint4*>(&sm.u.sK[ci][lane * 8]) = out;
+        }
+        __syncthreads();
+        // ---- (2) score GEMM: 4 warps x 64 K dims each ----
+        {
+            float c[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int d0 = warp * 64 + i * 16;
+                uint32_t a0, a1, a2, a3;
+                qsa_ldm_x4(a0, a1, a2, a3,
+                           qsa_smem_u32(&sm.u.sK[lane & 15][d0 + ((lane >> 4) << 3)]));
+                const int gi = i >> 1;
+                qsa_mma_m16n8k16(c[gi][0], c[gi][1], c[gi][2], c[gi][3], a0, a1, a2, a3,
+                                 qh[i][0], qh[i][1]);
+                qsa_mma_m16n8k16(c[gi][0], c[gi][1], c[gi][2], c[gi][3], a0, a1, a2, a3,
+                                 ql[i][0], ql[i][1]);
+            }
+            const int gA = 2 * warp, gB = gA + 1;
+            const float ksA0 = h2f(sm.sKsc[g][gA]);
+            const float ksA1 = h2f(sm.sKsc[g + 8][gA]);
+            const float ksB0 = h2f(sm.sKsc[g][gB]);
+            const float ksB1 = h2f(sm.sKsc[g + 8][gB]);
+            const float sc0 = c[0][0] * ksA0 + c[1][0] * ksB0;
+            const float sc1 = c[0][1] * ksA0 + c[1][1] * ksB0;
+            const float sc2 = c[0][2] * ksA1 + c[1][2] * ksB1;
+            const float sc3 = c[0][3] * ksA1 + c[1][3] * ksB1;
+            float* sSw = reinterpret_cast<float*>(&sm.sS[warp][0][0]);
+            *reinterpret_cast<float2*>(sSw + sS_st0) = make_float2(sc0, sc1);
+            *reinterpret_cast<float2*>(sSw + sS_st1) = make_float2(sc2, sc3);
+        }
+        __syncthreads();
+        // ---- (3) V dequant -> sV ----
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int ci = ci0 + j;
+            const uint4 out = qsa_mma_pack_v<VB>(vr[j], h2f(vsc[j]));
+            if constexpr (VB == 4) {
+                if ((lane & 3) == 0) sm.sVsc[ci][lane >> 2] = vsc[j];
+            }
+            *reinterpret_cast<uint4*>(&sm.u.sV[ci][lane * 8]) = out;
+        }
+        // ---- (4) FP32 online softmax over 16 cells x 8 heads ----
+        {
+            const float* sSb = reinterpret_cast<const float*>(&sm.sS[0][0][0]);
+            float sc = sSb[sS_rd] + sSb[128 + sS_rd] + sSb[256 + sS_rd] +
+                       sSb[384 + sS_rd];
+            sc *= kAttnScale;
+            const bool valid = (sci < ncell);
+            if (!valid) sc = -INFINITY;
+            float tmax = sc;
+#pragma unroll
+            for (int off = 1; off < 16; off <<= 1)
+                tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, off));
+            const float mnew = fmaxf(m_run, tmax);
+            const float alpha = (m_run == -INFINITY) ? 0.0f : qsa_expf_ftz(m_run - mnew);
+            float p = 0.0f;
+            if (valid) p = qsa_expf_ftz(sc - mnew);
+            float tsum = p;
+#pragma unroll
+            for (int off = 1; off < 16; off <<= 1)
+                tsum += __shfl_xor_sync(0xffffffffu, tsum, off);
+            m_run = mnew;
+            l_run = fmaf(l_run, alpha, tsum);
+            reinterpret_cast<float*>(&sm.sPf[0][0])[pf_wr] = p;
+            if (sci == 0) sm.sAlpha[sh] = alpha;
+        }
+        __syncthreads();
+        // ---- (5) output GEMM O = alpha*O + P @ V ----
+        {
+            const float a0v = sm.sAlpha[h0];
+            const float a1v = sm.sAlpha[h1];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                acc[i][0] *= a0v;
+                acc[i][1] *= a1v;
+                acc[i][2] *= a0v;
+                acc[i][3] *= a1v;
+            }
+            uint32_t bh[2][2], bl[2][2];
+            const int c0 = 2 * tig, c1 = c0 + 1, c2 = c0 + 8, c3 = c2 + 1;
+#pragma unroll
+            for (int gi = 0; gi < 2; ++gi) {
+                const int gg = 2 * warp + gi;
+                const float* pfb = reinterpret_cast<const float*>(&sm.sPf[0][0]);
+                float x0 = pfb[pf_rd], x1 = pfb[pf_rd ^ 1];
+                float x2 = pfb[pf_rd ^ 8], x3 = pfb[pf_rd ^ 9];
+                if constexpr (VB == 4) {
+                    x0 *= h2f(sm.sVsc[c0][gg]);
+                    x1 *= h2f(sm.sVsc[c1][gg]);
+                    x2 *= h2f(sm.sVsc[c2][gg]);
+                    x3 *= h2f(sm.sVsc[c3][gg]);
+                }
+                qsa_f2h2_split4(x0, x1, x2, x3, bh[gi][0], bh[gi][1], bl[gi][0],
+                                bl[gi][1]);
+            }
+            const int cell = (lane & 7) | ((lane & 16) >> 1);
+            const int coloff = ((lane >> 3) & 1) << 3;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                uint32_t a0, a1, a2, a3;
+                qsa_ldm_x4_trans(
+                    a0, a1, a2, a3,
+                    qsa_smem_u32(&sm.u.sV[cell][warp * 64 + i * 16 + coloff]));
+                const int gi = i >> 1;
+                qsa_mma_m16n8k16(acc[i][0], acc[i][1], acc[i][2], acc[i][3], a0, a1, a2, a3,
+                                 bh[gi][0], bh[gi][1]);
+                qsa_mma_m16n8k16(acc[i][0], acc[i][1], acc[i][2], acc[i][3], a0, a1, a2, a3,
+                                 bl[gi][0], bl[gi][1]);
+            }
+        }
+        __syncthreads();
+    }
+    // Split partial [m, l, 256 unnormalized rotated O dims] per head.
+    if (sci == 0) {
+        float* dst =
+            partial + ((size_t(t) * kHeads + kv * 8 + sh) * splits + s) * 258;
+        dst[0] = (l_run > 0.0f) ? m_run : -INFINITY;
+        dst[1] = l_run;
+    }
+    {
+        const size_t th0 = size_t(t) * kHeads + kv * 8 + h0;
+        float* d0p = partial + (th0 * splits + s) * 258;
+        float* d1p = partial + ((th0 + 1) * splits + s) * 258;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = warp * 64 + i * 16 + g;
+            d0p[2 + d] = acc[i][0];
+            d1p[2 + d] = acc[i][1];
+            d0p[2 + d + 8] = acc[i][2];
+            d1p[2 + d + 8] = acc[i][3];
+        }
+    }
+}
+
 // Winning-path cache commit for compact rotated tree scratch.
 template <int KB, int VB, int IB>
 __global__ void qsa_tree_commit_q4_kernel(QsaCommitDesc d) {
@@ -4211,10 +4710,12 @@ static void qsa_launch_kv_index_q4(const float* kproj, const float* vproj,
                                    uint16_t* v_scale, int8_t* idx_raw,
                                    uint16_t* idx_raw_sc, const int32_t* pt, float* qidx,
                                    float theta_step, const int32_t* pos_dev, int T,
-                                   cudaStream_t stream, const int32_t* p3 = nullptr) {
+                                   cudaStream_t stream, const int32_t* p3,
+                                   const int32_t* rope_off) {
     qsa_kv_index_q4_kernel<KB, VB, IB, PREFILL, MROPE><<<T * 9, 32, 0, stream>>>(
         kproj, vproj, idx_qk, k_norm_g, iq_norm_g, k_pool, k_scale, v_pool, v_scale,
-        idx_raw, idx_raw_sc, pt, qidx, theta_step, pos_dev, T, MROPE ? p3 : nullptr);
+        idx_raw, idx_raw_sc, pt, qidx, theta_step, pos_dev, T, MROPE ? p3 : nullptr,
+        rope_off);
 }
 
 template <int KB, int VB, int IB>
@@ -4225,10 +4726,11 @@ static void qsa_launch_kv_tree_index_q4(const float* kproj, const float* vproj,
                                         uint16_t* v_tree_sc, int8_t* idx_tree,
                                         uint16_t* idx_tree_sc, float* qidx,
                                         float theta_step, const TreeMeta* meta, int slot,
-                                        int T, cudaStream_t stream) {
+                                        int T, cudaStream_t stream,
+                                        const int32_t* rope_off) {
     qsa_kv_tree_index_q4_kernel<KB, VB, IB><<<T * 9, 32, 0, stream>>>(
         kproj, vproj, idx_qk, k_norm_g, iq_norm_g, k_tree, k_tree_sc, v_tree, v_tree_sc,
-        idx_tree, idx_tree_sc, qidx, theta_step, meta, slot, T);
+        idx_tree, idx_tree_sc, qidx, theta_step, meta, slot, T, rope_off);
 }
 
 template <int KB, int VB>
@@ -4251,10 +4753,27 @@ static void qsa_launch_attn_split_tree_q4(const float* qn, const int32_t* kept_c
                                           const int8_t* v_tree, const uint16_t* v_tree_sc,
                                           float* partial, int splits, int T, int slot,
                                           const TreeMeta* meta, cudaStream_t stream) {
-    qsa_attention_split_tree_q4_group_kernel<KB, VB>
-        <<<T * (kHeads / 4) * splits, 128, 0, stream>>>(
-            qn, kept_cells, kept_count, pt, k_pool, k_scale, v_pool, v_scale, k_tree,
-            k_tree_sc, v_tree, v_tree_sc, partial, splits, T, slot, meta);
+    // Wave 6A: the hi/lo MMA decode-tree kernel is numerically accurate
+    // (maxabs ~1e-5, rms ~1e-6 vs the scalar path), cuts verify by
+    // 0.5-1.1 ms/round and is now the default under the Wave 6A
+    // PPL + det_2x=True gate (measured 32K/64K/128K decode +1%/+6.7%/+95%
+    // with unchanged PPL and det_2x=True; new greedy SHAs locked).
+    // Q4_QSA_DEC_MMA=0 restores the scalar split-K path for A/B / fallback.
+    static const bool use_mma = []() {
+        const char* e = std::getenv("Q4_QSA_DEC_MMA");
+        return !(e && e[0] == '0');
+    }();
+    if (use_mma) {
+        qsa_attention_split_tree_mma_q4_kernel<KB, VB>
+            <<<T * kKvHeads * splits, 128, 0, stream>>>(
+                qn, kept_cells, kept_count, pt, k_pool, k_scale, v_pool, v_scale, k_tree,
+                k_tree_sc, v_tree, v_tree_sc, partial, splits, T, slot, meta);
+    } else {
+        qsa_attention_split_tree_q4_group_kernel<KB, VB>
+            <<<T * (kHeads / 4) * splits, 128, 0, stream>>>(
+                qn, kept_cells, kept_count, pt, k_pool, k_scale, v_pool, v_scale, k_tree,
+                k_tree_sc, v_tree, v_tree_sc, partial, splits, T, slot, meta);
+    }
 }
 
 template <int KB, int VB, int IB>
@@ -4282,7 +4801,8 @@ static void qsa_kv_index_dispatch_impl(int kv_mode, bool prefill, const float* k
                                        uint16_t* v_scale, int8_t* idx_raw,
                                        uint16_t* idx_raw_sc, const int32_t* pt, float* qidx,
                                        float theta_step, const int32_t* pos_dev, int T,
-                                       cudaStream_t stream, const int32_t* p3) {
+                                       cudaStream_t stream, const int32_t* p3,
+                                       const int32_t* rope_off) {
 #define QSA_CI(KB, VB, IB) \
     do { \
         if (prefill) { \
@@ -4290,21 +4810,23 @@ static void qsa_kv_index_dispatch_impl(int kv_mode, bool prefill, const float* k
                 qsa_launch_kv_index_q4<KB, VB, IB, true, true>( \
                     kproj, vproj, idx_qk, k_norm_g, iq_norm_g, k_pool, k_scale, v_pool, \
                     v_scale, idx_raw, idx_raw_sc, pt, qidx, theta_step, pos_dev, T, stream, \
-                    p3); \
+                    p3, rope_off); \
             else \
                 qsa_launch_kv_index_q4<KB, VB, IB, true>( \
                     kproj, vproj, idx_qk, k_norm_g, iq_norm_g, k_pool, k_scale, v_pool, \
-                    v_scale, idx_raw, idx_raw_sc, pt, qidx, theta_step, pos_dev, T, stream); \
+                    v_scale, idx_raw, idx_raw_sc, pt, qidx, theta_step, pos_dev, T, stream, \
+                    nullptr, nullptr); \
         } else { \
             if (p3) \
                 qsa_launch_kv_index_q4<KB, VB, IB, false, true>( \
                     kproj, vproj, idx_qk, k_norm_g, iq_norm_g, k_pool, k_scale, v_pool, \
                     v_scale, idx_raw, idx_raw_sc, pt, qidx, theta_step, pos_dev, T, stream, \
-                    p3); \
+                    p3, rope_off); \
             else \
                 qsa_launch_kv_index_q4<KB, VB, IB, false>( \
                     kproj, vproj, idx_qk, k_norm_g, iq_norm_g, k_pool, k_scale, v_pool, \
-                    v_scale, idx_raw, idx_raw_sc, pt, qidx, theta_step, pos_dev, T, stream); \
+                    v_scale, idx_raw, idx_raw_sc, pt, qidx, theta_step, pos_dev, T, stream, \
+                    nullptr, rope_off); \
         } \
     } while (0)
     switch (kv_mode) {
@@ -4327,10 +4849,10 @@ static void qsa_kv_index_dispatch(int kv_mode, const float* kproj, const float* 
                                   int8_t* idx_ring, uint16_t* idx_ring_sc,
                                   const int32_t* pt, float* qidx, float theta_step,
                                   const int32_t* pos_dev, int T, cudaStream_t stream,
-                                  const int32_t* p3 = nullptr) {
+                                  const int32_t* p3, const int32_t* rope_off) {
     qsa_kv_index_dispatch_impl(kv_mode, false, kproj, vproj, idx_qk, k_norm_g, iq_norm_g,
                                k_pool, k_scale, v_pool, v_scale, idx_ring, idx_ring_sc, pt,
-                               qidx, theta_step, pos_dev, T, stream, p3);
+                               qidx, theta_step, pos_dev, T, stream, p3, rope_off);
 }
 
 static void qsa_kv_index_prefill_dispatch(int kv_mode, const float* kproj,
@@ -4345,7 +4867,7 @@ static void qsa_kv_index_prefill_dispatch(int kv_mode, const float* kproj,
                                           const int32_t* p3 = nullptr) {
     qsa_kv_index_dispatch_impl(kv_mode, true, kproj, vproj, idx_qk, k_norm_g, iq_norm_g,
                                k_pool, k_scale, v_pool, v_scale, idx_raw, idx_raw_sc, pt,
-                               qidx, theta_step, pos_dev, T, stream, p3);
+                               qidx, theta_step, pos_dev, T, stream, p3, nullptr);
 }
 
 static void qsa_kv_tree_index_dispatch(int kv_mode, const float* kproj, const float* vproj,
@@ -4355,12 +4877,12 @@ static void qsa_kv_tree_index_dispatch(int kv_mode, const float* kproj, const fl
                                        uint16_t* v_tree_sc, int8_t* idx_tree,
                                        uint16_t* idx_tree_sc, float* qidx, float theta_step,
                                        const TreeMeta* meta, int slot, int T,
-                                       cudaStream_t stream) {
+                                       cudaStream_t stream, const int32_t* rope_off) {
 #define QSA_CT(KB, VB, IB) \
     qsa_launch_kv_tree_index_q4<KB, VB, IB>(kproj, vproj, idx_qk, k_norm_g, iq_norm_g, \
                                             k_tree, k_tree_sc, v_tree, v_tree_sc, idx_tree, \
                                             idx_tree_sc, qidx, theta_step, meta, slot, T, \
-                                            stream)
+                                            stream, rope_off)
     switch (kv_mode) {
         case kQsaKvQ4Rot: QSA_CT(4, 4, 4); break;
         case kQsaKvK8V4Rot: QSA_CT(8, 4, 4); break;
@@ -4470,25 +4992,25 @@ static void qsa_pool_dispatch(int kv_mode, int8_t* idx_ring, uint16_t* idx_ring_
                               int8_t* idx_pool, uint16_t* idx_scale,
                               const float* ik_norm_g, float theta_step,
                               const int32_t* pos_dev, int T, cudaStream_t stream,
-                              const int32_t* p3 = nullptr) {
+                              const int32_t* p3, const int32_t* rope_off) {
     if (kv_mode == kQsaKvK8V2Rot || kv_mode == kQsaKvK6V2Rot) {
         if (p3)
             qsa_pool_q4_kernel<2, true><<<T, 32, 0, stream>>>(
                 idx_ring, idx_ring_sc, idx_pool, idx_scale, ik_norm_g, theta_step, pos_dev,
-                T, p3);
+                T, p3, rope_off);
         else
             qsa_pool_q4_kernel<2><<<T, 32, 0, stream>>>(
                 idx_ring, idx_ring_sc, idx_pool, idx_scale, ik_norm_g, theta_step, pos_dev,
-                T);
+                T, nullptr, rope_off);
     } else {
         if (p3)
             qsa_pool_q4_kernel<4, true><<<T, 32, 0, stream>>>(
                 idx_ring, idx_ring_sc, idx_pool, idx_scale, ik_norm_g, theta_step, pos_dev,
-                T, p3);
+                T, p3, rope_off);
         else
             qsa_pool_q4_kernel<4><<<T, 32, 0, stream>>>(
                 idx_ring, idx_ring_sc, idx_pool, idx_scale, ik_norm_g, theta_step, pos_dev,
-                T);
+                T, nullptr, rope_off);
     }
 }
 
@@ -4547,37 +5069,62 @@ static void qsa_tree_pool_dispatch(int kv_mode, const int8_t* idx_ring,
                                    const uint16_t* idx_tree_sc, int8_t* pool_tree,
                                    uint16_t* pool_tree_sc, const float* ik_norm_g,
                                    float theta_step, const TreeMeta* meta, int slot, int T,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream, const int32_t* rope_off) {
     if (kv_mode == kQsaKvK8V2Rot || kv_mode == kQsaKvK6V2Rot)
         qsa_tree_pool_q4_kernel<2><<<T, 32, 0, stream>>>(
             idx_ring, idx_ring_sc, idx_tree, idx_tree_sc, pool_tree, pool_tree_sc,
-            ik_norm_g, theta_step, meta, slot, T);
+            ik_norm_g, theta_step, meta, slot, T, rope_off);
     else
         qsa_tree_pool_q4_kernel<4><<<T, 32, 0, stream>>>(
             idx_ring, idx_ring_sc, idx_tree, idx_tree_sc, pool_tree, pool_tree_sc,
-            ik_norm_g, theta_step, meta, slot, T);
+            ik_norm_g, theta_step, meta, slot, T, rope_off);
+}
+
+// Linear/decode pool-score grid: 576 CTAs = 12 CTAs/SM (48 warps/SM at 40
+// regs/thread) on the 48-SM sm_86 target; the old grid T * kScoreBlocks
+// launched only 16 CTAs at T=1 (33% of SMs). Warps per token are gridDim.x*4;
+// each (t, j) pool is still scored by one warp in the same h=0..3 fmaf +
+// warp_sum_f order -> bit-identical pool_scores.
+constexpr int kScoreMultiCtas = 576;
+static int qsa_pool_score_blocks_per_t(int T) {
+    if (T <= 0) return 1;
+    const int bpt = (kScoreMultiCtas + T - 1) / T;
+    return bpt < 1 ? 1 : bpt;
 }
 
 static void qsa_pool_score_dispatch(int kv_mode, const float* qidx,
                                     const int8_t* idx_pool, const uint16_t* idx_scale,
                                     float* pool_scores, int max_pools, int T,
                                     const int32_t* pos_dev, cudaStream_t stream) {
-    if (kv_mode == kQsaKvK8V2Rot || kv_mode == kQsaKvK6V2Rot)
-        qsa_pool_score_q4_kernel<2><<<T * kScoreBlocks, 128, 0, stream>>>(
+    if (T <= 0) return;
+    const dim3 grid(qsa_pool_score_blocks_per_t(T), T);
+    if (kv_mode == kQsaKvInt8)
+        qsa_pool_score_multi_kernel<<<grid, 128, 0, stream>>>(
+            qidx, idx_pool, idx_scale, pool_scores, max_pools, T, pos_dev);
+    else if (kv_mode == kQsaKvK8V2Rot || kv_mode == kQsaKvK6V2Rot)
+        qsa_pool_score_multi_q4_kernel<2><<<grid, 128, 0, stream>>>(
             qidx, idx_pool, idx_scale, pool_scores, max_pools, T, pos_dev);
     else
-        qsa_pool_score_q4_kernel<4><<<T * kScoreBlocks, 128, 0, stream>>>(
+        qsa_pool_score_multi_q4_kernel<4><<<grid, 128, 0, stream>>>(
             qidx, idx_pool, idx_scale, pool_scores, max_pools, T, pos_dev);
 }
 
+// Tree-verify pool-score grid: same 576-CTA = 12 CTAs/SM balance as the
+// linear dispatch (G1), with the 1-D grid rounded up until gridDim.x*4 is
+// divisible by T so every tree token gets the exact same number of pool
+// worker warps (nworkers = gridDim.x*4/T). Each (t, j) pool is still scored
+// by one warp in the identical h=0..3 fmaf + warp_sum_f order, so the
+// multi-token tree kernel stays bit-identical to the legacy per-token
+// qsa_pool_score_tree_q4_kernel at every T (including T=4/8/16 verify).
 static void qsa_pool_score_tree_dispatch(int kv_mode, const float* qidx,
                                          const int8_t* idx_pool, const uint16_t* idx_scale,
                                          const int8_t* pool_tree,
                                          const uint16_t* pool_tree_sc, float* pool_scores,
                                          int max_pools, const TreeMeta* meta, int slot, int T,
                                          cudaStream_t stream) {
-    int pgrid = T <= 8 ? 384 : 192;
-    while (T > 0 && (pgrid * 4) % T != 0) ++pgrid;
+    if (T <= 0) return;
+    int pgrid = kScoreMultiCtas;
+    while ((pgrid * 4) % T != 0) ++pgrid;
     if (kv_mode == kQsaKvK8V2Rot || kv_mode == kQsaKvK6V2Rot)
         qsa_pool_score_tree_q4_multi_kernel<2><<<pgrid, 128, 0, stream>>>(
             qidx, idx_pool, idx_scale, pool_tree, pool_tree_sc, pool_scores, max_pools,
@@ -4596,15 +5143,17 @@ static void qsa_pool_score_tiled_dispatch(int kv_mode, const float* qidx,
     const int nvis_tile = n_vis_max;
     const int chunks = (nvis_tile + 63) / 64;
     if (chunks <= 0) return;
-    const dim3 grid(chunks, (tb + 15) / 16);
-    if (kv_mode == kQsaKvK8V2Rot || kv_mode == kQsaKvK6V2Rot)
+    if (kv_mode == kQsaKvK8V2Rot || kv_mode == kQsaKvK6V2Rot) {
+        const dim3 grid(chunks, (tb + 15) / 16);
         qsa_pool_score_tiled_q4_kernel<2><<<grid, 256, 0, stream>>>(
             qidx, idx_pool, idx_scale, pool_scores, max_pools, tb, batch_off, pool_base,
             n_vis_max, pos_dev);
-    else
+    } else {
+        const dim3 grid(chunks, (tb + 16 * kMmaTokenSub - 1) / (16 * kMmaTokenSub));
         qsa_pool_score_tiled_mma_kernel<4><<<grid, 256, 0, stream>>>(
             qidx, idx_pool, idx_scale, pool_scores, max_pools, tb, batch_off, pool_base,
             n_vis_max, pos_dev);
+    }
 }
 
 }  // namespace
@@ -4626,6 +5175,63 @@ static void qsa_kv_layout_selfcheck() {
                                          " != " + std::to_string(qsa_layer_kv_bytes(mode, t)));
         }
     }
+}
+
+// G1 test hooks: legacy T*kScoreBlocks vs multi-CTA linear pool score, and
+// the production pool-select kernel on caller-owned buffers.
+void qsa_pool_score_legacy_test(int kv_mode, const float* qidx, const int8_t* idx_pool,
+                                const uint16_t* idx_scale, float* pool_scores, int max_pools,
+                                int T, const int32_t* pos_dev, cudaStream_t stream) {
+    if (kv_mode == kQsaKvInt8)
+        qsa_pool_score_kernel<<<T * kScoreBlocks, 128, 0, stream>>>(
+            qidx, idx_pool, idx_scale, pool_scores, max_pools, T, pos_dev);
+    else if (kv_mode == kQsaKvK8V2Rot || kv_mode == kQsaKvK6V2Rot)
+        qsa_pool_score_q4_kernel<2><<<T * kScoreBlocks, 128, 0, stream>>>(
+            qidx, idx_pool, idx_scale, pool_scores, max_pools, T, pos_dev);
+    else
+        qsa_pool_score_q4_kernel<4><<<T * kScoreBlocks, 128, 0, stream>>>(
+            qidx, idx_pool, idx_scale, pool_scores, max_pools, T, pos_dev);
+}
+
+void qsa_pool_score_multi_test(int kv_mode, const float* qidx, const int8_t* idx_pool,
+                               const uint16_t* idx_scale, float* pool_scores, int max_pools,
+                               int T, const int32_t* pos_dev, cudaStream_t stream) {
+    qsa_pool_score_dispatch(kv_mode, qidx, idx_pool, idx_scale, pool_scores, max_pools, T,
+                            pos_dev, stream);
+}
+
+void qsa_select_test(const float* pool_scores, int32_t* sel_pools, int32_t* sel_count,
+                     int32_t* kept_cells, int32_t* kept_count, int max_pools, int T,
+                     const int32_t* pos_dev, int pos_off, cudaStream_t stream) {
+    qsa_select_kernel<<<T, 512, 0, stream>>>(pool_scores, sel_pools, sel_count, kept_cells,
+                                             kept_count, max_pools, T, pos_dev, pos_off);
+}
+
+// G1 tree-verify test hooks: legacy T*kScoreBlocks per-token tree pool score
+// vs the 576-CTA balanced multi-token tree dispatch on caller buffers.
+void qsa_pool_score_tree_legacy_test(int kv_mode, const float* qidx,
+                                     const int8_t* idx_pool, const uint16_t* idx_scale,
+                                     const int8_t* pool_tree, const uint16_t* pool_tree_sc,
+                                     float* pool_scores, int max_pools,
+                                     const TreeMeta* meta_dev, int slot, int T,
+                                     cudaStream_t stream) {
+    if (kv_mode == kQsaKvK8V2Rot || kv_mode == kQsaKvK6V2Rot)
+        qsa_pool_score_tree_q4_kernel<2><<<T * kScoreBlocks, 128, 0, stream>>>(
+            qidx, idx_pool, idx_scale, pool_tree, pool_tree_sc, pool_scores, max_pools,
+            meta_dev, slot, T);
+    else
+        qsa_pool_score_tree_q4_kernel<4><<<T * kScoreBlocks, 128, 0, stream>>>(
+            qidx, idx_pool, idx_scale, pool_tree, pool_tree_sc, pool_scores, max_pools,
+            meta_dev, slot, T);
+}
+
+void qsa_pool_score_tree_multi_test(int kv_mode, const float* qidx, const int8_t* idx_pool,
+                                    const uint16_t* idx_scale, const int8_t* pool_tree,
+                                    const uint16_t* pool_tree_sc, float* pool_scores,
+                                    int max_pools, const TreeMeta* meta_dev, int slot, int T,
+                                    cudaStream_t stream) {
+    qsa_pool_score_tree_dispatch(kv_mode, qidx, idx_pool, idx_scale, pool_tree, pool_tree_sc,
+                                 pool_scores, max_pools, meta_dev, slot, T, stream);
 }
 
 // P5L-2 unit-test entry point: runs the prefill tiled indexer pool-score
@@ -4704,6 +5310,8 @@ bool qsa_context_init(QsaContext& c, int Tmax, int max_ctx_tokens, cudaStream_t 
                                 size_t(Tmax) * kHeads * size_t(c.attn_splits) * 258 * sizeof(float)));
         QSA_CUDA_TRY(cudaMalloc(&c.pos_dev, sizeof(int32_t)));
         QSA_CUDA_TRY(cudaMemset(c.pos_dev, 0, sizeof(int32_t)));
+        QSA_CUDA_TRY(cudaMalloc(&c.rope_pos_off, sizeof(int32_t)));
+        QSA_CUDA_TRY(cudaMemset(c.rope_pos_off, 0, sizeof(int32_t)));
         QSA_CUDA_TRY(cudaMalloc(&c.k_tree, size_t(kQsaTreeSlots) * 16 * kKvDim * sizeof(int8_t)));
         QSA_CUDA_TRY(cudaMalloc(&c.k_tree_sc,
                                 size_t(kQsaTreeSlots) * 16 * 16 * sizeof(uint16_t)));
@@ -4746,6 +5354,7 @@ void qsa_context_free(QsaContext& c) {
     cfd(c.pool_scores);
     cfd(c.attn_partial);
     if (c.pos_dev) cudaFree(c.pos_dev);
+    if (c.rope_pos_off) cudaFree(c.rope_pos_off);
     if (c.idx_raw_l) cudaFree(c.idx_raw_l);
     if (c.idx_raw_sc_l) cudaFree(c.idx_raw_sc_l);
     if (c.probe_buf) cudaFree(c.probe_buf);
@@ -4888,45 +5497,46 @@ void qsa_forward_launch_dev(const QsaLayerGpu& W, const int32_t* page_table, int
     if (!q4) {
         if (mp3) {
             qsa_q_prepare_kernel<true><<<T * kHeads, 32, 0, stream>>>(
-                c.qg, W.q_norm_g, c.qn, kThetaStep, T, c.pos_dev, mp3);
+                c.qg, W.q_norm_g, c.qn, kThetaStep, T, c.pos_dev, mp3, c.rope_pos_off);
             qsa_kv_index_kernel<false, true><<<T * 9, 32, 0, stream>>>(
                 c.kproj, c.vproj, c.idx_qk, W.k_norm_g, W.iq_norm_g, W.k_pool, W.k_scale,
                 W.v_pool, W.v_scale, W.idx_ring, W.idx_ring_sc, page_table, c.qidx,
-                kThetaStep, c.pos_dev, T, mp3);
+                kThetaStep, c.pos_dev, T, mp3, c.rope_pos_off);
             qsa_pool_kernel<true><<<T, 32, 0, stream>>>(
                 W.idx_ring, W.idx_ring_sc, W.idx_pool, W.idx_scale, W.ik_norm_g, kThetaStep,
-                c.pos_dev, T, mp3);
+                c.pos_dev, T, mp3, c.rope_pos_off);
         } else {
             qsa_q_prepare_kernel<false><<<T * kHeads, 32, 0, stream>>>(
-                c.qg, W.q_norm_g, c.qn, kThetaStep, T, c.pos_dev);
+                c.qg, W.q_norm_g, c.qn, kThetaStep, T, c.pos_dev, nullptr, c.rope_pos_off);
             qsa_kv_index_kernel<false><<<T * 9, 32, 0, stream>>>(
                 c.kproj, c.vproj, c.idx_qk, W.k_norm_g, W.iq_norm_g, W.k_pool, W.k_scale,
                 W.v_pool, W.v_scale, W.idx_ring, W.idx_ring_sc, page_table, c.qidx,
-                kThetaStep, c.pos_dev, T);
+                kThetaStep, c.pos_dev, T, nullptr, c.rope_pos_off);
             qsa_pool_kernel<false><<<T, 32, 0, stream>>>(
                 W.idx_ring, W.idx_ring_sc, W.idx_pool, W.idx_scale, W.ik_norm_g, kThetaStep,
-                c.pos_dev, T);
+                c.pos_dev, T, nullptr, c.rope_pos_off);
         }
         subprof_end("qsa.kv_index", stream);
         subprof_begin("qsa.pool_score", stream);
         if (compute_pool_scores) {
-            qsa_pool_score_kernel<<<T * kScoreBlocks, 128, 0, stream>>>(
-                c.qidx, W.idx_pool, W.idx_scale, c.pool_scores, c.max_pools, T, c.pos_dev);
+            qsa_pool_score_dispatch(c.kv_mode, c.qidx, W.idx_pool, W.idx_scale,
+                                    c.pool_scores, c.max_pools, T, c.pos_dev, stream);
         }
         subprof_end("qsa.pool_score", stream);
     } else {
         if (mp3)
             qsa_q_prepare_q4_kernel<true><<<T * kHeads, 32, 0, stream>>>(
-                c.qg, W.q_norm_g, c.qn, kThetaStep, T, c.pos_dev, mp3);
+                c.qg, W.q_norm_g, c.qn, kThetaStep, T, c.pos_dev, mp3, c.rope_pos_off);
         else
             qsa_q_prepare_q4_kernel<false><<<T * kHeads, 32, 0, stream>>>(
-                c.qg, W.q_norm_g, c.qn, kThetaStep, T, c.pos_dev);
+                c.qg, W.q_norm_g, c.qn, kThetaStep, T, c.pos_dev, nullptr, c.rope_pos_off);
         qsa_kv_index_dispatch(c.kv_mode, c.kproj, c.vproj, c.idx_qk, W.k_norm_g,
                               W.iq_norm_g, W.k_pool, W.k_scale, W.v_pool, W.v_scale,
                               W.idx_ring, W.idx_ring_sc, page_table, c.qidx, kThetaStep,
-                              c.pos_dev, T, stream, mp3);
+                              c.pos_dev, T, stream, mp3, c.rope_pos_off);
         qsa_pool_dispatch(c.kv_mode, W.idx_ring, W.idx_ring_sc, W.idx_pool, W.idx_scale,
-                          W.ik_norm_g, kThetaStep, c.pos_dev, T, stream, mp3);
+                          W.ik_norm_g, kThetaStep, c.pos_dev, T, stream, mp3,
+                          c.rope_pos_off);
         subprof_end("qsa.kv_index", stream);
         subprof_begin("qsa.pool_score", stream);
         if (compute_pool_scores) {
@@ -4991,15 +5601,15 @@ void qsa_forward_tree_launch_dev(const QsaLayerGpu& W, const int32_t* page_table
     subprof_end("qsa.qkv", stream);
     subprof_begin("qsa.kv_index", stream);
     if (!q4) {
-        qsa_q_prepare_tree_kernel<<<T * kHeads, 32, 0, stream>>>(c.qg, W.q_norm_g, c.qn,
-                                                                 kThetaStep, meta_dev, T);
+        qsa_q_prepare_tree_kernel<<<T * kHeads, 32, 0, stream>>>(
+            c.qg, W.q_norm_g, c.qn, kThetaStep, meta_dev, T, c.rope_pos_off);
         qsa_kv_tree_index_kernel<<<T * 9, 32, 0, stream>>>(
             c.kproj, c.vproj, c.idx_qk, W.k_norm_g, W.iq_norm_g, c.k_tree, c.k_tree_sc,
             c.v_tree, c.v_tree_sc, c.idx_tree, c.idx_tree_sc, c.qidx, kThetaStep, meta_dev,
-            W.slot, T);
+            W.slot, T, c.rope_pos_off);
         qsa_tree_pool_kernel<<<T, 32, 0, stream>>>(
             W.idx_ring, W.idx_ring_sc, c.idx_tree, c.idx_tree_sc, c.pool_tree,
-            c.pool_tree_sc, W.ik_norm_g, kThetaStep, meta_dev, W.slot, T);
+            c.pool_tree_sc, W.ik_norm_g, kThetaStep, meta_dev, W.slot, T, c.rope_pos_off);
         subprof_end("qsa.kv_index", stream);
         subprof_begin("qsa.pool_score", stream);
         if (compute_pool_scores) {
@@ -5010,14 +5620,14 @@ void qsa_forward_tree_launch_dev(const QsaLayerGpu& W, const int32_t* page_table
         subprof_end("qsa.pool_score", stream);
     } else {
         qsa_q_prepare_tree_q4_kernel<<<T * kHeads, 32, 0, stream>>>(
-            c.qg, W.q_norm_g, c.qn, kThetaStep, meta_dev, T);
+            c.qg, W.q_norm_g, c.qn, kThetaStep, meta_dev, T, c.rope_pos_off);
         qsa_kv_tree_index_dispatch(c.kv_mode, c.kproj, c.vproj, c.idx_qk, W.k_norm_g,
                                    W.iq_norm_g, c.k_tree, c.k_tree_sc, c.v_tree,
                                    c.v_tree_sc, c.idx_tree, c.idx_tree_sc, c.qidx,
-                                   kThetaStep, meta_dev, W.slot, T, stream);
+                                   kThetaStep, meta_dev, W.slot, T, stream, c.rope_pos_off);
         qsa_tree_pool_dispatch(c.kv_mode, W.idx_ring, W.idx_ring_sc, c.idx_tree,
                                c.idx_tree_sc, c.pool_tree, c.pool_tree_sc, W.ik_norm_g,
-                               kThetaStep, meta_dev, W.slot, T, stream);
+                               kThetaStep, meta_dev, W.slot, T, stream, c.rope_pos_off);
         subprof_end("qsa.kv_index", stream);
         subprof_begin("qsa.pool_score", stream);
         if (compute_pool_scores) {
@@ -5581,17 +6191,17 @@ void qsa_forward_prefill_launch_dev(const QsaLayerGpu& W, const int32_t* page_ta
     if (!q4) {
         if (mp3)
             qsa_q_prepare_kernel<true><<<T * kHeads, 32, 0, stream>>>(
-                c.qg_l, W.q_norm_g, c.qn_l, kThetaStep, T, c.pos_dev, mp3);
+                c.qg_l, W.q_norm_g, c.qn_l, kThetaStep, T, c.pos_dev, mp3, nullptr);
         else
             qsa_q_prepare_kernel<false><<<T * kHeads, 32, 0, stream>>>(
-                c.qg_l, W.q_norm_g, c.qn_l, kThetaStep, T, c.pos_dev);
+                c.qg_l, W.q_norm_g, c.qn_l, kThetaStep, T, c.pos_dev, nullptr, nullptr);
     } else {
         if (mp3)
             qsa_q_prepare_q4_kernel<true><<<T * kHeads, 32, 0, stream>>>(
-                c.qg_l, W.q_norm_g, c.qn_l, kThetaStep, T, c.pos_dev, mp3);
+                c.qg_l, W.q_norm_g, c.qn_l, kThetaStep, T, c.pos_dev, mp3, nullptr);
         else
             qsa_q_prepare_q4_kernel<false><<<T * kHeads, 32, 0, stream>>>(
-                c.qg_l, W.q_norm_g, c.qn_l, kThetaStep, T, c.pos_dev);
+                c.qg_l, W.q_norm_g, c.qn_l, kThetaStep, T, c.pos_dev, nullptr, nullptr);
     }
     subprof_end("p.qsa.q_prep", stream);
     subprof_begin("p.qsa.kv_index", stream);
@@ -5600,12 +6210,12 @@ void qsa_forward_prefill_launch_dev(const QsaLayerGpu& W, const int32_t* page_ta
             qsa_kv_index_kernel<true, true><<<T * 9, 32, 0, stream>>>(
                 c.kproj_l, c.vproj_l, c.idx_qk_l, W.k_norm_g, W.iq_norm_g, W.k_pool,
                 W.k_scale, W.v_pool, W.v_scale, c.idx_raw_l, c.idx_raw_sc_l, page_table,
-                c.qidx_l, kThetaStep, c.pos_dev, T, mp3);
+                c.qidx_l, kThetaStep, c.pos_dev, T, mp3, nullptr);
         else
             qsa_kv_index_kernel<true><<<T * 9, 32, 0, stream>>>(
                 c.kproj_l, c.vproj_l, c.idx_qk_l, W.k_norm_g, W.iq_norm_g, W.k_pool,
                 W.k_scale, W.v_pool, W.v_scale, c.idx_raw_l, c.idx_raw_sc_l, page_table,
-                c.qidx_l, kThetaStep, c.pos_dev, T);
+                c.qidx_l, kThetaStep, c.pos_dev, T, nullptr, nullptr);
     } else {
         qsa_kv_index_prefill_dispatch(c.kv_mode, c.kproj_l, c.vproj_l, c.idx_qk_l,
                                       W.k_norm_g, W.iq_norm_g, W.k_pool, W.k_scale, W.v_pool,
@@ -5639,42 +6249,52 @@ void qsa_forward_prefill_launch_dev(const QsaLayerGpu& W, const int32_t* page_ta
     // holds pool_scores_rows tokens (aliased into GDN prefill scratch -> 0
     // extra VRAM); each tile must run score then select before the buffer is
     // reused by the next tile.
-    // Prefill optimization: when the aliased scratch only fits a small number
-    // of rows (e.g. ~37 of 512), the per-tile launches leave the GPU mostly
-    // idle (grid=tb blocks on 144-block capacity, 14 sequential launches).
-    // Allocate a cached full-T row buffer (<=128 MiB) so pool_score + select
-    // each run as one well-filled launch. Falls back to the tiled path if the
-    // allocation is not possible.
+    // Prefill optimization (L4): the aliased scratch only fits a small number
+    // of rows (<=64), so 512-token sub-slices were split into ~8-14 tiny
+    // pool_score/select launches with mostly-idle grids. Allocate a cached
+    // partial-row buffer up to a fixed budget that covers a full 512-token
+    // QSA call at 256K max_pools (136 MiB -> 543 rows) so each call runs as
+    // ONE saturated pool_score launch + ONE select launch. Falls back to the
+    // tiled path if VRAM does not leave the elastic headroom + slack intact.
     int tile_rows = c.pool_scores_rows > 0 ? c.pool_scores_rows : T;
     float* pool_scores_buf = c.pool_scores_l;
     if (compute_pool_scores && T > tile_rows && c.max_pools > 0) {
-        if ((g_qsa_prefill_big_rows < T || g_qsa_prefill_big_stride != c.max_pools) &&
-            g_qsa_prefill_big_buf != nullptr) {
-            cudaFree(g_qsa_prefill_big_buf);
-            g_qsa_prefill_big_buf = nullptr;
-            g_qsa_prefill_big_rows = 0;
-            g_qsa_prefill_big_stride = 0;
+        const size_t row_bytes = size_t(c.max_pools) * sizeof(float);
+        const size_t kBigCacheBudget = size_t(136) * 1024 * 1024;
+        int want_rows = T;
+        if (size_t(T) * row_bytes > kBigCacheBudget) {
+            want_rows = int(kBigCacheBudget / row_bytes);
+            if (want_rows < 1) want_rows = 1;
         }
-        const size_t bytes = size_t(T) * size_t(c.max_pools) * sizeof(float);
-        // Only allocate when the cache leaves the elastic headroom reserve
-        // (64 MiB) plus allocation-granularity slack untouched; otherwise
-        // fall back to the tiled path so prefill does not evict hot experts.
-        if (g_qsa_prefill_big_buf == nullptr && bytes <= size_t(128) * 1024 * 1024) {
-            size_t fb = 0, tb = 0;
-            const uint64_t need = uint64_t(bytes) + (66ull << 20);
-            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && uint64_t(fb) >= need) {
-                if (cudaMalloc(&g_qsa_prefill_big_buf, bytes) == cudaSuccess) {
-                    g_qsa_prefill_big_rows = T;
-                    g_qsa_prefill_big_stride = c.max_pools;
-                } else {
-                    g_qsa_prefill_big_buf = nullptr;
+        if (want_rows > tile_rows) {
+            if (g_qsa_prefill_big_buf != nullptr &&
+                (g_qsa_prefill_big_rows < want_rows ||
+                 g_qsa_prefill_big_stride != c.max_pools)) {
+                cudaFree(g_qsa_prefill_big_buf);
+                g_qsa_prefill_big_buf = nullptr;
+                g_qsa_prefill_big_rows = 0;
+                g_qsa_prefill_big_stride = 0;
+            }
+            const size_t bytes = size_t(want_rows) * row_bytes;
+            if (g_qsa_prefill_big_buf == nullptr) {
+                size_t fb = 0, tb = 0;
+                const uint64_t need = uint64_t(bytes) + (66ull << 20);
+                if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && uint64_t(fb) >= need) {
+                    if (cudaMalloc(&g_qsa_prefill_big_buf, bytes) == cudaSuccess) {
+                        g_qsa_prefill_big_rows = want_rows;
+                        g_qsa_prefill_big_stride = c.max_pools;
+                    } else {
+                        g_qsa_prefill_big_buf = nullptr;
+                    }
                 }
             }
-        }
-        if (g_qsa_prefill_big_buf != nullptr && g_qsa_prefill_big_rows >= T &&
-            g_qsa_prefill_big_stride == c.max_pools) {
-            pool_scores_buf = g_qsa_prefill_big_buf;
-            tile_rows = T;
+            if (g_qsa_prefill_big_buf != nullptr && g_qsa_prefill_big_rows >= 1 &&
+                g_qsa_prefill_big_stride == c.max_pools) {
+                pool_scores_buf = g_qsa_prefill_big_buf;
+                const int spin =
+                    g_qsa_prefill_big_rows < T ? g_qsa_prefill_big_rows : T;
+                if (spin > tile_rows) tile_rows = spin;
+            }
         }
     }
     for (int t0 = 0; t0 < T; t0 += tile_rows) {

@@ -50,6 +50,10 @@ struct MoePassPlan {
     int32_t n_passes;
     int32_t lo[16];
     int32_t hi[16];
+    // W4A: doorbell copy staging metadata (plan -> copy kernel).
+    int32_t ring_gen;
+    int32_t n_cold_plan;
+    int32_t n_tasks_plan;
 };
 
 struct GpuMoeWorkspace {
@@ -97,6 +101,12 @@ struct GpuMoeWorkspace {
     int32_t* dn_group_offset = nullptr;  // [kMoeLargeMaxGroups + 1]
     int32_t* dn_group_routes = nullptr;  // [kMoeLargeMaxRoutes] down group orig ids
     int32_t* n_down_groups = nullptr;  // [1] global down-phase group count
+    // W4A device staging for cold doorbell entry arrays (plan -> vector copy).
+    int32_t* plan_entry_expert = nullptr;  // [kColdMaxEntries]
+    int32_t* plan_entry_token = nullptr;
+    int32_t* plan_entry_orig = nullptr;
+    uint32_t* plan_entry_wbits = nullptr;
+    int32_t* plan_task_off = nullptr;      // [kColdMaxTasks + 1]
     bool overlay_owned = false;        // decode arrays carved from engine arena
     int* route_token = nullptr;
     int* route_slot = nullptr;
@@ -148,6 +158,11 @@ struct MoeDevPtrs {
     int32_t* dn_group_routes;
     int32_t* n_down_groups;
     uint32_t* lp_hilo_down;
+    int32_t* plan_entry_expert;
+    int32_t* plan_entry_token;
+    int32_t* plan_entry_orig;
+    uint32_t* plan_entry_wbits;
+    int32_t* plan_task_off;
 };
 
 // System-scope primitives for the mapped-pinned CPU<->GPU doorbell. Explicit
@@ -168,6 +183,13 @@ __device__ __forceinline__ uint32_t atomic_add_release_sys_u32(uint32_t* p, uint
     return old;
 }
 
+// W7B: pack two FP32 values into one IEEE binary16x2 word (RN, low=lo/high=hi).
+__device__ __forceinline__ uint32_t xhost_f32x2_to_f16x2(float lo, float hi) {
+    uint32_t r;
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(lo), "f"(hi));
+    return r;
+}
+
 // Device-side router bucketizer: hot/cold partitioning, parallel group-route
 // emission preserving encounter order, per-route host mask, stats + expert
 // frequency, and one chunk per unique hot expert (group list only). When
@@ -178,7 +200,8 @@ __device__ __forceinline__ void moe_bucketize_body(
     const float* __restrict__ top_weights, const int16_t* __restrict__ hot_slots,
     const int16_t* __restrict__ cold_slots, const int32_t* __restrict__ top_ids,
     MoeDevPtrs P, int T, int layer, int cold_base,
-    ColdDoorbell* __restrict__ doorbell, const float* __restrict__ x_dev, int mode) {
+    ColdDoorbell* __restrict__ doorbell, const float* __restrict__ x_dev, int mode,
+    const int* __restrict__ partial_fp16_dev) {
     __shared__ int s_cnt[256];
     __shared__ int s_pos[256];
     __shared__ int s_gcnt[256];
@@ -192,6 +215,16 @@ __device__ __forceinline__ void moe_bucketize_body(
     const int lane = tid & 31;
     const int w = tid >> 5;
     const int n_all = T * 8;
+    // Wave 7B runtime decode policy: when partial_fp16_dev is non-null and
+    // reads non-zero (prompt >= 8K EXL3), the CPU workers write IEEE binary16
+    // cold partials; the device flag is read at graph replay so one captured
+    // graph serves both short and long contexts.
+    const int mode_eff =
+        mode | ((partial_fp16_dev != nullptr && *partial_fp16_dev != 0)
+                    ? kColdModeOutFp16
+                    : 0);
+    const int mode0 = mode_eff & kColdModeBaseMask;
+    const bool xf16 = (mode_eff & kColdModeXhostFp16) != 0;
     // 1) zero shared counters + per-route host mask / frequency.
     s_cnt[tid] = 0;
     __syncthreads();
@@ -312,7 +345,7 @@ __device__ __forceinline__ void moe_bucketize_body(
             slot->job_phase2_ready[i] = 0;
             tok_mask |= 1u << (P.cold_job_token[i] & 31);
         }
-        if (mode == kColdModeFp16) {
+        if (mode0 == kColdModeFp16) {
             // Phase 7B-2d2: FP16 cold engine executes one entry per task
             // (task arrays), so n_tasks == n_cold matches the wait kernels.
             for (int i = lane; i < ncl; i += 32) {
@@ -330,17 +363,33 @@ __device__ __forceinline__ void moe_bucketize_body(
         for (int tt = 0; tt < T; ++tt) {
             if ((tok_mask >> (tt & 31)) & 1u) {
                 const float* src = x_dev + size_t(tt) * kColdHidden;
-                float* dst = doorbell->x_host + size_t(tt) * kColdHidden;
-                for (int i = lane * 4; i < kColdHidden; i += 32 * 4)
-                    *reinterpret_cast<float4*>(dst + i) =
-                        *reinterpret_cast<const float4*>(src + i);
+                if (xf16) {
+                    uint16_t* dst16 = reinterpret_cast<uint16_t*>(doorbell->x_host) +
+                                      size_t(tt) * kColdHidden;
+                    for (int i = lane; i < kColdHidden / 8; i += 32) {
+                        const float4 a = *reinterpret_cast<const float4*>(src + size_t(i) * 8);
+                        const float4 b =
+                            *reinterpret_cast<const float4*>(src + size_t(i) * 8 + 4);
+                        uint4 o;
+                        o.x = xhost_f32x2_to_f16x2(a.x, a.y);
+                        o.y = xhost_f32x2_to_f16x2(a.z, a.w);
+                        o.z = xhost_f32x2_to_f16x2(b.x, b.y);
+                        o.w = xhost_f32x2_to_f16x2(b.z, b.w);
+                        *reinterpret_cast<uint4*>(dst16 + size_t(i) * 8) = o;
+                    }
+                } else {
+                    float* dst = doorbell->x_host + size_t(tt) * kColdHidden;
+                    for (int i = lane * 4; i < kColdHidden; i += 32 * 4)
+                        *reinterpret_cast<float4*>(dst + i) =
+                            *reinterpret_cast<const float4*>(src + i);
+                }
             }
         }
         if (lane == 0) {
-            slot->n_tasks = (mode == kColdModeInt8VnniSplit)
+            slot->n_tasks = (mode0 == kColdModeInt8VnniSplit)
                                 ? ncl * kColdSplitSubTasks
                                 : ncl;
-            slot->mode = mode;
+            slot->mode = mode_eff;
             slot->n_entries = ncl;
             slot->next_task = 0;
             slot->done_tasks = 0;
@@ -361,8 +410,11 @@ __global__ void __launch_bounds__(256) moe_bucketize_kernel(
     const int16_t* __restrict__ cold_slots, const int32_t* __restrict__ top_ids,
     MoeDevPtrs P, int T, int layer, int cold_base,
     ColdDoorbell* __restrict__ doorbell, const float* __restrict__ x_dev, int mode) {
+    // Non-router bucketize (MTP / non-decode callers) uses the static mode only;
+    // passing a literal nullptr folds the runtime partial_fp16 branch away and
+    // preserves the original 0-spill codegen.
     moe_bucketize_body(top_weights, hot_slots, cold_slots, top_ids, P, T, layer, cold_base,
-                       doorbell, x_dev, mode);
+                       doorbell, x_dev, mode, nullptr);
 }
 
 // P7C-5A: fused decode router top-8 + bucketize in one 256-thread CTA. Warps
@@ -375,7 +427,8 @@ __global__ void __launch_bounds__(256) moe_bucketize_router_kernel(
     int32_t* __restrict__ top_ids, float* __restrict__ top_weights,
     int16_t* __restrict__ route_hot_slot, int16_t* __restrict__ route_cold_slot,
     int16_t* __restrict__ route_ids_out, MoeDevPtrs P, int T, int layer, int cold_base,
-    ColdDoorbell* __restrict__ doorbell, const float* __restrict__ x_dev, int mode) {
+    ColdDoorbell* __restrict__ doorbell, const float* __restrict__ x_dev, int mode,
+    const int* __restrict__ partial_fp16_dev) {
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int w = tid >> 5;
@@ -385,7 +438,7 @@ __global__ void __launch_bounds__(256) moe_bucketize_router_kernel(
                               lane);
     __syncthreads();
     moe_bucketize_body(top_weights, route_hot_slot, route_cold_slot, top_ids, P, T, layer,
-                       cold_base, doorbell, x_dev, mode);
+                       cold_base, doorbell, x_dev, mode, partial_fp16_dev);
 }
 
 namespace {
@@ -543,39 +596,42 @@ __global__ void __launch_bounds__(128) rotate_inputs_hilo_proj_kernel(
     const int n_routes = *n_routes_dev;
     const int wlocal = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int wid0 = blockIdx.x * kWarpsPerBlock + wlocal;
+    const int nwarps = gridDim.x * kWarpsPerBlock;
     const int total = n_routes * 16;
-    if (warp >= total) return;
-    const int r = warp >> 4;
-    const int kb = warp & 15;
-    const int slot = route_slot[r];
-    const int token = route_token[r];
-    const int idx0 = kb * 128 + lane * 4;
-    const float* xr = x + size_t(token) * 2048;
-    const float4 xv = *reinterpret_cast<const float4*>(xr + idx0);
-    const uint2 s_raw = *reinterpret_cast<const uint2*>(suh + slot * 2048 + idx0);
-    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&s_raw.x));
-    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&s_raw.y));
-    float v[4];
-    if constexpr (kUp) {
-        rot_first_stage_mul(xv, f0, f1, v);
-    } else {
-        rot_first_stage_fma(xv, f0, f1, v);
+    for (int warp = wid0; warp < total; warp += nwarps) {
+        const int r = warp >> 4;
+        const int kb = warp & 15;
+        const int slot = route_slot[r];
+        const int token = route_token[r];
+        const int idx0 = kb * 128 + lane * 4;
+        const float* xr = x + size_t(token) * 2048;
+        const float4 xv = *reinterpret_cast<const float4*>(xr + idx0);
+        const uint2 s_raw = *reinterpret_cast<const uint2*>(suh + slot * 2048 + idx0);
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&s_raw.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&s_raw.y));
+        float v[4];
+        if constexpr (kUp) {
+            rot_first_stage_mul(xv, f0, f1, v);
+        } else {
+            rot_first_stage_fma(xv, f0, f1, v);
+        }
+        fwht128_warp_tail(v, lane);
+        *reinterpret_cast<float4*>(&s_v[wlocal][lane * 4]) =
+            make_float4(v[0], v[1], v[2], v[3]);
+        __syncwarp();
+        const int q = lane >> 2;
+        const int t = lane & 3;
+        const int d0 = q * 16 + 2 * t;
+        const float2 p0 = *reinterpret_cast<const float2*>(&s_v[wlocal][d0]);
+        const float2 p8 = *reinterpret_cast<const float2*>(&s_v[wlocal][d0 + 8]);
+        uint2 ph, pl;
+        q4cuda::pack_hilo2(p0.x, p0.y, p8.x, p8.y, ph, pl);
+        const size_t wbase = size_t(r) * kHiLoGateWords + size_t(kb) * 128 +
+                             size_t(q) * 16 + size_t(t) * 4;
+        *reinterpret_cast<uint4*>(hilo_out + wbase) = make_uint4(ph.x, ph.y, pl.x, pl.y);
+        __syncwarp();
     }
-    fwht128_warp_tail(v, lane);
-    *reinterpret_cast<float4*>(&s_v[wlocal][lane * 4]) =
-        make_float4(v[0], v[1], v[2], v[3]);
-    __syncwarp();
-    const int q = lane >> 2;
-    const int t = lane & 3;
-    const int d0 = q * 16 + 2 * t;
-    const float2 p0 = *reinterpret_cast<const float2*>(&s_v[wlocal][d0]);
-    const float2 p8 = *reinterpret_cast<const float2*>(&s_v[wlocal][d0 + 8]);
-    uint2 ph, pl;
-    q4cuda::pack_hilo2(p0.x, p0.y, p8.x, p8.y, ph, pl);
-    const size_t wbase = size_t(r) * kHiLoGateWords + size_t(kb) * 128 +
-                         size_t(q) * 16 + size_t(t) * 4;
-    *reinterpret_cast<uint4*>(hilo_out + wbase) = make_uint4(ph.x, ph.y, pl.x, pl.y);
 }
 
 // ---------------------------------------------------------------------------
@@ -843,6 +899,9 @@ __device__ __forceinline__ void grouped_gate_up_mma_body(
     const uint32_t* hu8 = hilo_up + size_t(in_r8) * kHiLoGateWords + tid * 4;
     const size_t tile0 = (size_t(slot) * 128) * 32 + b;
     const ptrdiff_t kAstride = 32 * kExl3TileWords;  // 1024 words per a-tile
+    // W5A A/B: the 3-stage cp.async staging that replaced this register
+    // prefetch was measured only to run on the EXL3 decode path (prefill uses
+    // grouped_proj_mma_body) and regressed EXL3 verify rounds; reverted.
     const uint32_t* gptr = gate_trellis + tile0 * kExl3TileWords + lane;
     const uint32_t* uptr = up_trellis + tile0 * kExl3TileWords + lane;
     uint32_t g0 = q4cuda::ld_global_cs_b32(gptr);
@@ -1646,45 +1705,48 @@ __global__ void grouped_gate_up_epilogue_hilo_prefill_orig_kernel(
     const int n_routes = *n_routes_dev;
     const int wlocal = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int wid0 = blockIdx.x * kWarpsPerBlock + wlocal;
+    const int nwarps = gridDim.x * kWarpsPerBlock;
     const int total = n_routes * 4;
-    if (warp >= total) return;
-    const int r = warp >> 2;
-    const int ob = warp & 3;
-    const int slot = route_slot[r];
-    const int orig = route_orig[r];
-    const int col = ob * 128 + lane * 4;
-    const float4 gv4 = *reinterpret_cast<const float4*>(y_gate_h + size_t(r) * 512 + col);
-    const float4 uv4 = *reinterpret_cast<const float4*>(y_up_h + size_t(r) * 512 + col);
-    float gv[4] = {gv4.x, gv4.y, gv4.z, gv4.w};
-    float uv[4] = {uv4.x, uv4.y, uv4.z, uv4.w};
-    q4cuda::fwht128_warp(gv, lane);
-    q4cuda::fwht128_warp(uv, lane);
-    float sg[4], su[4], sd[4];
-    q4cuda::load_half4_f4(svh_gate + slot * 512 + col, sg[0], sg[1], sg[2], sg[3]);
-    q4cuda::load_half4_f4(svh_up + slot * 512 + col, su[0], su[1], su[2], su[3]);
-    q4cuda::load_half4_f4(suh_down + slot * 512 + col, sd[0], sd[1], sd[2], sd[3]);
-    float hv[4];
+    for (int warp = wid0; warp < total; warp += nwarps) {
+        const int r = warp >> 2;
+        const int ob = warp & 3;
+        const int slot = route_slot[r];
+        const int orig = route_orig[r];
+        const int col = ob * 128 + lane * 4;
+        const float4 gv4 = *reinterpret_cast<const float4*>(y_gate_h + size_t(r) * 512 + col);
+        const float4 uv4 = *reinterpret_cast<const float4*>(y_up_h + size_t(r) * 512 + col);
+        float gv[4] = {gv4.x, gv4.y, gv4.z, gv4.w};
+        float uv[4] = {uv4.x, uv4.y, uv4.z, uv4.w};
+        q4cuda::fwht128_warp(gv, lane);
+        q4cuda::fwht128_warp(uv, lane);
+        float sg[4], su[4], sd[4];
+        q4cuda::load_half4_f4(svh_gate + slot * 512 + col, sg[0], sg[1], sg[2], sg[3]);
+        q4cuda::load_half4_f4(svh_up + slot * 512 + col, su[0], su[1], su[2], su[3]);
+        q4cuda::load_half4_f4(suh_down + slot * 512 + col, sd[0], sd[1], sd[2], sd[3]);
+        float hv[4];
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const float g = gv[k] * sg[k];
-        const float u = uv[k] * su[k];
-        hv[k] = q4cuda::silu_f(g) * u * sd[k];
+        for (int k = 0; k < 4; ++k) {
+            const float g = gv[k] * sg[k];
+            const float u = uv[k] * su[k];
+            hv[k] = q4cuda::silu_f(g) * u * sd[k];
+        }
+        q4cuda::fwht128_warp(hv, lane);
+        *reinterpret_cast<float4*>(&s_h[wlocal][lane * 4]) =
+            make_float4(hv[0], hv[1], hv[2], hv[3]);
+        __syncwarp();
+        const int q = lane >> 2;
+        const int t = lane & 3;
+        const int d0 = q * 16 + 2 * t;
+        const float2 p0 = *reinterpret_cast<const float2*>(&s_h[wlocal][d0]);
+        const float2 p8 = *reinterpret_cast<const float2*>(&s_h[wlocal][d0 + 8]);
+        uint2 oh, ol;
+        q4cuda::pack_hilo2(p0.x, p0.y, p8.x, p8.y, oh, ol);
+        const size_t wbase = size_t(orig) * kHiLoDownWords + size_t(ob) * 128 +
+                             size_t(q) * 16 + size_t(t) * 4;
+        *reinterpret_cast<uint4*>(hilo_down + wbase) = make_uint4(oh.x, oh.y, ol.x, ol.y);
+        __syncwarp();
     }
-    q4cuda::fwht128_warp(hv, lane);
-    *reinterpret_cast<float4*>(&s_h[wlocal][lane * 4]) =
-        make_float4(hv[0], hv[1], hv[2], hv[3]);
-    __syncwarp();
-    const int q = lane >> 2;
-    const int t = lane & 3;
-    const int d0 = q * 16 + 2 * t;
-    const float2 p0 = *reinterpret_cast<const float2*>(&s_h[wlocal][d0]);
-    const float2 p8 = *reinterpret_cast<const float2*>(&s_h[wlocal][d0 + 8]);
-    uint2 oh, ol;
-    q4cuda::pack_hilo2(p0.x, p0.y, p8.x, p8.y, oh, ol);
-    const size_t wbase = size_t(orig) * kHiLoDownWords + size_t(ob) * 128 +
-                         size_t(q) * 16 + size_t(t) * 4;
-    *reinterpret_cast<uint4*>(hilo_down + wbase) = make_uint4(oh.x, oh.y, ol.x, ol.y);
 }
 
 __global__ void grouped_down_epilogue_kernel(const float* __restrict__ y_down_h,
@@ -1755,25 +1817,28 @@ __global__ void grouped_down_epilogue_block_kernel(
     const int* __restrict__ orig_slot, const float* __restrict__ orig_weight,
     const uint8_t* __restrict__ is_host, int n_all, int col_base, int row_stride) {
     const int lane = threadIdx.x & 31;
-    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int wid0 = blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5);
+    const int nwarps = gridDim.x * kWarpsPerBlock;
     const int chunks = row_stride >> 7;
-    const int orig = warp / chunks;
-    if (orig >= n_all) return;
-    if (is_host && is_host[orig]) return;
-    const int ch = warp - orig * chunks;
-    const int col_local = ch * 128 + lane * 4;
-    const int col = col_base + col_local;
-    const int slot = orig_slot[orig];
-    const float weight = orig_weight[orig];
-    float* row = partial + size_t(orig) * size_t(row_stride) + col_local;
-    const float4 yv4 = *reinterpret_cast<const float4*>(row);
-    float yv[4] = {yv4.x, yv4.y, yv4.z, yv4.w};
-    q4cuda::fwht128_warp(yv, lane);
-    float sw[4];
-    q4cuda::load_half4_f4(svh_down + size_t(slot) * 2048 + col, sw[0], sw[1], sw[2], sw[3]);
-    *reinterpret_cast<float4*>(row) =
-        make_float4(yv[0] * sw[0] * weight, yv[1] * sw[1] * weight,
-                    yv[2] * sw[2] * weight, yv[3] * sw[3] * weight);
+    const int total = n_all * chunks;
+    for (int warp = wid0; warp < total; warp += nwarps) {
+        const int orig = warp / chunks;
+        if (is_host && is_host[orig]) continue;
+        const int ch = warp - orig * chunks;
+        const int col_local = ch * 128 + lane * 4;
+        const int col = col_base + col_local;
+        const int slot = orig_slot[orig];
+        const float weight = orig_weight[orig];
+        float* row = partial + size_t(orig) * size_t(row_stride) + col_local;
+        const float4 yv4 = *reinterpret_cast<const float4*>(row);
+        float yv[4] = {yv4.x, yv4.y, yv4.z, yv4.w};
+        q4cuda::fwht128_warp(yv, lane);
+        float sw[4];
+        q4cuda::load_half4_f4(svh_down + size_t(slot) * 2048 + col, sw[0], sw[1], sw[2], sw[3]);
+        *reinterpret_cast<float4*>(row) =
+            make_float4(yv[0] * sw[0] * weight, yv[1] * sw[1] * weight,
+                        yv[2] * sw[2] * weight, yv[3] * sw[3] * weight);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2069,21 +2134,38 @@ __global__ void grouped_down_decodeonly_kernel(const uint32_t* __restrict__ down
 // ---------------------------------------------------------------------------
 // Route combine kernels.
 // ---------------------------------------------------------------------------
+// W7B: cache-as-volatile 4-half load from mapped host memory -> FP32 float4.
+__device__ __forceinline__ float4 ld_global_cv_f16x4_f32(const uint16_t* p) {
+    uint2 raw;
+    asm volatile("ld.global.cv.v2.u32 {%0,%1}, [%2];"
+                 : "=r"(raw.x), "=r"(raw.y)
+                 : "l"(p));
+    const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+    const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+
 __global__ void moe_combine_kernel(const float* __restrict__ partial_dev,
                                    const float* __restrict__ partial_host,
                                    const uint8_t* __restrict__ is_host,
-                                   int T,
+                                   int T, int of16,
                                    float* __restrict__ out) {
     const int col = blockIdx.x * blockDim.x + threadIdx.x;
     if (col >= 2048) return;
     const int t = blockIdx.y;
+    const uint16_t* ph16 = reinterpret_cast<const uint16_t*>(partial_host);
     float sum = 0.0f;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
         const int r = t * 8 + k;
-        const float* src = is_host[r] ? (partial_host + size_t(r) * 2048)
-                                      : (partial_dev + size_t(r) * 2048);
-        sum += src[col];
+        if (is_host[r]) {
+            if (of16)
+                sum += __half2float(__ushort_as_half(ph16[size_t(r) * 4096 + col]));
+            else
+                sum += partial_host[size_t(r) * 2048 + col];
+        } else {
+            sum += partial_dev[size_t(r) * 2048 + col];
+        }
     }
     out[size_t(t) * 2048 + col] = sum;
 }
@@ -2101,7 +2183,7 @@ __global__ void __launch_bounds__(1) moe_wait_cold_kernel(
     const int n_cold = *n_cold_dev;
     if (n_cold <= 0 || doorbell == nullptr) return;
     // kColdModeFp16 uses one task per cold entry/task-group: n_tasks == n_cold.
-    const uint32_t n_tasks = (mode == kColdModeInt8VnniSplit)
+    const uint32_t n_tasks = ((mode & kColdModeBaseMask) == kColdModeInt8VnniSplit)
                                  ? uint32_t(n_cold * kColdSplitSubTasks)
                                  : uint32_t(n_cold);
     const uint32_t seq = ld_acquire_sys_u32(&doorbell->ring_seq);
@@ -2116,7 +2198,8 @@ __global__ void __launch_bounds__(1) moe_wait_cold_kernel(
 __global__ void __launch_bounds__(32) moe_combine_add_kernel(
     const float* __restrict__ partial_dev, const float* __restrict__ partial_host,
     const uint8_t* __restrict__ is_host, const float* __restrict__ sh_gated,
-    int T, float* __restrict__ out) {
+    int T, int of16, const int* __restrict__ of16_dev, float* __restrict__ out) {
+    if (of16_dev != nullptr) of16 = *of16_dev;
     const int col4 = blockIdx.x * 32 + threadIdx.x;  // 0..511
     const int t = blockIdx.y;
     if (col4 >= 512 || t >= T) return;
@@ -2131,7 +2214,10 @@ __global__ void __launch_bounds__(32) moe_combine_add_kernel(
         // partial). Loading 8 bytes as one uint64_t packs route k in byte k,
         // i.e. bits [8k, 8k+7]; test byte k, not bit k.
         if ((hmask >> (8 * k)) & 0xFFull)
-            v = q4cuda::ld_global_cv_v4_f32(partial_host + off);
+            v = of16 ? ld_global_cv_f16x4_f32(
+                           reinterpret_cast<const uint16_t*>(partial_host) +
+                           size_t(t * 8 + k) * 4096 + c4)
+                     : q4cuda::ld_global_cv_v4_f32(partial_host + off);
         else
             v = *reinterpret_cast<const float4*>(partial_dev + off);
         sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
@@ -2148,7 +2234,7 @@ __global__ void __launch_bounds__(32) moe_combine_add_kernel(
 __global__ void __launch_bounds__(32) moe_combine_add_map_kernel(
     const float* __restrict__ partial_dev, const float* __restrict__ partial_host,
     const uint8_t* __restrict__ is_host, const int32_t* __restrict__ orig_to_rank,
-    const float* __restrict__ sh_gated, int T, float* __restrict__ out) {
+    const float* __restrict__ sh_gated, int T, int of16, float* __restrict__ out) {
     const int col4 = blockIdx.x * 32 + threadIdx.x;
     const int t = blockIdx.y;
     if (col4 >= 512 || t >= T) return;
@@ -2161,7 +2247,10 @@ __global__ void __launch_bounds__(32) moe_combine_add_map_kernel(
         const size_t off = size_t(orig) * 2048 + c4;
         float4 v;
         if ((hmask >> (8 * k)) & 0xFFull) {
-            v = q4cuda::ld_global_cv_v4_f32(partial_host + off);
+            v = of16 ? ld_global_cv_f16x4_f32(
+                           reinterpret_cast<const uint16_t*>(partial_host) +
+                           size_t(orig) * 4096 + c4)
+                     : q4cuda::ld_global_cv_v4_f32(partial_host + off);
         } else {
             const int rank = orig_to_rank[orig];
             v = *reinterpret_cast<const float4*>(partial_dev + size_t(rank) * 2048 + c4);
@@ -2182,12 +2271,13 @@ __global__ void __launch_bounds__(512) moe_combine_add_wait_t1_kernel(
     const float* __restrict__ partial_dev, const float* __restrict__ partial_host,
     const uint8_t* __restrict__ is_host, const float* __restrict__ sh_gated,
     ColdDoorbell* __restrict__ doorbell, const int32_t* __restrict__ n_cold_dev, int mode,
-    float* __restrict__ out) {
+    int of16, const int* __restrict__ of16_dev, float* __restrict__ out) {
+    if (of16_dev != nullptr) of16 = *of16_dev;
     if (threadIdx.x == 0) {
         const int n_cold = *n_cold_dev;
         if (n_cold > 0 && doorbell != nullptr) {
             // kColdModeFp16 uses one task per cold entry/task-group: n_cold.
-            const uint32_t n_tasks = (mode == kColdModeInt8VnniSplit)
+            const uint32_t n_tasks = ((mode & kColdModeBaseMask) == kColdModeInt8VnniSplit)
                                          ? uint32_t(n_cold * kColdSplitSubTasks)
                                          : uint32_t(n_cold);
             const uint32_t seq = ld_acquire_sys_u32(&doorbell->ring_seq);
@@ -2206,7 +2296,10 @@ __global__ void __launch_bounds__(512) moe_combine_add_wait_t1_kernel(
         const size_t off = size_t(k) * 2048 + c4;
         float4 v;
         if ((hmask >> (8 * k)) & 0xFFull)
-            v = q4cuda::ld_global_cv_v4_f32(partial_host + off);
+            v = of16 ? ld_global_cv_f16x4_f32(
+                           reinterpret_cast<const uint16_t*>(partial_host) +
+                           size_t(k) * 4096 + c4)
+                     : q4cuda::ld_global_cv_v4_f32(partial_host + off);
         else
             v = *reinterpret_cast<const float4*>(partial_dev + off);
         sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
@@ -2368,6 +2461,11 @@ bool gpu_moe_workspace_init(GpuMoeContext& ctx, cudaStream_t stream, std::string
         alloc(&ws->dn_group_offset, size_t(kMoeLargeMaxGroups + 1) * sizeof(int32_t));
         alloc(&ws->dn_group_routes, size_t(kMoeLargeMaxRoutes) * sizeof(int32_t));
         alloc(&ws->n_down_groups, sizeof(int32_t));
+        alloc(&ws->plan_entry_expert, size_t(kColdMaxEntries) * sizeof(int32_t));
+        alloc(&ws->plan_entry_token, size_t(kColdMaxEntries) * sizeof(int32_t));
+        alloc(&ws->plan_entry_orig, size_t(kColdMaxEntries) * sizeof(int32_t));
+        alloc(&ws->plan_entry_wbits, size_t(kColdMaxEntries) * sizeof(uint32_t));
+        alloc(&ws->plan_task_off, size_t(kColdMaxTasks + 1) * sizeof(int32_t));
         return true;
     } catch (const std::exception& ex) {
         err = ex.what();
@@ -2412,6 +2510,11 @@ void gpu_moe_workspace_free(GpuMoeContext& ctx) {
         cf(ws->dn_group_offset);
         cf(ws->dn_group_routes);
         cf(ws->n_down_groups);
+        cf(ws->plan_entry_expert);
+        cf(ws->plan_entry_token);
+        cf(ws->plan_entry_orig);
+        cf(ws->plan_entry_wbits);
+        cf(ws->plan_task_off);
         delete ws;
         ctx.ws = nullptr;
     }
@@ -2456,6 +2559,11 @@ void gpu_moe_free(GpuMoeContext& ctx) {
         cf(ws->dn_group_offset);
         cf(ws->dn_group_routes);
         cf(ws->n_down_groups);
+        cf(ws->plan_entry_expert);
+        cf(ws->plan_entry_token);
+        cf(ws->plan_entry_orig);
+        cf(ws->plan_entry_wbits);
+        cf(ws->plan_task_off);
         delete ws;
         ctx.ws = nullptr;
     }
@@ -2749,7 +2857,7 @@ void gpu_moe_build_schedule_router_launch(
     const int16_t* hot_map, const int16_t* cold_map, float* top_weights,
     int16_t* route_hot_slot, int16_t* route_cold_slot, int32_t* top_ids,
     int16_t* route_ids_out, const float* x_dev, int T, int layer, int cold_base,
-    ColdDoorbell* doorbell, int mode, cudaStream_t stream) {
+    ColdDoorbell* doorbell, int mode, cudaStream_t stream, const int* partial_fp16_dev) {
     auto* ws = ctx.ws;
     MoeDevPtrs P{};
     P.route_token = ws->route_token;
@@ -2773,7 +2881,8 @@ void gpu_moe_build_schedule_router_launch(
     subprof_begin("moe.bucketize", stream);
     moe_bucketize_router_kernel<<<1, 256, 0, stream>>>(
         gate_out, gate_stride, hot_map, cold_map, top_ids, top_weights, route_hot_slot,
-        route_cold_slot, route_ids_out, P, T, layer, cold_base, doorbell, x_dev, mode);
+        route_cold_slot, route_ids_out, P, T, layer, cold_base, doorbell, x_dev, mode,
+        partial_fp16_dev);
     subprof_end("moe.bucketize", stream);
 }
 
@@ -2851,23 +2960,25 @@ void gpu_moe_copy_freq(GpuMoeContext& ctx, uint64_t* host_freq, cudaStream_t str
 
 void gpu_moe_combine_launch(const float* partial_dev, const float* partial_host_dev,
                             const uint8_t* is_host_dev, int T, float* out_dev,
-                            cudaStream_t stream) {
+                            cudaStream_t stream, int of16) {
     dim3 grid(64, T);
     moe_combine_kernel<<<grid, 32, 0, stream>>>(
-        partial_dev, partial_host_dev, is_host_dev, T, out_dev);
+        partial_dev, partial_host_dev, is_host_dev, T, of16, out_dev);
 }
 
 void gpu_moe_combine_add_wait_launch(const float* partial_dev, const float* partial_host_dev,
                                      const uint8_t* is_host_dev, const float* sh_gated,
                                      const ColdDoorbell* doorbell_dev,
                                      const int32_t* n_cold_dev, int mode, int T,
-                                     float* out_dev, cudaStream_t stream) {
+                                     float* out_dev, cudaStream_t stream, int of16,
+                                     const int* of16_dev) {
     dim3 grid(16, T);
     if (T == 1) {
         subprof_begin("moe.combine_add_wait", stream);
         moe_combine_add_wait_t1_kernel<<<1, 512, 0, stream>>>(
             partial_dev, partial_host_dev, is_host_dev, sh_gated,
-            const_cast<ColdDoorbell*>(doorbell_dev), n_cold_dev, mode, out_dev);
+            const_cast<ColdDoorbell*>(doorbell_dev), n_cold_dev, mode, of16, of16_dev,
+            out_dev);
         subprof_end("moe.combine_add_wait", stream);
         return;
     }
@@ -2882,7 +2993,7 @@ void gpu_moe_combine_add_wait_launch(const float* partial_dev, const float* part
     }
     subprof_begin("moe.combine_add", stream);
     moe_combine_add_kernel<<<grid, 32, 0, stream>>>(
-        partial_dev, partial_host_dev, is_host_dev, sh_gated, T, out_dev);
+        partial_dev, partial_host_dev, is_host_dev, sh_gated, T, of16, of16_dev, out_dev);
     subprof_end("moe.combine_add", stream);
 }
 
@@ -2898,7 +3009,7 @@ void gpu_moe_launch(GpuMoeContext& ctx, const MoeSchedule& sched,
     const int T = sched.T;
     gpu_moe_launch_compute(ctx, sched, x_dev, stream);
     const uint8_t* mask = is_host_dev ? is_host_dev : ws->zero_mask;
-    gpu_moe_combine_launch(ws->partial_dev, partial_host_dev, mask, T, out_dev, stream);
+    gpu_moe_combine_launch(ws->partial_dev, partial_host_dev, mask, T, out_dev, stream, 0);
 }
 
 int gpu_validate_mul1_codebook(cudaStream_t stream) {
@@ -2933,6 +3044,11 @@ void gpu_decode_w_hat(const uint32_t* trellis_dev, int I, int O, float* what_T_d
 // ===========================================================================
 namespace {
 
+__device__ __forceinline__ void moe_fill_group_routes_stable(
+    const int* __restrict__ s_rslot, const int* __restrict__ s_hpos, int nr,
+    int* __restrict__ s_wfill, int32_t* __restrict__ group_routes, int tid, int lane,
+    int warp);
+
 __global__ void __launch_bounds__(256) moe_bucketize_prefill_kernel(
     const float* __restrict__ top_weights, const int16_t* __restrict__ hot_slots,
     const int16_t* __restrict__ cold_slots, const int32_t* __restrict__ top_ids,
@@ -2948,12 +3064,15 @@ __global__ void __launch_bounds__(256) moe_bucketize_prefill_kernel(
     __shared__ int s_scan[8];
     __shared__ int s_nr, s_ng, s_nt, s_nc, s_gen;
     __shared__ int s_rslot[kMoePrefillMaxRoutes];
+    __shared__ int s_wfill[8 * 256];
+    __shared__ int s_ccfill[256];
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int n_all = T * 8;
     s_hcnt[tid] = 0;
     s_ccnt[tid] = 0;
+    s_ccfill[tid] = 0;
     __syncthreads();
     for (int r = tid; r < n_all; r += 256) {
         const int hs = hot_slots[r];
@@ -3055,16 +3174,8 @@ __global__ void __launch_bounds__(256) moe_bucketize_prefill_kernel(
         running += total;
         __syncthreads();
     }
-    {
-        const int c = s_hcnt[tid];
-        if (c > 0) {
-            const int pos = s_hpos[tid];
-            int k = 0;
-            const int nr = s_nr;
-            for (int r = 0; r < nr; ++r)
-                if (s_rslot[r] == tid) P.group_routes[pos + k++] = r;
-        }
-    }
+    moe_fill_group_routes_stable(s_rslot, s_hpos, s_nr, s_wfill, P.group_routes, tid,
+                                 lane, warp);
     const int nt = s_nt;
     if (doorbell && nt > 0) {
         ColdSlot* slot = &doorbell->slots[s_gen & kColdRingMask];
@@ -3074,19 +3185,19 @@ __global__ void __launch_bounds__(256) moe_bucketize_prefill_kernel(
             const int eb = s_ccpos[tid];
             const int nts = (c + 15) >> 4;
             for (int q = 0; q < nts; ++q) slot->task_offset[tb + q] = eb + q * 16;
-            int k = 0;
-            for (int r = 0; r < n_all; ++r) {
-                const int hs = hot_slots[r];
-                if (hs >= 0) continue;
-                const int cs = cold_slots[r];
-                const int cse = (cs >= 0) ? cs : 0;
-                if (cse != tid) continue;
-                const int pos = eb + k++;
-                slot->entry_expert[pos] = (cs >= 0) ? (cold_base + cse) : cold_base;
-                slot->entry_token[pos] = r >> 3;
-                slot->entry_orig[pos] = r;
-                slot->entry_weight_bits[pos] = __float_as_uint(top_weights[r]);
-            }
+        }
+        // Linear cold-entry fill (same as the large-plan kernel): O(n_all)
+        // instead of the previous O(256 * n_all) per-slot scan.
+        for (int r = tid; r < n_all; r += 256) {
+            const int hs = hot_slots[r];
+            if (hs >= 0) continue;
+            const int cs = cold_slots[r];
+            const int cse = (cs >= 0) ? cs : 0;
+            const int pos = s_ccpos[cse] + atomicAdd(&s_ccfill[cse], 1);
+            slot->entry_expert[pos] = (cs >= 0) ? (cold_base + cse) : cold_base;
+            slot->entry_token[pos] = r >> 3;
+            slot->entry_orig[pos] = r;
+            slot->entry_weight_bits[pos] = __float_as_uint(top_weights[r]);
         }
         __syncthreads();
         if (tid == 0) {
@@ -3108,6 +3219,53 @@ __global__ void __launch_bounds__(256) moe_bucketize_prefill_kernel(
     }
 }
 
+// W5A: stable O(nr) per-slot route grouping (replaces the O(256*nr) scan).
+// Writes every hot route rank into its slot's contiguous group_routes region
+// in ascending-rank order (bit-identical layout to the old scan). Each warp
+// owns a disjoint contiguous rank range: per-warp histograms provide the
+// cross-warp group bases, then __match_any_sync gives each lane its exact
+// in-slot offset within the 32-rank step. All work is O(nr) shared ops.
+__device__ __forceinline__ void moe_fill_group_routes_stable(
+    const int* __restrict__ s_rslot, const int* __restrict__ s_hpos, int nr,
+    int* __restrict__ s_wfill, int32_t* __restrict__ group_routes, int tid, int lane,
+    int warp) {
+    const int per = (nr + 7) >> 3;
+    const int wlo = warp * per;
+    const int whi = (wlo + per < nr) ? (wlo + per) : nr;
+    for (int s = lane; s < 256; s += 32) s_wfill[warp * 256 + s] = 0;
+    __syncthreads();
+    for (int r = wlo + lane; r < whi; r += 32)
+        atomicAdd(&s_wfill[warp * 256 + s_rslot[r]], 1);
+    __syncthreads();
+    {
+        const int s = tid;
+        int base = s_hpos[s];
+        int total = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const int c = s_wfill[w * 256 + s];
+            s_wfill[w * 256 + s] = base + total;
+            total += c;
+        }
+    }
+    __syncthreads();
+    for (int r0 = wlo; r0 < whi; r0 += 32) {
+        const int r = r0 + lane;
+        const bool valid = r < whi;
+        const int s = valid ? s_rslot[r] : (256 + lane);
+        const uint32_t m = __match_any_sync(0xffffffffu, s);
+        if (valid) {
+            const int pos =
+                s_wfill[warp * 256 + s] + __popc(m & ((1u << lane) - 1u));
+            group_routes[pos] = r;
+        }
+        __syncwarp();
+        if (valid && lane == (__ffs(m) - 1))
+            s_wfill[warp * 256 + s] += __popc(m);
+        __syncwarp();
+    }
+}
+
 // P5L-4: M>512 plan + range-0 bucketizer + global orig-indexed down schedule.
 // Computes per-hot-slot route counts for all n_all=T*8 routes, partitions the
 // active hot slots into <= kMoeLargeMaxPasses contiguous disjoint ranges with
@@ -3122,7 +3280,7 @@ __global__ void __launch_bounds__(256) moe_prefill_large_plan_kernel(
     const int16_t* __restrict__ cold_slots, const int32_t* __restrict__ top_ids,
     MoeDevPtrs P, MoePassPlan* __restrict__ plan, int T, int layer, int cold_base,
     ColdDoorbell* __restrict__ doorbell, uint32_t* __restrict__ hilo_down_all,
-    int n_all_cap, int mode) {
+    int n_all_cap, int mode, uint32_t* __restrict__ proj_sentinel) {
     __shared__ int s_hcnt[256];
     __shared__ int s_ccnt[256];
     __shared__ int s_hpos[256];
@@ -3132,10 +3290,12 @@ __global__ void __launch_bounds__(256) moe_prefill_large_plan_kernel(
     __shared__ int s_gfill[256];
     __shared__ int s_ccpos[256];
     __shared__ int s_ctbase[256];
+    __shared__ int s_ccfill[256];
     __shared__ int s_scan[8];
     __shared__ int s_lo[16], s_hi[16];
     __shared__ int s_nr, s_ng, s_nt, s_nc, s_gen, s_npasses;
     __shared__ int s_rslot[kMoeLargePassRoutes];
+    __shared__ int s_wfill[8 * 256];
     __shared__ uint32_t s_freq[256];
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -3145,6 +3305,7 @@ __global__ void __launch_bounds__(256) moe_prefill_large_plan_kernel(
     s_ccnt[tid] = 0;
     s_gfill[tid] = 0;
     s_freq[tid] = 0;
+    s_ccfill[tid] = 0;
     __syncthreads();
     for (int r = tid; r < n_all; r += 256) {
         const int hs = hot_slots[r];
@@ -3229,7 +3390,7 @@ __global__ void __launch_bounds__(256) moe_prefill_large_plan_kernel(
         for (int s = 0; s < 256; ++s) {
             const int c = s_ccnt[s];
             s_ccpos[s] = nc;
-            const int ntk = (c + 15) >> 4;
+            const int ntk = (c + 31) >> 5;
             s_ctbase[s] = nt;
             nc += c;
             nt += ntk;
@@ -3247,12 +3408,22 @@ __global__ void __launch_bounds__(256) moe_prefill_large_plan_kernel(
             P.moe_stats[size_t(layer) * 3 + 2] += uint32_t(n_all - nr_tot);
         }
         if (doorbell && nt > 0) s_gen = int(ld_acquire_sys_u32(&doorbell->ring_seq) + 1u);
+        if (plan) {
+            plan->ring_gen = s_gen;
+            plan->n_cold_plan = nc;
+            plan->n_tasks_plan = nt;
+        }
     }
     __syncthreads();
-    // Zero the persistent orig-indexed down sentinel row (row n_all_cap).
+    // Zero the persistent orig-indexed down sentinel row (row n_all_cap) and
+    // the phase-A gate/up hilo sentinel row (once per plan/pass instead of a
+    // separate cudaMemset per pass).
     if (hilo_down_all) {
         const size_t zbase = size_t(n_all_cap) * kHiLoDownWords;
         for (int i = tid; i < kHiLoDownWords; i += 256) hilo_down_all[zbase + i] = 0u;
+    }
+    if (proj_sentinel) {
+        for (int i = tid; i < kHiLoGateWords; i += 256) proj_sentinel[i] = 0u;
     }
     {
         const int p = s_npasses;
@@ -3306,16 +3477,8 @@ __global__ void __launch_bounds__(256) moe_prefill_large_plan_kernel(
         running += total;
         __syncthreads();
     }
-    {
-        const int c = (tid >= lo0 && tid < hi0) ? s_hcnt[tid] : 0;
-        if (c > 0) {
-            const int pos = s_hpos[tid];
-            int k = 0;
-            const int nr = s_nr;
-            for (int r = 0; r < nr; ++r)
-                if (s_rslot[r] == tid) P.group_routes[pos + k++] = r;
-        }
-    }
+    moe_fill_group_routes_stable(s_rslot, s_hpos, s_nr, s_wfill, P.group_routes, tid,
+                                 lane, warp);
     // Phase-B global hot route attributes + orig-indexed group route list.
     for (int r = tid; r < n_all; r += 256) {
         const int hs = hot_slots[r];
@@ -3343,24 +3506,27 @@ __global__ void __launch_bounds__(256) moe_prefill_large_plan_kernel(
         if (c > 0) {
             const int tb = s_ctbase[tid];
             const int eb = s_ccpos[tid];
-            const int nts = (c + 15) >> 4;
-            for (int q = 0; q < nts; ++q) slot->task_offset[tb + q] = eb + q * 16;
-            int k = 0;
-            for (int r = 0; r < n_all; ++r) {
-                const int hs = hot_slots[r];
-                if (hs >= 0) continue;
-                const int cs = cold_slots[r];
-                const int cse = (cs >= 0) ? cs : 0;
-                if (cse != tid) continue;
-                const int pos = eb + k++;
-                slot->entry_expert[pos] = (cs >= 0) ? (cold_base + cse) : cold_base;
-                slot->entry_token[pos] = r >> 3;
-                slot->entry_orig[pos] = r;
-                slot->entry_weight_bits[pos] = __float_as_uint(top_weights[r]);
-            }
+            const int nts = (c + 31) >> 5;
+            for (int q = 0; q < nts; ++q) P.plan_task_off[tb + q] = eb + q * 32;
+        }
+        // W4A: fill cold entries into device staging with all 256 threads;
+        // a compact copy kernel then bursts the contiguous arrays to the
+        // mapped-pinned doorbell slot (direct scattered GPU stores to mapped
+        // host memory cost ~1.5 ms per layer-chunk).
+        for (int r = tid; r < n_all; r += 256) {
+            const int hs = hot_slots[r];
+            if (hs >= 0) continue;
+            const int cs = cold_slots[r];
+            const int cse = (cs >= 0) ? cs : 0;
+            const int pos = s_ccpos[cse] + atomicAdd(&s_ccfill[cse], 1);
+            P.plan_entry_expert[pos] = (cs >= 0) ? (cold_base + cse) : cold_base;
+            P.plan_entry_token[pos] = r >> 3;
+            P.plan_entry_orig[pos] = r;
+            P.plan_entry_wbits[pos] = __float_as_uint(top_weights[r]);
         }
         __syncthreads();
         if (tid == 0) {
+            P.plan_task_off[nt] = s_nc;
             slot->task_offset[nt] = s_nc;
             slot->n_tasks = nt;
             slot->mode = mode;
@@ -3380,7 +3546,8 @@ __global__ void __launch_bounds__(256) moe_prefill_large_plan_kernel(
 // never touches the doorbell, host masks, global down schedule, or stats.
 __global__ void __launch_bounds__(256) moe_prefill_large_pass_kernel(
     const float* __restrict__ top_weights, const int16_t* __restrict__ hot_slots,
-    MoeDevPtrs P, const MoePassPlan* __restrict__ plan, int pass, int T) {
+    MoeDevPtrs P, const MoePassPlan* __restrict__ plan, int pass, int T,
+    uint32_t* __restrict__ proj_sentinel) {
     const int n_all = T * 8;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -3393,6 +3560,10 @@ __global__ void __launch_bounds__(256) moe_prefill_large_pass_kernel(
         }
         return;
     }
+    if (proj_sentinel) {
+        for (int i = tid; i < kHiLoGateWords; i += 256) proj_sentinel[i] = 0u;
+    }
+    __syncthreads();
     const int lo = plan->lo[pass];
     const int hi = plan->hi[pass];
     __shared__ int s_hcnt[256];
@@ -3402,6 +3573,7 @@ __global__ void __launch_bounds__(256) moe_prefill_large_pass_kernel(
     __shared__ int s_scan[8];
     __shared__ int s_nr, s_ng;
     __shared__ int s_rslot[kMoeLargePassRoutes];
+    __shared__ int s_wfill[8 * 256];
     s_hcnt[tid] = 0;
     __syncthreads();
     for (int r = tid; r < n_all; r += 256) {
@@ -3471,16 +3643,8 @@ __global__ void __launch_bounds__(256) moe_prefill_large_pass_kernel(
         running += total;
         __syncthreads();
     }
-    {
-        const int c = (tid >= lo && tid < hi) ? s_hcnt[tid] : 0;
-        if (c > 0) {
-            const int pos = s_hpos[tid];
-            int k = 0;
-            const int nr = s_nr;
-            for (int r = 0; r < nr; ++r)
-                if (s_rslot[r] == tid) P.group_routes[pos + k++] = r;
-        }
-    }
+    moe_fill_group_routes_stable(s_rslot, s_hpos, s_nr, s_wfill, P.group_routes, tid,
+                                 lane, warp);
 }
 
 // P5L-4: phase-B exact-order combine for one output column block. Reproduces
@@ -3489,16 +3653,27 @@ __global__ void __launch_bounds__(256) moe_prefill_large_pass_kernel(
 // routes from the orig-indexed column-block partial buffer), then add the
 // shared-expert output last. `sh_gated` may alias `out` (read-then-write per
 // float4).
-__global__ void __launch_bounds__(32) moe_prefill_combine_block_kernel(
-    const float* partial_dev_block, const float* partial_host,
-    const uint8_t* is_host, const float* sh_gated, int T, int col_block, int W,
-    float* out) {
-    const int col4 = blockIdx.x * 32 + threadIdx.x;
+__global__ void __launch_bounds__(128) moe_prefill_combine_block_kernel(
+    const float* __restrict__ partial_dev_block, const float* __restrict__ partial_host,
+    const uint8_t* __restrict__ is_host, const __half* __restrict__ svh_down,
+    const int* __restrict__ orig_slot, const float* __restrict__ orig_weight,
+    const float* __restrict__ sh_gated, int do_epi, int of16, int T, int col_block, int W,
+    float* __restrict__ out) {
+    // W4A: fused down epilogue + combine. The separate grouped_down_epilogue_
+    // block pass (FWHT128 + weight scale) read+wrote 342 GB over 64K prefill;
+    // applying the same per-route transform in registers just before the
+    // exact k=0..7 route-order sum eliminates that pass while preserving each
+    // route's arithmetic order bit-for-bit (same fwht128_warp lane layout:
+    // one warp per 128-column chunk). Cold routes already arrive in final
+    // down-output space from the host workers.
+    const int lane = threadIdx.x & 31;
+    const int col4 = blockIdx.x * 128 + threadIdx.x;
     const int t = blockIdx.y;
     const int w4 = W >> 2;
     if (col4 >= w4 || t >= T) return;
     const size_t c4 = size_t(col4) * 4;
     const size_t col_base = size_t(col_block) * size_t(W);
+    const int col = col_block * W + int(c4);
     const uint64_t hmask = *reinterpret_cast<const uint64_t*>(is_host + t * 8);
     float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
@@ -3506,18 +3681,61 @@ __global__ void __launch_bounds__(32) moe_prefill_combine_block_kernel(
         const int orig = t * 8 + k;
         float4 v;
         if ((hmask >> (8 * k)) & 0xFFull) {
-            v = q4cuda::ld_global_cv_v4_f32(partial_host +
-                                            size_t(orig) * 2048 + col_base + c4);
+            const size_t off = size_t(orig) * 2048 + col_base + c4;
+            v = of16 ? ld_global_cv_f16x4_f32(
+                           reinterpret_cast<const uint16_t*>(partial_host) +
+                           size_t(orig) * 4096 + col_base + c4)
+                     : q4cuda::ld_global_cv_v4_f32(partial_host + off);
+        } else if (do_epi) {
+            const float4 yv4 = *reinterpret_cast<const float4*>(
+                partial_dev_block + size_t(orig) * size_t(W) + c4);
+            float yv[4] = {yv4.x, yv4.y, yv4.z, yv4.w};
+            q4cuda::fwht128_warp(yv, lane);
+            float sw[4];
+            q4cuda::load_half4_f4(svh_down + size_t(orig_slot[orig]) * 2048 + size_t(col),
+                                  sw[0], sw[1], sw[2], sw[3]);
+            const float wgt = orig_weight[orig];
+            v = make_float4(yv[0] * sw[0] * wgt, yv[1] * sw[1] * wgt,
+                            yv[2] * sw[2] * wgt, yv[3] * sw[3] * wgt);
         } else {
             v = *reinterpret_cast<const float4*>(partial_dev_block +
                                                  size_t(orig) * size_t(W) + c4);
         }
-        sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
+        sum.x += v.x;
+        sum.y += v.y;
+        sum.z += v.z;
+        sum.w += v.w;
     }
     const float4 shv =
         *reinterpret_cast<const float4*>(sh_gated + size_t(t) * 2048 + col_base + c4);
     *reinterpret_cast<float4*>(out + size_t(t) * 2048 + col_base + c4) =
         make_float4(sum.x + shv.x, sum.y + shv.y, sum.z + shv.z, sum.w + shv.w);
+}
+// W4A: burst-copy the plan kernel's device-staged cold entry arrays into the
+// mapped-pinned doorbell slot. Runs between the plan kernel and the x_host
+// release kernel; all stores are contiguous per array (coalesced PCIe
+// bursts) instead of scattered 4-byte mapped writes from the plan kernel.
+__global__ void __launch_bounds__(256) moe_prefill_copy_doorbell_kernel(
+    ColdDoorbell* __restrict__ doorbell, const int32_t* __restrict__ p_off,
+    const int32_t* __restrict__ p_expert, const int32_t* __restrict__ p_token,
+    const int32_t* __restrict__ p_orig, const uint32_t* __restrict__ p_wbits,
+    const MoePassPlan* __restrict__ plan) {
+    const int tid = threadIdx.x;
+    const int nt = plan->n_tasks_plan;
+    const int nc = plan->n_cold_plan;
+    if (doorbell && nt > 0) {
+        ColdSlot* slot = &doorbell->slots[plan->ring_gen & kColdRingMask];
+        for (int i = tid; i < nt; i += 256) slot->task_offset[i] = p_off[i];
+        for (int i = tid; i < nc; i += 256) {
+            slot->entry_expert[i] = p_expert[i];
+            slot->entry_token[i] = p_token[i];
+            slot->entry_orig[i] = p_orig[i];
+            slot->entry_weight_bits[i] = p_wbits[i];
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) __threadfence_system();
 }
 
 // P5C-2B: multi-CTA cold-token activation copy (one CTA per token, 128
@@ -3526,25 +3744,43 @@ __global__ void __launch_bounds__(32) moe_prefill_combine_block_kernel(
 __global__ void __launch_bounds__(128) moe_bucketize_prefill_xhost_kernel(
     ColdDoorbell* __restrict__ doorbell, const float* __restrict__ x_dev,
     const int16_t* __restrict__ hot_slots, const int* __restrict__ n_cold_dev, int T,
-    int* __restrict__ release_cnt) {
+    int* __restrict__ release_cnt, int mode) {
     if (!doorbell || !release_cnt) return;
     if (*n_cold_dev <= 0) return;
-    const int t = blockIdx.x;
-    if (t >= T) return;
     const int tid = threadIdx.x;
-    const int16_t* hs = hot_slots + size_t(t) * 8;
-    bool cold = false;
+    const bool xf16 = (mode & kColdModeXhostFp16) != 0;
+    for (int t = blockIdx.x; t < T; t += gridDim.x) {
+        const int16_t* hs = hot_slots + size_t(t) * 8;
+        bool cold = false;
 #pragma unroll
-    for (int k = 0; k < 8; ++k)
-        if (hs[k] < 0) cold = true;
-    if (cold) {
-        const float* src = x_dev + size_t(t) * kColdHidden;
-        float* dst = doorbell->x_host + size_t(t) * kColdHidden;
+        for (int k = 0; k < 8; ++k)
+            if (hs[k] < 0) cold = true;
+        if (cold) {
+            const float* src = x_dev + size_t(t) * kColdHidden;
+            if (xf16) {
+                uint16_t* dst16 = reinterpret_cast<uint16_t*>(doorbell->x_host) +
+                                  size_t(t) * kColdHidden;
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const int i = tid + r * 128;
-            *reinterpret_cast<float4*>(dst + size_t(i) * 4) =
-                *reinterpret_cast<const float4*>(src + size_t(i) * 4);
+                for (int r = 0; r < 2; ++r) {
+                    const int i = tid + r * 128;
+                    const float4 a = *reinterpret_cast<const float4*>(src + size_t(i) * 8);
+                    const float4 b = *reinterpret_cast<const float4*>(src + size_t(i) * 8 + 4);
+                    uint4 o;
+                    o.x = xhost_f32x2_to_f16x2(a.x, a.y);
+                    o.y = xhost_f32x2_to_f16x2(a.z, a.w);
+                    o.z = xhost_f32x2_to_f16x2(b.x, b.y);
+                    o.w = xhost_f32x2_to_f16x2(b.z, b.w);
+                    *reinterpret_cast<uint4*>(dst16 + size_t(i) * 8) = o;
+                }
+            } else {
+                float* dst = doorbell->x_host + size_t(t) * kColdHidden;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const int i = tid + r * 128;
+                    *reinterpret_cast<float4*>(dst + size_t(i) * 4) =
+                        *reinterpret_cast<const float4*>(src + size_t(i) * 4);
+                }
+            }
         }
     }
     __threadfence_system();
@@ -3594,8 +3830,8 @@ void gpu_moe_build_schedule_prefill_launch(GpuMoeContext& ctx, const float* top_
     moe_bucketize_prefill_kernel<<<1, 256, 0, stream>>>(
         top_weights, hot_slots, cold_slots, top_ids, P, T, layer, cold_base, doorbell, x_dev,
         cold_mode);
-    moe_bucketize_prefill_xhost_kernel<<<T, 128, 0, stream>>>(
-        doorbell, x_dev, hot_slots, ws->n_cold, T, ws->prefill_release_cnt);
+    moe_bucketize_prefill_xhost_kernel<<<(T < 256 ? T : 256), 128, 0, stream>>>(
+        doorbell, x_dev, hot_slots, ws->n_cold, T, ws->prefill_release_cnt, cold_mode);
 }
 
 static MoeDevPtrs prefill_dev_ptrs(GpuMoeWorkspace* ws) {
@@ -3626,6 +3862,11 @@ static MoeDevPtrs prefill_dev_ptrs(GpuMoeWorkspace* ws) {
     P.dn_group_routes = ws->dn_group_routes;
     P.n_down_groups = ws->n_down_groups;
     P.lp_hilo_down = ws->lp_hilo_down;
+    P.plan_entry_expert = ws->plan_entry_expert;
+    P.plan_entry_token = ws->plan_entry_token;
+    P.plan_entry_orig = ws->plan_entry_orig;
+    P.plan_entry_wbits = ws->plan_entry_wbits;
+    P.plan_task_off = ws->plan_task_off;
     return P;
 }
 
@@ -3647,9 +3888,15 @@ void gpu_moe_build_schedule_prefill_plan_launch(GpuMoeContext& ctx,
     const MoeDevPtrs P = prefill_dev_ptrs(ws);
     moe_prefill_large_plan_kernel<<<1, 256, 0, stream>>>(
         top_weights, hot_slots, cold_slots, top_ids, P, ws->pass_plan, T, layer, cold_base,
-        doorbell, ws->lp_hilo_down, kMoeLargeMaxRoutes, cold_mode);
-    moe_bucketize_prefill_xhost_kernel<<<T, 128, 0, stream>>>(
-        doorbell, x_dev, hot_slots, ws->n_cold, T, ws->prefill_release_cnt);
+        doorbell, ws->lp_hilo_down, kMoeLargeMaxRoutes, cold_mode,
+        ws->lp_proj_hilo ? ws->lp_proj_hilo + size_t(kMoeLargePassRoutes) * kHiLoGateWords
+                         : nullptr);
+    if (doorbell)
+        moe_prefill_copy_doorbell_kernel<<<1, 256, 0, stream>>>(
+            doorbell, P.plan_task_off, P.plan_entry_expert, P.plan_entry_token,
+            P.plan_entry_orig, P.plan_entry_wbits, ws->pass_plan);
+    moe_bucketize_prefill_xhost_kernel<<<(T < 256 ? T : 256), 128, 0, stream>>>(
+        doorbell, x_dev, hot_slots, ws->n_cold, T, ws->prefill_release_cnt, cold_mode);
 }
 
 void gpu_moe_build_schedule_prefill_pass_launch(GpuMoeContext& ctx,
@@ -3665,7 +3912,22 @@ void gpu_moe_build_schedule_prefill_pass_launch(GpuMoeContext& ctx,
     (void)top_ids;
     const MoeDevPtrs P = prefill_dev_ptrs(ws);
     moe_prefill_large_pass_kernel<<<1, 256, 0, stream>>>(
-        top_weights, hot_slots, P, ws->pass_plan, pass, T);
+        top_weights, hot_slots, P, ws->pass_plan, pass, T,
+        ws->lp_proj_hilo ? ws->lp_proj_hilo + size_t(kMoeLargePassRoutes) * kHiLoGateWords
+                         : nullptr);
+}
+
+int gpu_moe_prefill_npasses_sync(GpuMoeContext& ctx) {
+    auto* ws = ctx.ws;
+    if (!ws || !ws->pass_plan) return kMoeLargeMaxPasses;
+    MoePassPlan plan{};
+    if (cudaMemcpy(&plan, ws->pass_plan, sizeof(MoePassPlan), cudaMemcpyDeviceToHost) !=
+        cudaSuccess)
+        return kMoeLargeMaxPasses;
+    int n = plan.n_passes;
+    if (n < 1) n = 1;
+    if (n > kMoeLargeMaxPasses) n = kMoeLargeMaxPasses;
+    return n;
 }
 
 void gpu_moe_launch_prefill_pass_dev(GpuMoeContext& ctx, const float* x_dev, int T,
@@ -3677,15 +3939,17 @@ void gpu_moe_launch_prefill_pass_dev(GpuMoeContext& ctx, const float* x_dev, int
         throw std::runtime_error("gpu_moe_launch_prefill_pass_dev: dims mismatch");
     const int max_routes = ws->lp_max_routes;
     const int pf_zero_row = max_routes;
-    // Zero the per-pass gate/up projection sentinel row (pf_proj_hilo[P]).
-    Q4_CUDA_TRY(cudaMemsetAsync(
-        ws->lp_proj_hilo + size_t(pf_zero_row) * kHiLoGateWords, 0,
-        size_t(kHiLoGateWords) * sizeof(uint32_t), stream));
+    // The gate/up projection sentinel row is zeroed inside the plan/pass
+    // kernels (same stream order ahead of the rotate/MMA launches).
     const int rot_blocks = (max_routes * 16 + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    static int res_rot = 0;
+    int rot_grid = resident_block_cap(rotate_inputs_hilo_proj_kernel<false>, res_rot);
+    if (rot_grid > rot_blocks) rot_grid = rot_blocks;
+    if (rot_grid < 1) rot_grid = 1;
     static int res_proj = 0;
     const int proj_blocks = resident_block_cap(grouped_proj_mma_kernel<true>, res_proj);
     subprof_begin("moe.rotate", stream);
-    rotate_inputs_hilo_proj_kernel<false><<<rot_blocks, 128, 0, stream>>>(
+    rotate_inputs_hilo_proj_kernel<false><<<rot_grid, 128, 0, stream>>>(
         x_dev, ctx.w.gate_suh, ws->route_slot, ws->route_token, ws->n_routes,
         ws->lp_proj_hilo);
     subprof_end("moe.rotate", stream);
@@ -3695,7 +3959,7 @@ void gpu_moe_launch_prefill_pass_dev(GpuMoeContext& ctx, const float* x_dev, int
         ws->group_routes, ws->n_groups, ws->lp_y_gate, pf_zero_row);
     subprof_end("moe.gate_up", stream);
     subprof_begin("moe.rotate", stream);
-    rotate_inputs_hilo_proj_kernel<true><<<rot_blocks, 128, 0, stream>>>(
+    rotate_inputs_hilo_proj_kernel<true><<<rot_grid, 128, 0, stream>>>(
         x_dev, ctx.w.up_suh, ws->route_slot, ws->route_token, ws->n_routes,
         ws->lp_proj_hilo);
     subprof_end("moe.rotate", stream);
@@ -3705,9 +3969,16 @@ void gpu_moe_launch_prefill_pass_dev(GpuMoeContext& ctx, const float* x_dev, int
         ws->group_routes, ws->n_groups, ws->lp_y_up, pf_zero_row);
     subprof_end("moe.gate_up", stream);
     subprof_begin("moe.gate_up_epi", stream);
-    grouped_gate_up_epilogue_hilo_prefill_orig_kernel<<<max_routes, 128, 0, stream>>>(
-        ws->lp_y_gate, ws->lp_y_up, ctx.w.gate_svh, ctx.w.up_svh, ctx.w.down_suh,
-        ws->route_slot, ws->route_orig, ws->n_routes, ws->lp_hilo_down);
+    {
+        static int res_gepi = 0;
+        int gblocks =
+            resident_block_cap(grouped_gate_up_epilogue_hilo_prefill_orig_kernel, res_gepi);
+        if (gblocks > max_routes) gblocks = max_routes;
+        if (gblocks < 1) gblocks = 1;
+        grouped_gate_up_epilogue_hilo_prefill_orig_kernel<<<gblocks, 128, 0, stream>>>(
+            ws->lp_y_gate, ws->lp_y_up, ctx.w.gate_svh, ctx.w.up_svh, ctx.w.down_suh,
+            ws->route_slot, ws->route_orig, ws->n_routes, ws->lp_hilo_down);
+    }
     subprof_end("moe.gate_up_epi", stream);
 }
 
@@ -3731,21 +4002,12 @@ void gpu_moe_launch_prefill_down_dev(GpuMoeContext& ctx, int T, int col_block,
         ws->dn_group_routes, ws->n_down_groups, ws->lp_partial, kMoeLargeMaxRoutes, b_base,
         b_per, W);
     subprof_end("moe.down", stream);
-    subprof_begin("moe.down_epi", stream);
-    const int n_all = T * 8;
-    const int chunks = W >> 7;
-    const int warps = n_all * chunks;
-    const int blocks = (warps + kWarpsPerBlock - 1) / kWarpsPerBlock;
-    grouped_down_epilogue_block_kernel<<<blocks, 128, 0, stream>>>(
-        ws->lp_partial, ctx.w.down_svh, ws->orig_slot, ws->orig_weight, ws->host_mask,
-        n_all, col_block * W, W);
-    subprof_end("moe.down_epi", stream);
 }
 
 void gpu_moe_combine_large_block_dev(GpuMoeContext& ctx, const float* partial_host_dev,
                                      const uint8_t* is_host_dev, const float* sh_gated,
                                      int T, int col_block, float* out_dev,
-                                     cudaStream_t stream) {
+                                     cudaStream_t stream, bool do_epilogue, int of16) {
     auto* ws = ctx.ws;
     if (!ws || !ws->lp_partial)
         throw std::runtime_error("gpu_moe_combine_large_block_dev: large scratch not bound");
@@ -3753,10 +4015,15 @@ void gpu_moe_combine_large_block_dev(GpuMoeContext& ctx, const float* partial_ho
         T * 8 > kMoeLargeMaxRoutes)
         throw std::runtime_error("gpu_moe_combine_large_block_dev: arg out of range");
     constexpr int W = kMoeLargeColBlock;
-    const dim3 grid(((W / 4) + 31) / 32, T);
+    const dim3 grid(((W / 4) + 127) / 128, T);
     subprof_begin("moe.combine_add", stream);
-    moe_prefill_combine_block_kernel<<<grid, 32, 0, stream>>>(
-        ws->lp_partial, partial_host_dev, is_host_dev, sh_gated, T, col_block, W, out_dev);
+    // Guard: the epilogue multiplies by ctx.w.down_svh (EXL3 only). If no
+    // scale table is bound (GGUF / unit-test contexts) skip it rather than
+    // dereferencing a null device pointer.
+    const int do_epi = (do_epilogue && ctx.w.down_svh != nullptr) ? 1 : 0;
+    moe_prefill_combine_block_kernel<<<grid, 128, 0, stream>>>(
+        ws->lp_partial, partial_host_dev, is_host_dev, ctx.w.down_svh, ws->orig_slot,
+        ws->orig_weight, sh_gated, do_epi, of16, T, col_block, W, out_dev);
     subprof_end("moe.combine_add", stream);
 }
 
@@ -3811,7 +4078,7 @@ void gpu_moe_combine_add_wait_prefill_launch(GpuMoeContext& ctx,
                                              const uint8_t* is_host_dev, const float* sh_gated,
                                              const ColdDoorbell* doorbell_dev,
                                              const int32_t* n_cold_dev, int mode, int T,
-                                             float* out_dev, cudaStream_t stream) {
+                                             float* out_dev, cudaStream_t stream, int of16) {
     auto* ws = ctx.ws;
     if (!ws || !ws->pf_partial) throw std::runtime_error("prefill scratch not bound");
     if (doorbell_dev) {
@@ -3823,7 +4090,8 @@ void gpu_moe_combine_add_wait_prefill_launch(GpuMoeContext& ctx,
     subprof_begin("moe.combine_add", stream);
     const dim3 grid(16, T);
     moe_combine_add_map_kernel<<<grid, 32, 0, stream>>>(
-        ws->pf_partial, partial_host_dev, is_host_dev, ws->orig_to_rank, sh_gated, T, out_dev);
+        ws->pf_partial, partial_host_dev, is_host_dev, ws->orig_to_rank, sh_gated, T, of16,
+        out_dev);
     subprof_end("moe.combine_add", stream);
 }
 
@@ -3916,11 +4184,15 @@ void gpu_moe_launch_prefill_dev(GpuMoeContext& ctx, const float* x_dev, int T,
     Q4_CUDA_TRY(cudaMemsetAsync(ws->pf_y_gate + size_t(pf_zero_row) * 512, 0,
                                 size_t(512) * sizeof(float), stream));
     const int rot_blocks = (max_routes * 16 + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    static int res_rot = 0;
+    int rot_grid = resident_block_cap(rotate_inputs_hilo_proj_kernel<false>, res_rot);
+    if (rot_grid > rot_blocks) rot_grid = rot_blocks;
+    if (rot_grid < 1) rot_grid = 1;
     static int res_proj = 0;
     const int proj_blocks = resident_block_cap(grouped_proj_mma_kernel<true>, res_proj);
     // Gate pass: rotate gate into the single proj_hilo buffer, then gate MMA.
     subprof_begin("moe.rotate", stream);
-    rotate_inputs_hilo_proj_kernel<false><<<rot_blocks, 128, 0, stream>>>(
+    rotate_inputs_hilo_proj_kernel<false><<<rot_grid, 128, 0, stream>>>(
         x_dev, ctx.w.gate_suh, ws->route_slot, ws->route_token, ws->n_routes,
         ws->pf_proj_hilo);
     subprof_end("moe.rotate", stream);
@@ -3931,7 +4203,7 @@ void gpu_moe_launch_prefill_dev(GpuMoeContext& ctx, const float* x_dev, int T,
     subprof_end("moe.gate_up", stream);
     // Up pass: reuse the same proj_hilo buffer for the up rotation + MMA.
     subprof_begin("moe.rotate", stream);
-    rotate_inputs_hilo_proj_kernel<true><<<rot_blocks, 128, 0, stream>>>(
+    rotate_inputs_hilo_proj_kernel<true><<<rot_grid, 128, 0, stream>>>(
         x_dev, ctx.w.up_suh, ws->route_slot, ws->route_token, ws->n_routes,
         ws->pf_proj_hilo);
     subprof_end("moe.rotate", stream);

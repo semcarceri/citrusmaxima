@@ -96,13 +96,14 @@ float* gpu_moe_partial_dev(GpuMoeContext& ctx);
 // partial_host_dev (mapped CPU partials) vs partial_dev (GPU hot partials).
 void gpu_moe_combine_launch(const float* partial_dev, const float* partial_host_dev,
                             const uint8_t* is_host_dev, int T, float* out_dev,
-                            cudaStream_t stream);
+                            cudaStream_t stream, int of16 = 0);
 // P2d fused combine + shared-expert add + conditional cold wait.
 void gpu_moe_combine_add_wait_launch(const float* partial_dev, const float* partial_host_dev,
                                      const uint8_t* is_host_dev, const float* sh_gated,
                                      const ColdDoorbell* doorbell_dev,
                                      const int32_t* n_cold_dev, int mode, int T,
-                                     float* out_dev, cudaStream_t stream);
+                                     float* out_dev, cudaStream_t stream, int of16 = 0,
+                                     const int* of16_dev = nullptr);
 
 // P1b diagnostic: launch one pipeline stage (0=rotate,1=gate_up,2=gate_up_epi,
 // 3=down,4=down_epi) in variant 0=full, 1=load-only, 2=decode-only.
@@ -131,7 +132,8 @@ void gpu_moe_build_schedule_router_launch(
     const int16_t* hot_map, const int16_t* cold_map, float* top_weights,
     int16_t* route_hot_slot, int16_t* route_cold_slot, int32_t* top_ids,
     int16_t* route_ids_out, const float* x_dev, int T, int layer, int cold_base,
-    ColdDoorbell* doorbell, int mode, cudaStream_t stream);
+    ColdDoorbell* doorbell, int mode, cudaStream_t stream,
+    const int* partial_fp16_dev = nullptr);
 // P5C-2 large-M prefill: device count-sort/bucketing of up to T*8=1024 routes,
 // grouped EXL3 hot MMA (expert decoded once per group of <=16 routes), and
 // grouped cold job descriptors (<=8 routes/task per cold expert) rung on the
@@ -196,12 +198,18 @@ void gpu_moe_build_schedule_prefill_pass_launch(
     cudaStream_t stream);
 void gpu_moe_launch_prefill_pass_dev(GpuMoeContext& ctx, const float* x_dev, int T,
                                      cudaStream_t stream);
+// W4A: number of active gate/up passes from the most recent prefill plan
+// kernel (1..kMoeLargeMaxPasses). Call only after the plan kernel has
+// completed on `stream` (the engine synchronizes after launching the shared
+// expert slices so idle passes are never launched).
+int gpu_moe_prefill_npasses_sync(GpuMoeContext& ctx);
 void gpu_moe_launch_prefill_down_dev(GpuMoeContext& ctx, int T, int col_block,
                                      cudaStream_t stream);
 void gpu_moe_combine_large_block_dev(GpuMoeContext& ctx, const float* partial_host_dev,
                                      const uint8_t* is_host_dev, const float* sh_gated,
                                      int T, int col_block, float* out_dev,
-                                     cudaStream_t stream);
+                                     cudaStream_t stream, bool do_epilogue = true,
+                                     int of16 = 0);
 void gpu_moe_wait_cold_prefill_dev(GpuMoeContext& ctx, const ColdDoorbell* doorbell_dev,
                                    const int32_t* n_cold_dev, int mode,
                                    cudaStream_t stream);
@@ -232,7 +240,8 @@ void gpu_moe_combine_add_wait_prefill_launch(GpuMoeContext& ctx,
                                              const uint8_t* is_host_dev, const float* sh_gated,
                                              const ColdDoorbell* doorbell_dev,
                                              const int32_t* n_cold_dev, int mode, int T,
-                                             float* out_dev, cudaStream_t stream);
+                                             float* out_dev, cudaStream_t stream,
+                                             int of16 = 0);
 // P5J decode-workspace overlay helpers for the engine prefill arena.
 uint64_t gpu_moe_overlay_bytes(const GpuMoeContext& ctx);
 void* gpu_moe_overlay_rebind(GpuMoeContext& ctx, void* base);

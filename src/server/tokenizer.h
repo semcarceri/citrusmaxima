@@ -58,7 +58,11 @@ public:
         bool enable_thinking = false;
         bool has_reasoning_effort = false;
         std::string reasoning_effort;  // "off" | "low" | "high" | "xhigh"
-        bool preserve_thinking = true;
+        // Qwen4 official chat_template.jinja default: preserve_thinking is
+        // falsy unless the client explicitly passes preserve_thinking=true, so
+        // stale reasoning before the last user turn is stripped while active
+        // tool-loop reasoning (on/after the last user turn) is preserved.
+        bool preserve_thinking = false;
         // tool_choice="required": strengthen the tools instruction so the
         // model emits at least one tool call.
         bool require_tool_call = false;

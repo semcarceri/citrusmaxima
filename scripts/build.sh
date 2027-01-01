@@ -21,6 +21,9 @@ CMAKE_ARGS=(
   -DCMAKE_BUILD_TYPE="$BUILD_TYPE"
   -DCITRUS_CUDA_ARCHS="$ARCHS"
 )
+if [[ "${CITRUS_ENABLE_TEST_HOOKS:-0}" == "1" ]]; then
+  CMAKE_ARGS+=(-DCITRUS_ENABLE_TEST_HOOKS=ON)
+fi
 if command -v ninja >/dev/null 2>&1; then
   CMAKE_ARGS+=(-G Ninja)
 fi
@@ -34,3 +37,9 @@ echo
 echo "Built:"
 echo "  $BUILD_DIR/citrus_cli"
 echo "  $BUILD_DIR/citrus_server"
+echo "  $BUILD_DIR/citrus_m5"
+echo "  $BUILD_DIR/citrus_m5_server"
+echo "  $BUILD_DIR/m5_host_down_sidecar"
+echo "  $BUILD_DIR/citrus_server_host_test"
+echo "  $BUILD_DIR/citrus_m5_sampler_test"
+echo "  (plus M5 prefill/vision/GPU self-test binaries; see CMakeLists.txt)"

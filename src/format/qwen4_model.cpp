@@ -8,6 +8,8 @@
 
 #include "common/half.h"
 
+#include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -15,8 +17,10 @@
 #include <filesystem>
 #include <sstream>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <unistd.h>
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
@@ -4388,6 +4392,166 @@ bool load_qwen4_gpu(const Qwen4Model& model, const VramPlanConfig& cfg_in, Qwen4
         free_qwen4_gpu(gpu);
         return false;
     }
+}
+
+// W5A: EXL3 PLE n-gram shard mapping helpers. The 128 shard_*.trellis tensors
+// live contiguously inside ngram_embedding.safetensors; compute the page-
+// rounded mapped span covering them for madvise/prefetch.
+static bool qwen4_ngram_span(const Qwen4Model& model, uintptr_t& lo, uintptr_t& hi) {
+    if (!model.ngram_file || model.ngram.shard_rows.empty()) return false;
+    if (model.ngram.shard_rows.size() != size_t(Qwen4Config::kNgramShards)) return false;
+    const size_t shard_bytes = size_t(Qwen4Config::kNgramShardRows) *
+                               size_t(Qwen4Config::kNgramRowWords) * sizeof(uint16_t);
+    uintptr_t l = ~uintptr_t(0), h = 0;
+    for (const uint16_t* p : model.ngram.shard_rows) {
+        if (!p) return false;
+        const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+        if (a < l) l = a;
+        if (a + shard_bytes > h) h = a + shard_bytes;
+    }
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    const uintptr_t pm = uintptr_t(ps > 0 ? ps : 4096) - 1;
+    l &= ~pm;
+    h = (h + pm) & ~pm;
+    const uintptr_t ml = reinterpret_cast<uintptr_t>(model.ngram_file->mapping());
+    const uintptr_t mh = ml + model.ngram_file->mapping_size();
+    if (l < ml) l = ml;
+    if (h > mh) h = mh;
+    if (h <= l) return false;
+    lo = l;
+    hi = h;
+    return true;
+}
+
+bool advise_qwen4_ngram_mapping(const Qwen4Model& model, bool willneed) {
+#if defined(__linux__)
+    uintptr_t lo = 0, hi = 0;
+    if (!qwen4_ngram_span(model, lo, hi)) return false;
+    const size_t len = size_t(hi - lo);
+    void* addr = reinterpret_cast<void*>(lo);
+#ifdef MADV_NOHUGEPAGE
+    (void)::madvise(addr, len, MADV_NOHUGEPAGE);
+#endif
+    return ::madvise(addr, len, willneed ? MADV_WILLNEED : MADV_RANDOM) == 0;
+#else
+    (void)model;
+    (void)willneed;
+    return false;
+#endif
+}
+
+bool lock_qwen4_ngram_mapping(const Qwen4Model& model, size_t& locked_bytes,
+                              std::string& err) {
+    locked_bytes = 0;
+#if defined(__linux__)
+    uintptr_t lo = 0, hi = 0;
+    if (!qwen4_ngram_span(model, lo, hi)) {
+        err = "mlock: no ngram shard mapping";
+        return false;
+    }
+    const size_t len = size_t(hi - lo);
+    if (::mlock(reinterpret_cast<void*>(lo), len) != 0) {
+        err = std::string("mlock failed: ") + std::strerror(errno);
+        return false;
+    }
+    locked_bytes = len;
+    return true;
+#else
+    (void)model;
+    err = "mlock: unsupported platform";
+    return false;
+#endif
+}
+
+NgramPrefetchResult prefetch_qwen4_ngram(const Qwen4Model& model, int nthreads,
+                                         size_t chunk_bytes, bool skip_if_resident) {
+    NgramPrefetchResult r;
+#if defined(__linux__)
+    uintptr_t lo = 0, hi = 0;
+    if (!qwen4_ngram_span(model, lo, hi)) {
+        r.err = "prefetch: no ngram shard mapping";
+        return r;
+    }
+    const int fd = model.ngram_file->fd();
+    if (fd < 0) {
+        r.err = "prefetch: invalid fd";
+        return r;
+    }
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    if (ps <= 0) {
+        r.err = "prefetch: invalid page size";
+        return r;
+    }
+    const size_t page = size_t(ps);
+    const size_t span = size_t(hi - lo);
+    const size_t npages = span / page;
+    r.bytes = span;
+    if (skip_if_resident && npages > 0) {
+        std::vector<uint8_t> vec(npages);
+        if (::mincore(reinterpret_cast<void*>(lo), span, vec.data()) == 0) {
+            size_t res = 0;
+            for (size_t i = 0; i < npages; ++i) res += (vec[i] & 1u) ? 1u : 0u;
+            r.resident_bytes = res * page;
+            r.resident_frac = double(res) / double(npages);
+            if (res * size_t(1000) >= npages * size_t(999)) {
+                r.ok = true;
+                r.skipped = true;
+                return r;
+            }
+        }
+    }
+    const size_t off =
+        size_t(lo - reinterpret_cast<uintptr_t>(model.ngram_file->mapping()));
+    int nthr = nthreads < 1 ? 1 : nthreads;
+    if (nthr > 16) nthr = 16;
+    const size_t chunk =
+        chunk_bytes < (size_t(64) << 10) ? (size_t(64) << 10) : chunk_bytes;
+    std::atomic<bool> failed{false};
+    std::atomic<int> fail_errno{0};
+    auto work = [&](int tid) {
+        std::vector<uint8_t> buf(chunk);
+        const size_t lo_b = (span * size_t(tid)) / size_t(nthr);
+        const size_t hi_b = (span * size_t(tid + 1)) / size_t(nthr);
+        for (size_t p = lo_b; p < hi_b; p += chunk) {
+            if (failed.load(std::memory_order_relaxed)) break;
+            const size_t n = std::min(chunk, hi_b - p);
+            size_t got = 0;
+            while (got < n) {
+                const ssize_t rd =
+                    ::pread(fd, buf.data() + got, n - got, off_t(off + p + got));
+                if (rd <= 0) {
+                    if (rd < 0) fail_errno.store(errno, std::memory_order_relaxed);
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                got += size_t(rd);
+            }
+        }
+    };
+    if (nthr == 1) {
+        work(0);
+    } else {
+        std::vector<std::thread> th;
+        th.reserve(size_t(nthr - 1));
+        for (int i = 1; i < nthr; ++i) th.emplace_back(work, i);
+        work(0);
+        for (auto& x : th) x.join();
+    }
+    if (failed.load()) {
+        const int en = fail_errno.load();
+        r.err = std::string("prefetch: pread failed") +
+                (en ? std::string(": ") + std::strerror(en) : std::string());
+        return r;
+    }
+    r.ok = true;
+#else
+    (void)model;
+    (void)nthreads;
+    (void)chunk_bytes;
+    (void)skip_if_resident;
+    r.err = "prefetch: unsupported platform";
+#endif
+    return r;
 }
 
 }  // namespace q4

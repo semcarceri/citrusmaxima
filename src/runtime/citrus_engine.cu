@@ -37,11 +37,70 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <time.h>
 #include <unistd.h>
 #include <vector>
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
+
+namespace {
+// Wave 7B: EXL3 INT8 cold-engine x_host PCIe transfer in IEEE binary16
+// (11-bit mantissa vs the 8-bit activation quantizer downstream) halves the
+// x_host PCIe bytes. Env Q4_EXL3_XHOST_FP16=0 restores FP32 x_host.
+bool exl3_xhost_fp16_enabled() {
+    static const bool v = []() {
+        const char* e = std::getenv("Q4_EXL3_XHOST_FP16");
+        return !(e && e[0] == '0');
+    }();
+    return v;
+}
+// Wave 7B: EXL3 cold-engine partial_host output in IEEE binary16 (halves the
+// mapped-host PCIe read bytes in the combine kernels). Env
+// Q4_EXL3_PARTIAL_FP16=0 restores FP32 cold partials.
+bool exl3_partial_fp16_enabled() {
+    static const bool v = []() {
+        const char* e = std::getenv("Q4_EXL3_PARTIAL_FP16");
+        return !(e && e[0] == '0');
+    }();
+    return v;
+}
+// Wave 7B: decode-round cold partials stay FP32 by default (the FP16 partial
+// rounding perturbs the T=4/T=8 verify tree's greedy acceptance trajectory at
+// short/medium contexts; A/B 4K decode acc 1.41 vs 1.75). Prefill keeps the
+// FP16 partial transfer for the PCIe win.
+bool exl3_partial_fp16_decode_auto() {
+    static const int mode = []() {
+        const char* e = std::getenv("Q4_EXL3_PARTIAL_FP16_DECODE");
+        if (e && e[0] == '0') return 0;
+        if (e && e[0] == '1') return 1;
+        return 2;  // auto: FP16 cold partials only at prompt >= 8192
+    }();
+    return mode != 0;
+}
+// Wave 7B thermal: block the host thread while waiting for a stream instead
+// of cudaStreamSynchronize's default host spin-wait. Used only for the long
+// per-layer / KV-growth GPU waits of the EXL3 prefill (where spin-wait burned
+// a CPU core at max turbo and pushed CPU temperature toward the thermal
+// guard); decode syncs keep the low-latency default spin. The event is created
+// with cudaEventBlockingSync so cudaEventSynchronize sleeps in the driver
+// (no poll loop, no spin).
+void stream_sync_sleep(cudaStream_t st) {
+    static thread_local cudaEvent_t ev = nullptr;
+    if (!ev) {
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming | cudaEventBlockingSync) !=
+            cudaSuccess) {
+            (void)cudaStreamSynchronize(st);
+            return;
+        }
+    }
+    if (cudaEventRecord(ev, st) != cudaSuccess) {
+        (void)cudaStreamSynchronize(st);
+        return;
+    }
+    if (cudaEventSynchronize(ev) != cudaSuccess) (void)cudaStreamSynchronize(st);
+}
+}  // namespace
 
 namespace q4 {
 namespace {
@@ -289,6 +348,12 @@ __global__ void set_prefill_pos_kernel(int32_t* __restrict__ pos_dev, int pos) {
     if (blockIdx.x == 0 && threadIdx.x == 0) *pos_dev = pos;
 }
 
+// Multimodal decode M-RoPE offset scalar (uniform t/h/w = slot + offset for
+// text tokens decoded after a multimodal prompt).
+__global__ void set_rope_off_kernel(int32_t* __restrict__ rope_off, int off) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) *rope_off = off;
+}
+
 // Phase 5E-1C: materialize the exact layer-39 combined 4-stream residual
 // entering head_hc: dst[t][s][e] = res[t][s][e] + inj[t][s] * block_out[t][e].
 // 256 threads x 8 elems per 2048 channel span; one block per token.
@@ -367,7 +432,9 @@ void free_cold_host_arena(void* raw, bool pinned, bool registered) {
 
 // ---- O8 hybrid prefix state anchor host layout (SERVER_WIREUP.md section 3) ----
 constexpr uint32_t kPrefixSnapMagic = 0x41345143u;  // 'CQ4A'
-constexpr uint32_t kPrefixSnapVersion = 1;
+// v3: kv_reset_epoch (invalidated only by KV reset/reclaim/zero or cold-chunk
+// transition; hot-expert eviction no longer invalidates prefix anchors).
+constexpr uint32_t kPrefixSnapVersion = 3;
 constexpr size_t kPrefixSnapHeaderBytes = 256;
 
 struct PrefixSnapHeader {
@@ -397,10 +464,20 @@ struct PrefixSnapHeader {
     uint64_t off_draft_k;
     uint64_t off_draft_v;
     uint64_t bytes_draft_kv;
-    // Phase 8M (O2 + O8): elastic KV/eviction epoch. An anchor is restorable
-    // only when no elastic eviction/reclaim/KV-zero happened since capture.
-    uint64_t elastic_epoch;
-    uint64_t reserved[8];
+    // Phase 8M (O2 + O8): KV-reset epoch. An anchor is restorable only when
+    // the KV pages it depends on were not reclaimed/zeroed (or the prefill
+    // chunk grid changed via lazy-cold activation) since capture. Hot-expert
+    // composition changes (eviction/restore) do NOT invalidate anchors: KV
+    // pages already in VRAM are unchanged and suffix tokens simply use the
+    // current hot/cold placement.
+    uint64_t kv_reset_epoch;
+    // Multimodal M-RoPE state at the captured prefix boundary:
+    //   mrope_text_pos  = M-RoPE text position corresponding to slot prefix_tokens
+    //   mrope_pos_delta = next_text_pos - prompt_len (decode RoPE offset) of the
+    //                     capturing request; 0 for text-only prefixes.
+    int32_t mrope_text_pos;
+    int32_t mrope_pos_delta;
+    uint64_t reserved[7];
 };
 static_assert(sizeof(PrefixSnapHeader) == kPrefixSnapHeaderBytes, "prefix snap header size");
 
@@ -861,6 +938,12 @@ struct CitrusEngine::Impl {
     ColdExpertEngine* cold = nullptr;
     bool cold_armed = false;
     int pf_max_M = 0;
+    // Adaptive dense/attention sub-slice for the large-M prefill path
+    // (<= pf_slice tokens per HC/GDN/QSA/PLE/router/shared call). 1024 lifts
+    // the dense GEMM token-batch (better wave fill on O<=2048 projections,
+    // half the per-slice launch count) when the loaded model leaves enough
+    // free VRAM; tight-VRAM EXL3 keeps the 512-token slices.
+    int pf_slice = 512;
     float* pf_tap_buf = nullptr;  // [pf_max_M][10240] prefill spec tap capture
     // P5J: shared prefill arena. Overlaps sequential HC/GDN/QSA/PLE/MoE
     // prefill scratch AND decode buffers that are idle during prefill.
@@ -886,10 +969,10 @@ struct CitrusEngine::Impl {
     // cold-capable CUDA graphs are only created when the first tail-slot
     // eviction is actually required (zero overhead for short/medium prompts).
     bool elastic_lazy_cold = false;
-    // O8 anchor invalidation epoch: bumped on any elastic hot-expert eviction,
-    // KV reclaim/shrink/zero, or lazy-cold activation. Fresh-chunk KV growth
-    // leaves the prefix KV pages intact and does not change the epoch.
-    uint64_t elastic_epoch = 0;
+    // O8 anchor invalidation epoch: bumped only on KV reclaim/shrink/zero.
+    // Fresh-chunk KV growth, hot-expert evictions, and lazy-cold activation
+    // leave prefix KV pages intact and do not change the epoch.
+    uint64_t kv_reset_epoch = 0;
     // Phase 12C: transient vision-encode VRAM borrow state.
     bool vision_borrow_active = false;
     int vision_yielded_chunks = 0;
@@ -898,6 +981,16 @@ struct CitrusEngine::Impl {
     int64_t cur_pos = 0;
     // Phase 8V: active multimodal run (nullptr = text-only path).
     const MultimodalInput* mm_cur = nullptr;
+    // Multimodal M-RoPE state restored from a prefix anchor snapshot.
+    int restored_mrope_text_pos = -1;
+    int restored_mrope_pos_delta = 0;
+    // Sets the device scalar RoPE offset used by decode/verify kernels. Must be
+    // 0 before text prefill/decode; set to (next_text_pos - prompt_len) for
+    // multimodal decode (text tokens after an image carry uniform t=h=w pos).
+    void set_rope_pos_offset(int32_t off) {
+        if (!initialized || !qctx.rope_pos_off) return;
+        set_rope_off_kernel<<<1, 1, 0, stream>>>(qctx.rope_pos_off, off);
+    }
     bool initialized = false;
     // Phase 8D (F3): L2 persisting window for the first QSA layer's compact
     // pooled indexer keys, sized to the active KV span. Measured on the
@@ -993,6 +1086,26 @@ struct CitrusEngine::Impl {
     cudaEvent_t ev_work_done = nullptr;
     cudaEvent_t ev_pr0 = nullptr, ev_pr1 = nullptr;
     float* d_ple_hist_snap = nullptr;  // [8192*9]
+    // Wave 7B: runtime decode cold-partial format flag (device int, read by
+    // captured decode graphs; 1 = FP16 partials, 0 = FP32).
+    int* d_partial_fp16 = nullptr;
+    int partial_fp16_host = -1;
+    void set_moe_partial_fp16_flag(int P) {
+        if (!d_partial_fp16) return;
+        int v = 0;
+        if (model.format == ModelFormat::EXL3 && exl3_partial_fp16_enabled() &&
+            exl3_partial_fp16_decode_auto())
+            v = (P >= 8192) ? 1 : 0;
+        const char* e = std::getenv("Q4_EXL3_PARTIAL_FP16_DECODE");
+        if (e && e[0] == '1' && model.format == ModelFormat::EXL3 &&
+            exl3_partial_fp16_enabled())
+            v = 1;
+        if (v != partial_fp16_host) {
+            (void)cudaMemcpyAsync(d_partial_fp16, &v, sizeof(int),
+                                  cudaMemcpyHostToDevice, stream);
+            partial_fp16_host = v;
+        }
+    }
     float* d_ple_nvec_save = nullptr;  // [8*8192]
     int32_t* d_topk_ids = nullptr;     // [7*16]
     float* d_topk_vals = nullptr;      // [7*16]
@@ -1145,9 +1258,72 @@ struct CitrusEngine::Impl {
     // loss (exact verify). Allow probing every round and use the configured
     // min_match directly; long histories keep the adaptive EMA gate so
     // 64K/128K prompts never pay repeated O(64 * postings) scans.
+    // Wave 2A calibration knobs (env-gated; 0/-1 = locked defaults).
+    int suffix_long_min = 0;
+    int suffix_long_use = -1;
+    // Wave 2A C2/C3 long-context tree policy: in the 96K..192K-token regime
+    // the EVICT T=4/T=8 cost model systematically under-predicted T=8
+    // acceptance at 128K (measured 0.764 acc/rnd T=4 vs 1.761 acc/rnd T=8 on
+    // the 128K benchmark prompt); deterministically use the T=8 tree there.
+    // At >=192K the verify cost per round grows with the O(L) indexer / cold
+    // routes and the adaptive EVICT mix is faster (256K measured: adaptive
+    // 116.9 tok/s vs fixed T=8 101.2), so the upper bound restores EVICT.
+    // Optional acceptance-gated switching (long_t8_acc_thresh >= 0) and env
+    // overrides Q4_LONG_T8_CTX/ACC/WARMUP/MAX_CTX remain available.
+    int long_t8_min_ctx = 96000;
+    int long_t8_max_ctx = 196608;
+    double long_t8_acc_thresh = -1.0;
+    int long_t8_warmup = 8;
+    // Wave 7A 1-Policy: below the 96K forced-T8 window, require the T=8
+    // candidate's predicted tokens/ms score to beat T=4's by at least
+    // t8_margin before paying the T=8 verify cost. Suppresses marginal T=8
+    // probes (bit-identical greedy output; measured +2.1 tok/s at 64K) while
+    // keeping high-confidence T=8 streaks. t8_margin_min_ctx leaves short
+    // contexts (<=4K) untouched. Forced-T8 [96K,192K] and adaptive >=192K
+    // remain untouched.
+    double t8_margin = 1.16;
+    bool t8_margin_explicit = false;
+    int t8_margin_min_ctx = 8192;
+    bool long_t8_force(int start) const {
+        if (long_t8_min_ctx <= 0 || start < long_t8_min_ctx) return false;
+        if (long_t8_max_ctx > 0 && start >= long_t8_max_ctx) return false;
+        if (long_t8_acc_thresh < 0.0) return true;
+        return dflash_ema_n >= long_t8_warmup && dflash_acc_ema < long_t8_acc_thresh;
+    }
+    // Unified adaptive/fixed tree-plan builder with the optional long-context
+    // T=8 policy. Returns the plan's node count (4/8 for adaptive, Tmax fixed).
+    int build_tree_plan(int npos, int Tmax, int start, uint32_t anchor, TreePlan& plan) const {
+        if (opts.spec_adaptive != 0) {
+            if (Tmax == 8 && long_t8_force(start)) {
+                build_dflash_tree(df, anchor, npos, 8, p_topk_ids, p_topk_vals, p_hproj,
+                                  evict_params, plan);
+                return plan.n_nodes;
+            }
+            // Wave 7B: the 1.16 T=8 score-margin policy is scoped to GGUF
+            // (Q3_K, where it was calibrated) unless Q4_T8_MARGIN is set
+            // explicitly; EXL3 keeps the calibrated EVICT cost model (A/B:
+            // EXL3 16K decode 131.3 -> 138.4 tok/s at margin 1.0, 64K 120.9).
+            const bool apply_margin =
+                (model.format == ModelFormat::GGUF) || t8_margin_explicit;
+            if (Tmax == 8 && apply_margin && t8_margin > 1.0 && long_t8_min_ctx > 0 &&
+                start < long_t8_min_ctx && start >= t8_margin_min_ctx) {
+                TreeEvictParams ev = evict_params;
+                ev.t8_min_ratio = t8_margin;
+                return build_dflash_tree_evict(df, anchor, npos, Tmax, start, p_topk_ids,
+                                               p_topk_vals, p_hproj, ev, plan);
+            }
+            return build_dflash_tree_evict(df, anchor, npos, Tmax, start, p_topk_ids,
+                                           p_topk_vals, p_hproj, evict_params, plan);
+        }
+        build_dflash_tree(df, anchor, npos, Tmax, p_topk_ids, p_topk_vals, p_hproj,
+                          evict_params, plan);
+        return Tmax;
+    }
     bool suffix_short_hist() const { return suffix.size() < size_t(8192); }
     int suffix_effective_min_match() const {
         if (suffix_short_hist()) return opts.suffix_min_match;
+        if (suffix_long_min > 0)
+            return std::max(opts.suffix_min_match, suffix_long_min);
         const bool confident = suffix_ema_n >= 2 && dflash_ema_n >= 2 &&
                                suffix_acc_ema >= dflash_acc_ema;
         const bool long_ctx = suffix.size() >= size_t(32768);
@@ -1170,7 +1346,10 @@ struct CitrusEngine::Impl {
     // spend a T=16 chain verify on it: always during the two warmup samples,
     // when suffix has out-accepted dflash, or on the sparse re-probe cadence.
     bool suffix_use_allowed(int match_len) const {
-        if (!suffix_short_hist()) return true;
+        if (!suffix_short_hist()) {
+            if (suffix_long_use >= 0) return suffix_long_use != 0;
+            return true;
+        }
         // Short-history profitability: the T=16 chain verify costs ~3x a T=4
         // tree round, so a trial needs either a strong >=32-token exact suffix
         // or a >=10-token suffix while dflash acceptance is low (< 2.5 drafts
@@ -2105,17 +2284,16 @@ struct CitrusEngine::Impl {
             // <=512 sub-slice (55.0 MiB arena, zero growth); M>512 chunks run
             // these kernels in <=512-token slices while the routed MoE runs
             // once over the full M.
-            const int pm = std::min(pf_max_M, 512);
+            const int pm = std::min(pf_max_M, pf_slice);
             const size_t M = size_t(pm);
-            if (pm <= 0 || pm > 512) throw std::runtime_error("prefill arena: pm out of range");
+            if (pm <= 0 || pm > 2048) throw std::runtime_error("prefill arena: pm out of range");
             const size_t A_xn = pf_align256(M * 8192 * sizeof(float));
             const size_t A_qkv = A_xn;
             const size_t A_z = pf_align256(M * 4096 * sizeof(float));
             const size_t A_qnkn = pf_align256(M * 4096 * sizeof(float));
             const size_t A_tiny = pf_align256(M * 256 * sizeof(float));
             const int gy = (pm + 127) / 128;
-            const int maxO = std::min(512, (8 / std::max(1, gy)) * 64);
-            if (maxO < 64) throw std::runtime_error("prefill arena: maxO");
+            const int maxO = std::max(64, std::min(512, (8 / std::max(1, gy)) * 64));
             const size_t A_bpack = pf_align256(M * 8192);
             const size_t A_bscale = pf_align256(size_t(256) * M * sizeof(float));
             size_t A_part = pf_align256(size_t(8) * M * size_t(maxO) * sizeof(float));
@@ -2131,7 +2309,9 @@ struct CitrusEngine::Impl {
             const size_t off_bscale = off_bpack + A_bpack;
             const size_t off_part = off_bscale + A_bscale;
             const size_t nonmoe = off_part + A_part;
-            const int max_routes = pm * 8;
+            // Single-pass MoE (T<=512) route scratch only needs 4096 routes;
+            // the M>512 large path uses the LP scratch below.
+            const int max_routes = std::min(pm, 512) * 8;
             const size_t M1 = pf_align256(size_t(max_routes + 1) * 2048 * sizeof(uint32_t));
             const size_t M2 = pf_align256(size_t(max_routes + 1) * 512 * sizeof(float));
             const size_t M3 = pf_align256(size_t(max_routes) * 512 * sizeof(float));
@@ -2311,7 +2491,7 @@ struct CitrusEngine::Impl {
             mps.y_up = reinterpret_cast<float*>(arena + M1 + M2);
             mps.partial = reinterpret_cast<float*>(arena);
             mps.max_routes = max_routes;
-            if (pm == 512 && pf_max_M > 512) {
+            if (pf_max_M > 512) {
                 // P5L-4/8D bit-exact large-chunk scratch: phase-A gate/up buffers
                 // live in [0, kMoeLargeHiloDownOff) and the orig-indexed
                 // hilo_down + phase-B partial (same 32 MiB region) fit inside
@@ -2444,6 +2624,9 @@ struct CitrusEngine::Impl {
             if (prof_this) prof_begin(F_ROUTER_SHARED);
             router_prefill_launch(LG.router, d_mixed, T, rss_pf, hot_map, cold_map, stream,
                                   nullptr);
+            // Wave 7B: the FP16 x_host / partial transfer is scoped to the
+            // large-M prefill path (T>512); small-prompt prefill (essay/code)
+            // keeps the exact FP32 cold numerics (zero trajectory drift).
             const int cm = (gpu.is_gguf && cold_ready()) ? kColdModeFp16
                                                          : kColdModeInt8Vnni;
             subprof_begin("moe.bucketize", stream);
@@ -2468,7 +2651,7 @@ struct CitrusEngine::Impl {
             gpu_moe_combine_add_wait_prefill_launch(
                 moe_ctx, cold_engine_partial_dev(cold), gpu_moe_host_mask_dev(moe_ctx),
                 rss_pf.sh_gated, cold_engine_doorbell_dev(cold), cv.n_cold, cm, T, d_block,
-                stream);
+                stream, (cm & kColdModeOutFp16) ? 1 : 0);
             if (prof_this) prof_end();
             return true;
         } catch (const std::exception& ex) {
@@ -2590,9 +2773,18 @@ struct CitrusEngine::Impl {
             const int16_t* hot_map = gpu.hot_slot_map + size_t(il) * 256;
             const int16_t* cold_map = gpu.cold_slot_map + size_t(il) * 256;
             if (prof_this) prof_begin(F_ROUTER_SHARED);
-            // Router over all M tokens in <=512 slices (outputs at global rows).
-            for (int s = 0; s < T; s += 512) {
-                const int m_sub = std::min(512, T - s);
+            // Router over all M tokens in sub-slices (outputs at global rows).
+            // W5A A/B at 32K: slice 512/1024/2048 measured p.rt.linear
+            // 485.5/456.9/447.2 ms -> 2048 (full chunk) is fastest.
+            static const int kRouterSlice = []() {
+                const char* e = std::getenv("Q4_ROUTER_SLICE");
+                int v = (e && *e) ? std::atoi(e) : 2048;
+                if (v < 64) v = 64;
+                if (v > 2048) v = 2048;
+                return v;
+            }();
+            for (int s = 0; s < T; s += kRouterSlice) {
+                const int m_sub = std::min(kRouterSlice, T - s);
                 RouterSharedScratch rv = rss_pf;
                 const size_t off = size_t(s) * 8;
                 rv.top_ids = rss_pf.top_ids + off;
@@ -2605,20 +2797,24 @@ struct CitrusEngine::Impl {
                                       rss_pf.sh_gate_scalar + s);
             }
             // Plan + range-0 bucketize + ALL cold routes -> single CPU doorbell.
-            const int cm = (gpu.is_gguf && cold_ready()) ? kColdModeFp16
-                                                         : kColdModeInt8Vnni;
-            subprof_begin("moe.bucketize", stream);
+            const int cm =
+                gpu.is_gguf
+                    ? (cold_ready() ? kColdModeFp16 : kColdModeInt8Vnni)
+                    : (kColdModeInt8Vnni |
+                       (exl3_xhost_fp16_enabled() ? kColdModeXhostFp16 : 0) |
+                       (exl3_partial_fp16_enabled() ? kColdModeOutFp16 : 0));
+            subprof_begin("moe.plan", stream);
             gpu_moe_build_schedule_prefill_plan_launch(
                 moe_ctx, rss_pf.top_weights, rss_pf.route_hot_slot,
                 rss_pf.route_cold_slot, rss_pf.top_ids, T, il, LG.cold_base,
                 cold_ready() ? cold_engine_doorbell_dev(cold) : nullptr, d_mixed,
                 stream, cm);
-            subprof_end("moe.bucketize", stream);
+            subprof_end("moe.plan", stream);
             const GpuMoeColdView cv = gpu_moe_cold_view(moe_ctx);
             // Shared expert slices write their gated output into d_block (y_moe).
             subprof_begin("rs.shared.total", stream);
-            for (int s = 0; s < T; s += 512) {
-                const int m_sub = std::min(512, T - s);
+            for (int s = 0; s < T; s += pf_slice) {
+                const int m_sub = std::min(pf_slice, T - s);
                 RouterSharedScratch sv = rss_pf;
                 sv.sh_gated = d_block + size_t(s) * 2048;
                 shared_expert_prefill_launch(LG.shared, d_mixed + size_t(s) * 2048, sv,
@@ -2639,13 +2835,21 @@ struct CitrusEngine::Impl {
                 moe_gguf_launch_prefill_pass(moe_ctx, LG.gguf_moe, d_mixed, T, stream);
                 subprof_end("moe.gguf_gu", stream);
             } else {
-                for (int pass = 0; pass < kMoePrefillMaxPasses; ++pass) {
+                // Only launch the passes the plan actually populated: the plan
+                // kernel is ordered before the shared-expert slices, so wait
+                // for it (and the already-issued shared work) once, then read
+                // n_passes and skip all idle passes. Sleep-poll the wait so the
+                // host does not burn a full CPU core spinning for ~20 ms per
+                // layer-chunk.
+                stream_sync_sleep(stream);
+                const int n_passes = gpu_moe_prefill_npasses_sync(moe_ctx);
+                for (int pass = 0; pass < n_passes; ++pass) {
                     if (pass > 0) {
-                        subprof_begin("moe.bucketize", stream);
+                        subprof_begin("moe.pass", stream);
                         gpu_moe_build_schedule_prefill_pass_launch(
                             moe_ctx, rss_pf.top_weights, rss_pf.route_hot_slot,
                             rss_pf.route_cold_slot, rss_pf.top_ids, T, pass, stream);
-                        subprof_end("moe.bucketize", stream);
+                        subprof_end("moe.pass", stream);
                     }
                     if (gpu.is_gguf) {
                         moe_gguf_launch_prefill_pass(moe_ctx, LG.gguf_moe, d_mixed, T, stream);
@@ -2676,7 +2880,8 @@ struct CitrusEngine::Impl {
                 }
                 gpu_moe_combine_large_block_dev(
                     moe_ctx, cold_engine_partial_dev(cold), gpu_moe_host_mask_dev(moe_ctx),
-                    d_block, T, cb, d_block, stream);
+                    d_block, T, cb, d_block, stream, !gpu.is_gguf,
+                    (cm & kColdModeOutFp16) ? 1 : 0);
             }
             if (prof_this) prof_end();
             return true;
@@ -2691,8 +2896,8 @@ struct CitrusEngine::Impl {
                                     std::string& err) {
         try {
             Qwen4LayerGpu& LG = gpu.layers[il];
-            for (int s = 0; s < T; s += 512) {
-                const int m_sub = std::min(512, T - s);
+            for (int s = 0; s < T; s += pf_slice) {
+                const int m_sub = std::min(pf_slice, T - s);
                 const int pos_s = pos + s;
                 HcPrefillContext hcv = hc_pf;
                 hcv.inj = hc_pf.inj + size_t(s) * 4;
@@ -2757,8 +2962,8 @@ struct CitrusEngine::Impl {
                 if (prof_this) prof_end();
             }
             if (!moe_layer_prefill_large(il, T, prof_this, err)) return false;
-            for (int s = 0; s < T; s += 512) {
-                const int m_sub = std::min(512, T - s);
+            for (int s = 0; s < T; s += pf_slice) {
+                const int m_sub = std::min(pf_slice, T - s);
                 if (cap_taps && cap_active && cap_tap_mode == 0) {
                     const int slot = tap_slot_for(il, 0);
                     if (slot >= 0) {
@@ -2797,8 +3002,8 @@ struct CitrusEngine::Impl {
             for (int il = 0; il < Qwen4Config::kLayers; ++il) {
                 if (il == Qwen4Config::kPleLayer) {
                     if (prof_this) prof_begin(F_PLE);
-                    for (int s = 0; s < T; s += 512) {
-                        const int m_sub = std::min(512, T - s);
+                    for (int s = 0; s < T; s += pf_slice) {
+                        const int m_sub = std::min(pf_slice, T - s);
                         ENG_CUDA_TRY(cudaMemcpyAsync(
                             ple_gpu.z_l, p_ple_z + size_t(s) * 2048,
                             size_t(m_sub) * 2048 * sizeof(float),
@@ -3030,7 +3235,32 @@ struct CitrusEngine::Impl {
         cb.on_restore = [this](int l, int s, int e, std::string& err) -> bool {
             return elastic_on_restore(l, s, e, err);
         };
+        cb.on_yield = [this](int l, int s, int e, std::string& err) -> bool {
+            return elastic_on_yield(l, s, e, err);
+        };
         gpu.elastic->set_callbacks(std::move(cb));
+    }
+
+    // B1: transient vision borrow drops a hot slot without touching the cold
+    // pool (the slot is re-uploaded from base_hot_ids by elastic_on_restore
+    // when release_vision_vram() ends the borrow). Only host slot maps are
+    // cleared here; no KV pages and no kv_reset_epoch state change.
+    bool elastic_on_yield(int l, int s, int e, std::string& err) {
+        if (l < 0 || l >= Qwen4Config::kLayers || e < 0 || e >= 256) {
+            err = "elastic_on_yield: invalid layer/expert";
+            return false;
+        }
+        const size_t mi = size_t(l) * 256 + size_t(e);
+        gpu.hot_slot_map_host[mi] = int16_t(-1);
+        gpu.cold_slot_map_host[mi] = int16_t(-1);
+        if (dyn_enabled) {
+            dyn_hot_map[mi] = int16_t(-1);
+            dyn_cold_map[mi] = int16_t(-1);
+            if (s >= 0 && s < dyn_hot)
+                dyn_hot_ids[size_t(l) * size_t(dyn_hot) + size_t(s)] = int16_t(-1);
+        }
+        elastic_maps_dirty = true;
+        return true;
     }
 
     bool elastic_on_evict(int l, int s, int e, int cs, std::string& err) {
@@ -3067,10 +3297,19 @@ struct CitrusEngine::Impl {
             }
             const ExpertHost& ex =
                 model.experts[size_t(model.layers[size_t(l)].expert_base) + size_t(e)];
-            cold_pack_expert_int8(
-                ex, gpu.cold_w + size_t(pool) * kInt8WeightBytesPerExpert,
-                gpu.cold_scales + size_t(pool) * size_t(kInt8MetaEntriesPerExpert),
-                gpu.cold_rowsums + size_t(pool) * size_t(kInt8MetaEntriesPerExpert));
+            // W7B: repack the evicted expert into the shared INT8 cold pool
+            // using the armed worker pool (24 independent output-tile chunks
+            // across all workers) instead of a serial ~2.4 ms main-thread pack.
+            // Falls back to the inline serial pack when workers are unarmed.
+            if (cold_armed && cold) {
+                ColdRepackJob job{&ex, pool};
+                if (cold_engine_repack_async(cold, &job, 1)) cold_engine_repack_wait(cold);
+            } else {
+                cold_pack_expert_int8(
+                    ex, gpu.cold_w + size_t(pool) * kInt8WeightBytesPerExpert,
+                    gpu.cold_scales + size_t(pool) * size_t(kInt8MetaEntriesPerExpert),
+                    gpu.cold_rowsums + size_t(pool) * size_t(kInt8MetaEntriesPerExpert));
+            }
             if (pool < int(cold_experts.size())) cold_experts[size_t(pool)] = ex;
         }
         gpu.hot_slot_map_host[mi] = int16_t(-1);
@@ -3083,7 +3322,9 @@ struct CitrusEngine::Impl {
                 dyn_cold_owner[size_t(l) * size_t(dyn_cold) + size_t(cs)] = int16_t(e);
         }
         elastic_maps_dirty = true;
-        ++elastic_epoch;  // O8: hot-expert composition changed (anchor invalid)
+        // O8: a hot-expert eviction only changes which expert copy (VRAM hot or
+        // host INT8 cold) computes future tokens. Already-computed KV pages are
+        // untouched, so prefix anchors remain valid (kv_reset_epoch unchanged).
         return true;
     }
 
@@ -3185,43 +3426,100 @@ struct CitrusEngine::Impl {
                       std::to_string(need >> 20) + " MiB (no elastic VRAM pool)";
                 return false;
             }
-            // 1) Reclaim grown KV chunks + restore evicted hot slots. Fresh
-            //    multimodal requests run reset_sequence() right after encode,
-            //    so this is the exact same reclaim that path performs (no
-            //    extra restore cost).
-            if (gpu.elastic->needs_reclaim()) {
-                ENG_CUDA_TRY(cudaStreamSynchronize(stream));
-                if (dyn_enabled) {
-                    dyn_wait_decode();
-                    if (dyn_stream) ENG_CUDA_TRY(cudaStreamSynchronize(dyn_stream));
-                    ENG_CUDA_TRY(cudaStreamSynchronize(stream));
+            // B1: borrow lendable hot-expert chunks FIRST, without reclaiming
+            // grown KV pages and without bumping kv_reset_epoch. The LLM is
+            // idle during the vision encode and release_vision_vram() (also
+            // runs if encode fails) immediately re-uploads every yielded base
+            // hot expert before any LLM token runs, so anchored KV prefixes
+            // survive new-image requests at long context.
+            if (vision_yielded_chunks != 0 || gpu.elastic->has_yielded()) {
+                std::string re;
+                if (!gpu.elastic->restore_yielded(re)) {
+                    err = "vision vram: stale borrow restore failed: " + re;
+                    return false;
                 }
-                std::string ee;
-                if (!gpu.elastic->reclaim(ee))
-                    throw std::runtime_error("vision elastic reclaim: " + ee);
-                ++elastic_epoch;  // O8: KV mapping/hot slots changed
-                elastic_log("vision-reclaim");
+                vision_yielded_chunks = 0;
+                vision_borrow_active = false;
+                flush_elastic_maps();
             }
+            ENG_CUDA_TRY(cudaStreamSynchronize(stream));
+            if (dyn_enabled) {
+                dyn_wait_decode();
+                if (dyn_stream) ENG_CUDA_TRY(cudaStreamSynchronize(dyn_stream));
+                ENG_CUDA_TRY(cudaStreamSynchronize(stream));
+            }
+            std::string yield_err;
+            {
+                int released = 0;
+                std::string ye;
+                // min_hot=0: the borrow is fully restored right after encode,
+                // so even the whole hot tail can be lent temporarily.
+                const bool ok = gpu.elastic->yield_vram_until(need, released, ye, 0);
+                vision_yielded_chunks += released;
+                if (released > 0) {
+                    flush_elastic_maps();
+                    elastic_log("vision-yield");
+                }
+                if (ok) {
+                    flush_elastic_maps();
+                    vision_borrow_active = true;
+                    err.clear();
+                    return true;
+                }
+                // Roll back the partial borrow before any last-resort reclaim.
+                if (gpu.elastic->has_yielded()) {
+                    std::string re;
+                    if (!gpu.elastic->restore_yielded(re)) {
+                        err = "vision vram: yield rollback restore failed: " + re;
+                        return false;
+                    }
+                    if (released > 0) elastic_log("vision-restore");
+                    flush_elastic_maps();
+                }
+                vision_yielded_chunks = 0;
+                yield_err = ye;
+                cudaMemGetInfo(&free_b, &total_b);
+            }
+            // 2) Absolute last resort: even yielding every lendable hot expert
+            //    could not cover the vision peak. Reclaim grown KV chunks (the
+            //    only vision path that unmaps anchored KV pages and bumps the
+            //    epoch), then borrow again if reclaim alone was not enough.
+            if (!gpu.elastic->needs_reclaim()) {
+                err = "vision vram: free " + std::to_string(free_b >> 20) + " MiB, need " +
+                      std::to_string(need >> 20) + " MiB (" + yield_err + ")";
+                return false;
+            }
+            ENG_CUDA_TRY(cudaStreamSynchronize(stream));
+            if (dyn_enabled) {
+                dyn_wait_decode();
+                if (dyn_stream) ENG_CUDA_TRY(cudaStreamSynchronize(dyn_stream));
+                ENG_CUDA_TRY(cudaStreamSynchronize(stream));
+            }
+            std::string ee;
+            if (!gpu.elastic->reclaim(ee))
+                throw std::runtime_error("vision elastic reclaim: " + ee);
+            ++kv_reset_epoch;  // KV mapping reclaimed (prefix pages gone)
+            elastic_log("vision-reclaim");
             flush_elastic_maps();
-            cudaMemGetInfo(&free_b, &total_b);
-            // 2) Still short: yield lendable hot-expert tail chunks (unmap +
-            //    cuMemRelease -> physical VRAM back to the driver) until free
-            //    VRAM covers the vision peak + 64 MiB headroom.
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+                err = "vision vram: cudaMemGetInfo failed after reclaim";
+                return false;
+            }
             if (uint64_t(free_b) < need) {
                 if (dyn_enabled) dyn_wait_decode();
                 int released = 0;
                 std::string ye;
-                const bool ok = gpu.elastic->yield_vram_until(need, released, ye);
+                const bool ok = gpu.elastic->yield_vram_until(need, released, ye, 0);
                 vision_yielded_chunks += released;
                 if (released > 0) elastic_log("vision-yield");
                 if (!ok) {
-                    if (vision_yielded_chunks > 0) {
+                    if (gpu.elastic->has_yielded()) {
                         std::string re;
                         if (!gpu.elastic->restore_yielded(re))
                             ye += "; rollback restore failed: " + re;
-                        vision_yielded_chunks = 0;
-                        elastic_log("vision-restore");
+                        if (released > 0) elastic_log("vision-restore");
                     }
+                    vision_yielded_chunks = 0;
                     flush_elastic_maps();
                     err = "vision vram: free " + std::to_string(free_b >> 20) + " MiB, need " +
                           std::to_string(need >> 20) + " MiB (" + ye + ")";
@@ -3240,7 +3538,7 @@ struct CitrusEngine::Impl {
 
     bool release_vision_vram_impl(std::string& err) {
         try {
-            if (gpu.elastic && vision_yielded_chunks > 0) {
+            if (gpu.elastic && (vision_yielded_chunks > 0 || gpu.elastic->has_yielded())) {
                 ENG_CUDA_TRY(cudaStreamSynchronize(stream));
                 std::string re;
                 if (!gpu.elastic->restore_yielded(re)) {
@@ -3248,7 +3546,8 @@ struct CitrusEngine::Impl {
                     return false;
                 }
                 vision_yielded_chunks = 0;
-                ++elastic_epoch;  // O8: hot slots restored/changed
+                // Only the borrowed hot-expert slots are restored here; KV
+                // pages were never touched, so prefix anchors stay valid.
                 elastic_log("vision-restore");
                 flush_elastic_maps();
             }
@@ -3296,7 +3595,13 @@ struct CitrusEngine::Impl {
         cold_engine_arm(cold);
         cold_armed = true;
         elastic_lazy_cold = false;
-        ++elastic_epoch;  // O8: cold-ready transition changes prefill chunking
+        // L9/O8: the cold-ready transition does NOT invalidate existing prefix
+        // anchors. KV pages already mapped are untouched, evictions only move
+        // hot expert copies to the host cold pool, and every anchor captured
+        // before the transition sits on the 2048-token grid (a multiple of the
+        // 1024 cold chunk size), so restore remains exact. Keeping
+        // kv_reset_epoch unchanged preserves anchors captured earlier in a
+        // long prefill that lazily crossed the eviction ceiling.
         if (opts.cuda_graph && info.cuda_graph_enabled) {
             // Preserve in-flight prefill tap capture flags across recapture.
             const bool s_taps = cap_taps, s_active = cap_active;
@@ -3339,7 +3644,7 @@ struct CitrusEngine::Impl {
         const int needed = int(needed_in);
         if (!gpu.elastic->needs_mapping(needed)) return true;
         // Drain prior GPU work before unmapping / re-mapping device VA.
-        ENG_CUDA_TRY(cudaStreamSynchronize(stream));
+        stream_sync_sleep(stream);
         if (rollback_stream) ENG_CUDA_TRY(cudaStreamSynchronize(rollback_stream));
         if (dyn_enabled) {
             dyn_wait_decode();
@@ -3348,6 +3653,20 @@ struct CitrusEngine::Impl {
         }
         const int prev_tokens = gpu.elastic->mapped_tokens();
         const uint64_t prev_evicted = gpu.elastic->stats().evicted_slots;
+        // Phase 13I/L4 full-T pool-score cache is transient scratch: if it
+        // would force hot-expert eviction to back fresh KV chunks, release it
+        // FIRST so growth does not steal the elastic headroom reserve (and so
+        // releasing it can avoid an unnecessary lazy-cold activation).
+        {
+            const int miss = gpu.elastic->chunks_to_map(needed);
+            if (miss > 0) {
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) == cudaSuccess &&
+                    uint64_t(fb) < gpu.elastic->headroom_bytes() +
+                                       uint64_t(miss) * kElasticKvChunkBytes)
+                    qsa_prefill_cache_release();
+            }
+        }
         // GGUF cold==0 -> cold>0: activate the FP16 cold engine + recapture
         // cold-capable graphs only when this growth step will need evictions.
         if (elastic_lazy_cold) {
@@ -3361,19 +3680,6 @@ struct CitrusEngine::Impl {
                 }
             }
         }
-        // Phase 13I full-T pool-score cache is transient scratch: if it would
-        // force hot-expert eviction to back fresh KV chunks, release it first
-        // so growth does not steal the elastic headroom reserve.
-        {
-            const int miss = gpu.elastic->chunks_to_map(needed);
-            if (miss > 0) {
-                size_t fb = 0, tb = 0;
-                if (cudaMemGetInfo(&fb, &tb) == cudaSuccess &&
-                    uint64_t(fb) < gpu.elastic->headroom_bytes() +
-                                       uint64_t(miss) * kElasticKvChunkBytes)
-                    qsa_prefill_cache_release();
-            }
-        }
         if (!gpu.elastic->ensure_tokens(needed, err)) {
             if (elastic_lazy_cold) {
                 if (!activate_lazy_cold(err)) return false;
@@ -3385,9 +3691,12 @@ struct CitrusEngine::Impl {
         flush_elastic_maps();
         const int now_tokens = gpu.elastic->mapped_tokens();
         const bool evicted_now = gpu.elastic->stats().evicted_slots != prev_evicted;
-        // Fresh-chunk KV growth only maps new high pages; prefix KV pages stay
-        // intact, so the O8 epoch is bumped only on eviction (handled in
-        // elastic_on_evict) / reclaim / lazy-cold activation above.
+        // Fresh-chunk KV growth only maps new high pages, lazy-cold activation
+        // only prepares the host cold engine/graphs (chunk grid 1024 keeps
+        // 2048-grid anchors aligned), and hot-expert evictions only move an
+        // expert to the host cold pool (elastic_on_evict); none of these touch
+        // prefix KV pages or bump kv_reset_epoch. Only KV reclaim
+        // (reset_sequence / last-resort vision-reclaim) and KV zeroing bump it.
         const bool reached_full = (now_tokens == plan.ctx_tokens);
         const bool milestone = (now_tokens >= elastic_last_log_tokens + 32768) ||
                                (reached_full && elastic_last_log_tokens < now_tokens);
@@ -3399,21 +3708,105 @@ struct CitrusEngine::Impl {
         return true;
     }
 
+    // P0/L9 anchor-safe pre-map: pre-map elastic KV for the prompt (+ 2048
+    // headroom when it fits) BEFORE the first prefill chunk runs, but stop at
+    // the fresh-chunk no-eviction ceiling that also preserves the elastic
+    // headroom and the QSA prefill pool-score cache budget (128 MiB + 66 MiB
+    // alloc slack). Upfront 256K mapping previously forced hundreds of hot
+    // experts to be evicted and FP16-packed before token 0 (+17 s TTFT, higher
+    // cold-route CPU load). Tail chunks now grow lazily without touching
+    // existing KV pages or invalidating anchors (kv_reset_epoch unchanged).
+    bool pre_map_kv_for_prefill(int prompt_tokens, std::string& err) {
+        if (!elastic_active || !gpu.elastic) {
+            err.clear();
+            return true;
+        }
+        if (prompt_tokens <= 0) {
+            err.clear();
+            return true;
+        }
+        int want = prompt_tokens;
+        const int64_t head = int64_t(prompt_tokens) + 2048;
+        if (head >= plan.ctx_tokens) {
+            want = plan.ctx_tokens;
+        } else {
+            want = int(head);
+        }
+        if (want < prompt_tokens) want = prompt_tokens;
+        {
+            size_t fb = 0, tb = 0;
+            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                // The QSA prefill pool-score cache is allocated opportunistically
+                // (with its own free-VRAM margin check) and never allowed to
+                // starve KV growth, so the no-eviction ceiling only reserves the
+                // allocator's own headroom. When the prompt itself fits without
+                // evictions, cap pre_map at the ceiling so no hot expert is
+                // evicted for speculative +2048 headroom; when the prompt does
+                // not fit, map the full want upfront (evictions are unavoidable
+                // and doing them once here avoids per-chunk growth stalls).
+                const uint64_t reserve = gpu.elastic->headroom_bytes();
+                const int ceil_tok =
+                    gpu.elastic->fresh_token_ceiling(int64_t(fb), reserve, want);
+                if (ceil_tok >= prompt_tokens) {
+                    if (ceil_tok < want) want = ceil_tok;
+                } else {
+                    // Prompt itself cannot fit without evictions: activate the
+                    // lazy cold engine + graph recapture NOW while VRAM is
+                    // still free (graph recapture OOMed after growing KV), then
+                    // map only the fresh (non-evicting) ceiling upfront and let
+                    // tail chunks grow lazily. That spreads hot-expert
+                    // eviction/FP16-pack across chunks instead of a synchronous
+                    // multi-hundred-slot burst before token 0 (which spiked CPU
+                    // temperature and TTFT at 256K).
+                    if (elastic_lazy_cold) {
+                        std::string ce;
+                        if (!activate_lazy_cold(ce)) {
+                            err = ce;
+                            return false;
+                        }
+                    }
+                    want = ceil_tok > 0 ? ceil_tok : 0;
+                }
+            }
+        }
+        if (want > 0 && !ensure_elastic_kv(want, err)) {
+            if (want != prompt_tokens) {
+                std::string e2;
+                if (ensure_elastic_kv(prompt_tokens, e2)) {
+                    err.clear();
+                    return true;
+                }
+            }
+            return false;
+        }
+        err.clear();
+        return true;
+    }
+
     // Host-side per-batch preparation: embed decode + n-gram hash/gather.
 
     // Phase 8E O2 + O7 combined: ensure elastic KV backing for a prefill slice
-    // and cap the chunk to <=1024 once a cold engine is active (the mapped
-    // FP16/INT8 cold doorbell + cold-engine token scratch cap at 1024 tokens;
-    // while all experts stay hot, the full chunk e.g. M=2048 is used).
-    bool elastic_prefill_clamp(int off, int& T, std::string& err) {
+    // and cap the chunk to <=kColdMaxTokens (2048) once a cold engine is
+    // active (the mapped FP16/INT8 cold doorbell + cold-engine token scratch
+    // cover 2048 tokens / 16384 routes).
+    bool elastic_prefill_clamp(int off, int& T, int tail_extra, std::string& err) {
         if (!elastic_active || !gpu.elastic) {
-            if (cold_ready() && T > 1024) T = 1024;
+            if (cold_ready() && T > kColdMaxTokens) T = kColdMaxTokens;
             return true;
         }
         int need_T = T;
-        if (cold_ready() && need_T > 1024) need_T = 1024;
-        if (!ensure_elastic_kv(int64_t(off) + int64_t(need_T), err)) return false;
-        if (cold_ready() && T > 1024) T = 1024;
+        if (cold_ready() && need_T > kColdMaxTokens) need_T = kColdMaxTokens;
+        int64_t need = int64_t(off) + int64_t(need_T);
+        // W7B: on the final prefill chunk also ensure the KV capacity for the
+        // whole decode window so no hot-expert eviction/cold-pack stalls occur
+        // inside the decode loop (the needed mapping is identical, just done
+        // before decode starts).
+        if (tail_extra > 0) {
+            need += int64_t(tail_extra);
+            if (need > int64_t(plan.ctx_tokens)) need = plan.ctx_tokens;
+        }
+        if (!ensure_elastic_kv(need, err)) return false;
+        if (cold_ready() && T > kColdMaxTokens) T = kColdMaxTokens;
         return true;
     }
 
@@ -3510,6 +3903,11 @@ struct CitrusEngine::Impl {
                                                            : kColdModeInt8VnniSplit;
             if (gpu.is_gguf)
                 cold_mode = cold_ready() ? kColdModeFp16 : kColdModeInt8VnniSplit;
+            // Wave 7B: the FP16 x_host transfer is applied to the prefill
+            // INT8 cold modes only (kColdModeInt8Vnni). Decode cold jobs use
+            // the split-subtask path where x_host PCIe traffic is tiny
+            // (~0.2 ms/round) and the FP32 path preserves the locked decode
+            // acceptance trajectory.
             // No cold experts resident => skip cold doorbell launch/wait.
             ColdDoorbell* cold_db = cold_ready() ? cold_engine_doorbell_dev(cold) : nullptr;
             const float* cold_partial =
@@ -3524,7 +3922,7 @@ struct CitrusEngine::Impl {
             gpu_moe_build_schedule_router_launch(
                 moe_ctx, rss.router_gate_out, 257, hot_map, cold_map, rss.top_weights,
                 rss.route_hot_slot, rss.route_cold_slot, rss.top_ids, route_ids_out, d_mixed,
-                T, il, LG.cold_base, cold_db, cold_mode, stream);
+                T, il, LG.cold_base, cold_db, cold_mode, stream, d_partial_fp16);
             const GpuMoeColdView cv = gpu_moe_cold_view(moe_ctx);
             // P7C-5A cold==0 path: fold the 8-route combine + shared-expert
             // add into the shared Q8 down epilogue (no moe.combine_add node).
@@ -3557,7 +3955,7 @@ struct CitrusEngine::Impl {
                 gpu_moe_combine_add_wait_launch(
                     gpu_moe_partial_dev(moe_ctx), cold_partial,
                     gpu_moe_host_mask_dev(moe_ctx), rss.sh_gated, cold_db, cv.n_cold, cold_mode,
-                    T, d_block, stream);
+                    T, d_block, stream, 0, d_partial_fp16);
             }
             if (prof_this) prof_end();
             return true;
@@ -3606,6 +4004,17 @@ struct CitrusEngine::Impl {
         };
         try {
             ENG_CUDA_TRY(cudaStreamSynchronize(stream));
+            // Graphs are always captured with the exact text decode instantiation
+            // (M-RoPE=false, per-request scalar offset read from device memory at
+            // replay), even when a lazy-cold recapture fires during a multimodal
+            // prefill with qctx.mrope_pos3 active.
+            const int32_t* saved_mrope_pos3 = qctx.mrope_pos3;
+            qctx.mrope_pos3 = nullptr;
+            struct MropeCaptureGuard {
+                const int32_t** slot;
+                const int32_t* saved;
+                ~MropeCaptureGuard() { *slot = saved; }
+            } mrope_guard{&qctx.mrope_pos3, saved_mrope_pos3};
             if (use_mtp) {
                 clear_spec_flags();
                 auto cap_mtp = [&](cudaGraphExec_t& out, int TT, int qsa_mode) {
@@ -4129,12 +4538,51 @@ struct CitrusEngine::Impl {
     }
 
     void apply_static_evict_costs() {
-        if (cold_per_layer != 0 || !tree_pipeline || !opts.spec_adaptive) return;
-        const double scale = evict_gpu_bandwidth_scale();
-        evict_params.c_verify[4] = kEvictCold0CVerify4Lo * scale;
-        evict_params.c_verify[8] = kEvictCold0CVerify8Lo * scale;
-        evict_params.c_verify_hi[4] = kEvictCold0CVerify4Hi * scale;
-        evict_params.c_verify_hi[8] = kEvictCold0CVerify8Hi * scale;
+        if (!tree_pipeline) return;
+        if (opts.spec_adaptive) {
+            const double scale = evict_gpu_bandwidth_scale();
+            if (cold_per_layer == 0) {
+                evict_params.c_verify[4] = kEvictCold0CVerify4Lo * scale;
+                evict_params.c_verify[8] = kEvictCold0CVerify8Lo * scale;
+                evict_params.c_verify_hi[4] = kEvictCold0CVerify4Hi * scale;
+                evict_params.c_verify_hi[8] = kEvictCold0CVerify8Hi * scale;
+                // W5A A/B: forcing fixed T8 at 64K (long_t8_min_ctx=48K)
+                // regressed 64K decode 154.7->125.3 tok/s vs the ADAPTIVE
+                // EVICT mix (52 T4 + 2 T8 rounds measured 145+ tok/s), so the
+                // 96K forced-T8 window is retained.
+            } else {
+                // W5A EXL3 calibrated hi-indexer verify costs (measured ms/
+                // round: T4 17.5-19.2, T8 22.8-26.6; ratio ~1.35 vs locked
+                // defaults 1.254) so the EVICT cost model reflects cold-route
+                // verify cost. Exact greedy verify; no numeric output change.
+                evict_params.c_verify_hi[4] = 18.3 * scale;
+                evict_params.c_verify_hi[8] = 24.6 * scale;
+            }
+        }
+        // Calibration/AB knobs (env-gated, defaults unchanged).
+        auto getd = [](const char* name, double& v, double lo) {
+            const char* e = std::getenv(name);
+            if (!e || !e[0]) return;
+            char* end = nullptr;
+            const double x = std::strtod(e, &end);
+            if (end != e && x >= lo) v = x;
+        };
+        auto geti = [](const char* name, int& v, int lo, int hi) {
+            const char* e = std::getenv(name);
+            if (!e || !e[0]) return;
+            char* end = nullptr;
+            const long x = std::strtol(e, &end, 10);
+            if (end != e && x >= lo && x <= hi) v = int(x);
+        };
+        getd("Q4_EVICT_ALPHA", evict_params.alpha, 0.0);
+        getd("Q4_EVICT_BETA", evict_params.beta, 0.0);
+        getd("Q4_EVICT_CDRAFT", evict_params.c_draft, 0.0);
+        getd("Q4_EVICT_CV4", evict_params.c_verify[4], 0.0);
+        getd("Q4_EVICT_CV8", evict_params.c_verify[8], 0.0);
+        getd("Q4_EVICT_CV4_HI", evict_params.c_verify_hi[4], 0.0);
+        getd("Q4_EVICT_CV8_HI", evict_params.c_verify_hi[8], 0.0);
+        getd("Q4_EVICT_CONF", evict_params.conf_gate, 0.0);
+        geti("Q4_EVICT_BRANCH", evict_params.max_branch_points, 0, 4);
     }
 
     // Phase 7C-5B TIER 1A-2 diagnostic dump: writes the captured kept_cells
@@ -4216,7 +4664,7 @@ struct CitrusEngine::Impl {
             std::string ee;
             if (!gpu.elastic->reclaim(ee))
                 throw std::runtime_error("elastic reclaim: " + ee);
-            ++elastic_epoch;  // O8: KV mapping/hot slots changed
+            ++kv_reset_epoch;  // O8: KV mapping reclaimed (prefix pages gone)
             elastic_log("reclaim");
         }
         if (dyn_enabled) {
@@ -4229,7 +4677,7 @@ struct CitrusEngine::Impl {
             std::string ee;
             if (!gpu.elastic->zero_mapped_pools(stream, ee))
                 throw std::runtime_error("elastic reset zero: " + ee);
-            ++elastic_epoch;  // O8: KV pools zeroed
+            ++kv_reset_epoch;  // O8: KV pools zeroed
         } else {
             // The per-layer KV/index pools occupy kv_arena[0, page_table). The
             // identity page tables live at the arena tail (allocated after the
@@ -4295,6 +4743,9 @@ struct CitrusEngine::Impl {
                 ENG_CUDA_TRY(cudaMemsetAsync(d_ple_nvec_save, 0,
                                              size_t(16) * 8192 * sizeof(float), stream));
         }
+        set_rope_pos_offset(0);
+        restored_mrope_text_pos = -1;
+        restored_mrope_pos_delta = 0;
         cur_pos = 0;
     }
 
@@ -4368,12 +4819,13 @@ struct CitrusEngine::Impl {
     }
 
     // Effective cold-prefill chunk grid for O8 anchors. elastic_prefill_clamp()
-    // caps runtime prefill chunks at 1024 once the cold engine is active, so an
-    // anchor is bit-exact only on multiples of min(prefill_chunk, 1024).
+    // caps runtime prefill chunks at kColdMaxTokens once the cold engine is
+    // active, so an anchor is bit-exact only on multiples of
+    // min(prefill_chunk, kColdMaxTokens).
     int prefix_anchor_alignment_impl() const {
         if (!initialized) return 0;
         int c = opts.prefill_chunk > 0 ? opts.prefill_chunk : 1;
-        if (cold_ready() && c > 1024) c = 1024;
+        if (cold_ready() && c > kColdMaxTokens) c = kColdMaxTokens;
         return c;
     }
 
@@ -4429,11 +4881,15 @@ struct CitrusEngine::Impl {
                 err = "snapshot: elastic KV backing behind prefix position";
                 return false;
             }
-            // Make all prior forward work consistent before D2H capture.
+            // L2: one batched async D2H capture on `stream`. All prior forward
+            // work is stream-ordered ahead of the copies, so no pre-drain
+            // cudaStreamSynchronize(stream) is needed; only cross-stream state
+            // (rollback side work / dynamic decode) is synchronized before the
+            // snapshot is issued. The single sync at the end waits for all
+            // copies to land in the pinned host anchor.
             if (dyn_enabled) dyn_wait_decode();
             if (rollback_stream) ENG_CUDA_TRY(cudaStreamSynchronize(rollback_stream));
             rb_side_pending = false;
-            ENG_CUDA_TRY(cudaStreamSynchronize(stream));
 
             PrefixSnapHeader h{};
             h.magic = kPrefixSnapMagic;
@@ -4463,7 +4919,19 @@ struct CitrusEngine::Impl {
             h.off_draft_k = L.off_draft_k;
             h.off_draft_v = L.off_draft_v;
             h.bytes_draft_kv = L.draft_kv_bytes;
-            h.elastic_epoch = elastic_epoch;
+            h.kv_reset_epoch = kv_reset_epoch;
+            h.mrope_text_pos = int32_t(prefix_tokens);
+            h.mrope_pos_delta = 0;
+            if (mm_cur != nullptr) {
+                const int Pmm = int(mm_cur->token_pos3.size() / 3);
+                const int Lmm = int(prefix_tokens);
+                if (Lmm >= 0 && Lmm <= Pmm) {
+                    h.mrope_text_pos =
+                        (Lmm < Pmm) ? mm_cur->token_pos3[size_t(3) * size_t(Lmm)]
+                                    : mm_cur->next_text_pos;
+                    h.mrope_pos_delta = mm_cur->next_text_pos - Pmm;
+                }
+            }
 
             uint8_t* dp = static_cast<uint8_t*>(host_dst);
             std::memcpy(dp, &h, sizeof(h));
@@ -4571,11 +5039,12 @@ struct CitrusEngine::Impl {
                     return false;
                 }
             }
-            // O2 + O8: reject anchors captured before an elastic KV shrink/
-            // reclaim/zero, hot-expert eviction, or lazy-cold transition (their
-            // KV pages / hot-expert composition no longer match a cold prefill).
-            if (h.elastic_epoch != elastic_epoch) {
-                err = "restore: elastic KV/eviction state changed since snapshot";
+            // O2 + O8: reject anchors captured before an elastic KV reclaim/zero
+            // (the KV pages they depend on were unmapped/zeroed). Fresh-chunk
+            // growth, hot-expert evictions, and lazy-cold activation do not
+            // invalidate anchors (kv_reset_epoch unchanged).
+            if (h.kv_reset_epoch != kv_reset_epoch) {
+                err = "restore: KV reset/reclaim state changed since snapshot";
                 return false;
             }
             if (elastic_active && gpu.elastic &&
@@ -4645,6 +5114,11 @@ struct CitrusEngine::Impl {
             pc.pending_T = 0;
             pc.pending_pos = -1;
             cur_pos = h.cur_pos;
+            // Restore multimodal M-RoPE boundary state carried by the anchor.
+            mm_cur = nullptr;
+            qctx.mrope_pos3 = nullptr;
+            restored_mrope_text_pos = h.mrope_text_pos;
+            restored_mrope_pos_delta = h.mrope_pos_delta;
             suffix.reset();
             suffix_upto = int(prefix_tokens);
             suffix_rounds_used = 0;
@@ -4658,6 +5132,9 @@ struct CitrusEngine::Impl {
             p_pos[0] = int32_t(prefix_tokens);
             ENG_CUDA_TRY(cudaMemcpyAsync(qctx.pos_dev, p_pos, sizeof(int32_t),
                                          cudaMemcpyHostToDevice, stream));
+            if (qctx.rope_pos_off)
+                set_rope_off_kernel<<<1, 1, 0, stream>>>(qctx.rope_pos_off,
+                                                         h.mrope_pos_delta);
             gpu_moe_zero_decode_sentinels(moe_ctx, stream);
             ENG_CUDA_TRY(cudaStreamSynchronize(stream));
             ENG_CUDA_TRY(cudaGetLastError());
@@ -5362,6 +5839,10 @@ struct CitrusEngine::Impl {
             cudaStreamDestroy(stream);
             stream = nullptr;
         }
+        if (d_partial_fp16) {
+            cudaFree(d_partial_fp16);
+            d_partial_fp16 = nullptr;
+        }
         if (initialized) {
             free_qwen4_gpu(gpu);
             initialized = false;
@@ -5487,12 +5968,148 @@ bool CitrusEngine::init(const EngineOptions& opts, std::string& err) {
         const auto ts0 = Clock::now();
         if (!load_qwen4_schema(opts.model_dir, M.model, err)) return false;
         M.info.schema_s = secs_since(ts0);
-        // Phase 8D safety: keep EXL3 (cold experts present) at the validated
-        // M<=1024 large-M path (the 8192-entry mapped cold doorbell caps the
-        // per-chunk cold route count); GGUF models have zero cold experts and
-        // run the full M=2048 path.
-        if (M.model.format != ModelFormat::GGUF && M.pf_max_M > 1024) {
-            M.opts.prefill_chunk = 1024;
+
+        // L1: GGUF PLE n-gram mmap page advice + optional background startup
+        // prefault. The Q8_0 n-gram table is a 21.76 GiB uniformly random
+        // 136 B-row region; file-backed MADV_HUGEPAGE turns cold faults into
+        // multi-MiB readahead, so clear it and use MADV_RANDOM. "read"
+        // additionally streams the file range into the OS page cache on
+        // background threads while the rest of engine init runs (joined before
+        // init returns / /health). Mathematically a pure cache warm-up.
+        struct PlePrefetchOutcome {
+            bool started = false;
+            bool ok = false;
+            bool skipped = false;
+            size_t bytes = 0;
+            size_t resident_bytes = 0;
+            double resident_frac = 0.0;
+            double ms = 0.0;
+            int threads = 0;
+            std::string mode;
+            std::string err;
+            bool mlock_tried = false;
+            bool mlock_ok = false;
+            size_t mlock_bytes = 0;
+            std::string mlock_err;
+        } ple_pref;
+        struct PleJoinGuard {
+            std::thread t;
+            ~PleJoinGuard() {
+                if (t.joinable()) t.join();
+            }
+        } ple_join;
+        if (M.model.format == ModelFormat::GGUF && M.model.ngram.q8_rows != nullptr) {
+            std::string ple_mode = opts.ple_ngram_prefetch;
+            if (ple_mode.empty()) {
+                const char* pe = std::getenv("Q4_PLE_PREFETCH");
+                ple_mode = (pe && *pe) ? pe : "random";
+            }
+            ple_pref.mode = ple_mode;
+            static constexpr const char* kNgName = "per_layer_token_embd.weight";
+            if (ple_mode == "random" || ple_mode == "read" || ple_mode == "prefetch") {
+                if (!M.model.gguf.file.advise_tensor_mapping(
+                        kNgName, GgufFile::GgufMmapAdvice::Random)) {
+                    std::fprintf(stderr, "[ple-prefetch] warn: MADV_RANDOM advise failed\n");
+                    std::fflush(stderr);
+                }
+            } else if (ple_mode == "willneed") {
+                if (!M.model.gguf.file.advise_tensor_mapping(
+                        kNgName, GgufFile::GgufMmapAdvice::WillNeed)) {
+                    std::fprintf(stderr, "[ple-prefetch] warn: MADV_WILLNEED advise failed\n");
+                    std::fflush(stderr);
+                }
+            }
+            if (ple_mode == "read" || ple_mode == "prefetch") {
+                int threads = 8;
+                if (const char* te = std::getenv("Q4_PLE_PREFETCH_THREADS")) {
+                    const int v = std::atoi(te);
+                    if (v > 0) threads = std::min(v, 16);
+                }
+                ple_pref.started = true;
+                ple_pref.threads = threads;
+                ple_join.t = std::thread([&ple_pref, &M, threads]() {
+                    const auto t0 = Clock::now();
+                    GgufFile::GgufPrefetchResult res = M.model.gguf.file.prefetch_tensor_pages(
+                        kNgName, threads, size_t(8) << 20, true);
+                    ple_pref.ok = res.ok;
+                    ple_pref.skipped = res.skipped_resident;
+                    ple_pref.bytes = res.bytes;
+                    ple_pref.resident_bytes = res.resident_bytes;
+                    ple_pref.resident_frac = res.resident_frac;
+                    ple_pref.err = res.err;
+                    ple_pref.ms = secs_since(t0) * 1000.0;
+                });
+            }
+        } else if (M.model.format == ModelFormat::EXL3 && M.model.ngram_file &&
+                   !M.model.ngram.shard_rows.empty()) {
+            // W5A: EXL3 PLE n-gram shards live in ngram_embedding.safetensors
+            // (128 x ~155 MiB). Apply the same MADV_RANDOM + background warm
+            // read as GGUF so random n-gram rows never pay per-request cold
+            // page faults (the 4K fixed overhead).
+            std::string ple_mode = opts.ple_ngram_prefetch;
+            if (ple_mode.empty()) {
+                const char* pe = std::getenv("Q4_PLE_PREFETCH");
+                ple_mode = (pe && *pe) ? pe : "random";
+            }
+            ple_pref.mode = ple_mode;
+            if (ple_mode == "random" || ple_mode == "read" || ple_mode == "prefetch") {
+                if (!advise_qwen4_ngram_mapping(M.model, false)) {
+                    std::fprintf(stderr, "[ple-prefetch] warn: MADV_RANDOM advise failed\n");
+                    std::fflush(stderr);
+                }
+            } else if (ple_mode == "willneed") {
+                if (!advise_qwen4_ngram_mapping(M.model, true)) {
+                    std::fprintf(stderr, "[ple-prefetch] warn: MADV_WILLNEED advise failed\n");
+                    std::fflush(stderr);
+                }
+            }
+            const char* mle = std::getenv("Q4_PLE_MLOCK");
+            const bool use_mlock = !(mle && std::string(mle) == "0");
+            if (ple_mode == "read" || ple_mode == "prefetch" || use_mlock) {
+                int threads = 8;
+                if (const char* te = std::getenv("Q4_PLE_PREFETCH_THREADS")) {
+                    const int v = std::atoi(te);
+                    if (v > 0) threads = std::min(v, 16);
+                }
+                const bool do_read = (ple_mode == "read" || ple_mode == "prefetch");
+                ple_pref.started = true;
+                ple_pref.threads = threads;
+                ple_pref.mlock_tried = use_mlock;
+                ple_join.t = std::thread([&ple_pref, &M, threads, do_read, use_mlock]() {
+                    const auto t0 = Clock::now();
+                    if (do_read) {
+                        NgramPrefetchResult res =
+                            prefetch_qwen4_ngram(M.model, threads, size_t(8) << 20, true);
+                        ple_pref.ok = res.ok;
+                        ple_pref.skipped = res.skipped;
+                        ple_pref.bytes = res.bytes;
+                        ple_pref.resident_bytes = res.resident_bytes;
+                        ple_pref.resident_frac = res.resident_frac;
+                        ple_pref.err = res.err;
+                        ple_pref.ms = secs_since(t0) * 1000.0;
+                    }
+                    if (use_mlock) {
+                        size_t lb = 0;
+                        std::string le;
+                        ple_pref.mlock_ok =
+                            lock_qwen4_ngram_mapping(M.model, lb, le);
+                        ple_pref.mlock_bytes = lb;
+                        ple_pref.mlock_err = le;
+                        if (!ple_pref.ok) {
+                            ple_pref.bytes = lb;
+                            ple_pref.ms = secs_since(t0) * 1000.0;
+                        }
+                    }
+                });
+            }
+        } else {
+            ple_pref.mode = "skip";
+        }
+        // Wave 4A: the mapped cold doorbell holds 16384 routes / 2048 tokens,
+        // so EXL3 (cold experts present) runs the full M<=2048 large-M path
+        // like GGUF. Only a chunk beyond the doorbell capacity would clamp.
+        if (M.pf_max_M > kColdMaxTokens) {
+            M.opts.prefill_chunk = kColdMaxTokens;
             M.pf_max_M = ((M.opts.prefill_chunk + 7) / 8) * 8;
             rows = size_t(M.pf_max_M);
             pm_sub = int(std::min<size_t>(rows, 512));
@@ -5628,20 +6245,27 @@ bool CitrusEngine::init(const EngineOptions& opts, std::string& err) {
         M.info.kv_pages_per_layer = M.pages_per_layer;
         M.info.total_tensors = int(M.model.total_tensors);
         // Safety: the mapped CPU cold-expert doorbell caps per-chunk cold
-        // routes at M<=1024. GGUF normally keeps all 256 experts hot
-        // (cold_per_layer == 0, full M=2048), but very large contexts (e.g.
-        // 256K) lower hot_cap below 256 and introduce cold experts; clamp the
-        // chunk like the EXL3 path so `--max-seq-len 262144 --chunk 2048`
-        // cannot overflow the doorbell.
-        if (M.cold_per_layer > 0 && M.pf_max_M > 1024) {
-            M.opts.prefill_chunk = 1024;
-            M.pf_max_M = 1024;
+        // routes at M<=2048 (16384 entries). GGUF normally keeps all 256
+        // experts hot (cold_per_layer == 0, full M=2048); very large contexts
+        // (e.g. 256K) lower hot_cap and introduce cold experts, which now run
+        // the full M=2048 path within the expanded doorbell capacity.
+        if (M.cold_per_layer > 0 && M.pf_max_M > kColdMaxTokens) {
+            M.opts.prefill_chunk = kColdMaxTokens;
+            M.pf_max_M = kColdMaxTokens;
             rows = size_t(M.pf_max_M);
             pm_sub = int(std::min<size_t>(rows, 512));
         }
         M.info.free_before = M.info.load.mem_free_before;
         M.info.free_after_load = M.info.load.mem_free_after;
         M.info.total_vram = M.info.load.mem_total;
+        // GGUF Q3_K loads with >1 GiB free: use 1024-token dense slices;
+        // elastic EXL3 (572 MiB free) keeps 512-token slices to preserve KV
+        // headroom / hot-expert residency.
+        M.pf_slice = (M.model.format == ModelFormat::GGUF &&
+                      M.info.free_after_load >= (900ull << 20))
+                         ? 1024
+                         : 512;
+        pm_sub = int(std::min<size_t>(rows, size_t(M.pf_slice)));
         M.info.dense_arena = M.plan.dense_total_bytes;
         M.info.lm_arena = M.plan.lm_head_bytes;
         M.info.kv_arena = M.plan.kv_cache_bytes;
@@ -5819,6 +6443,9 @@ bool CitrusEngine::init(const EngineOptions& opts, std::string& err) {
         M.elastic_bind_callbacks();
 
         // Device scratch buffers (resized to the prefill chunk when chunk > 16).
+        ENG_CUDA_TRY(cudaMalloc(&M.d_partial_fp16, sizeof(int)));
+        ENG_CUDA_TRY(cudaMemset(M.d_partial_fp16, 0, sizeof(int)));
+        M.partial_fp16_host = 0;
         ENG_CUDA_TRY(cudaMalloc(&M.d_res, rows * 8192 * sizeof(float)));
         ENG_CUDA_TRY(cudaMalloc(&M.d_mixed, rows * 2048 * sizeof(float)));
         if (M.pf_max_M <= 0)
@@ -6059,6 +6686,42 @@ bool CitrusEngine::init(const EngineOptions& opts, std::string& err) {
         }
         if (const char* pd = std::getenv("Q4_L2_PERSIST_DEBUG"))
             M.l2p_dbg = (pd[0] == '1');
+        if (const char* e = std::getenv("Q4_SUFFIX_LONG_MIN")) {
+            const int v = std::atoi(e);
+            if (v > 0) M.suffix_long_min = v;
+        }
+        if (const char* e = std::getenv("Q4_SUFFIX_LONG_USE")) {
+            const int v = std::atoi(e);
+            if (v == 0 || v == 1) M.suffix_long_use = v;
+        }
+        if (const char* e = std::getenv("Q4_LONG_T8_CTX")) {
+            const int v = std::atoi(e);
+            if (v >= 0) M.long_t8_min_ctx = v;
+        }
+        if (const char* e = std::getenv("Q4_LONG_T8_ACC")) {
+            char* end = nullptr;
+            const double v = std::strtod(e, &end);
+            if (end != e && v >= 0.0) M.long_t8_acc_thresh = v;
+        }
+        if (const char* e = std::getenv("Q4_LONG_T8_WARMUP")) {
+            const int v = std::atoi(e);
+            if (v >= 0) M.long_t8_warmup = v;
+        }
+        if (const char* e = std::getenv("Q4_LONG_T8_MAX_CTX")) {
+            const int v = std::atoi(e);
+            if (v >= 0) M.long_t8_max_ctx = v;
+        }
+        if (const char* e = std::getenv("Q4_T8_MARGIN")) {
+            const double v = std::atof(e);
+            if (v >= 1.0) {
+                M.t8_margin = v;
+                M.t8_margin_explicit = true;
+            }
+        }
+        if (const char* e = std::getenv("Q4_T8_MARGIN_MIN_CTX")) {
+            const int v = std::atoi(e);
+            if (v >= 0) M.t8_margin_min_ctx = v;
+        }
         if (opts.cuda_graph) {
             const auto tg0 = Clock::now();
             std::string gerr;
@@ -6110,6 +6773,25 @@ bool CitrusEngine::init(const EngineOptions& opts, std::string& err) {
                 if (line.rfind("VmRSS:", 0) == 0) M.info.rss_kb = std::atol(line.c_str() + 6);
                 else if (line.rfind("VmHWM:", 0) == 0) M.info.hwm_kb = std::atol(line.c_str() + 6);
             }
+        }
+        if (ple_join.t.joinable()) ple_join.t.join();
+        if (ple_pref.started) {
+            const double gbps = ple_pref.ms > 0.0
+                                    ? (double(ple_pref.bytes) / 1e9) / (ple_pref.ms / 1000.0)
+                                    : 0.0;
+            std::printf("[ple-prefetch] mode=%s ok=%d threads=%d bytes=%zu resident=%.3f "
+                        "skip=%d gbps=%.2f ms=%.1f%s%s",
+                        ple_pref.mode.c_str(), ple_pref.ok ? 1 : 0, ple_pref.threads,
+                        ple_pref.bytes, ple_pref.resident_frac, ple_pref.skipped ? 1 : 0,
+                        gbps, ple_pref.ms, ple_pref.err.empty() ? "" : " err=",
+                        ple_pref.err.c_str());
+            if (ple_pref.mlock_tried)
+                std::printf(" mlock=%d mlock_bytes=%zu%s%s",
+                            ple_pref.mlock_ok ? 1 : 0, ple_pref.mlock_bytes,
+                            ple_pref.mlock_err.empty() ? "" : " mlock_err=",
+                            ple_pref.mlock_err.c_str());
+            std::printf("\n");
+            std::fflush(stdout);
         }
         return true;
     } catch (const std::exception& ex) {
@@ -6168,7 +6850,15 @@ bool CitrusEngine::restore_prefix_state(const void* host_src, size_t bytes, uint
         err = "restore: engine not initialized";
         return false;
     }
-    return impl_->restore_prefix_state_impl(host_src, bytes, prefix_tokens, generation, flags, err);
+    const bool ok =
+        impl_->restore_prefix_state_impl(host_src, bytes, prefix_tokens, generation, flags, err);
+    if (!ok) {
+        std::fprintf(stderr, "[anchor] restore pos=%llu failed: %s\n",
+                     static_cast<unsigned long long>(prefix_tokens),
+                     err.empty() ? "unknown error" : err.c_str());
+        std::fflush(stderr);
+    }
+    return ok;
 }
 
 bool CitrusEngine::save_expert_freq(const std::string& path, std::string& err) const {
@@ -6195,6 +6885,7 @@ bool CitrusEngine::run_ppl(const std::vector<uint32_t>& tokens, int window, int 
                            PplResult& out, std::string& err) {
     Impl& M = *impl_;
     try {
+        M.set_rope_pos_offset(0);
         out = PplResult();
         out.window = window;
         out.stride = stride;
@@ -6291,7 +6982,7 @@ bool CitrusEngine::run_ppl(const std::vector<uint32_t>& tokens, int window, int 
             // Context prefill (no logits needed).
             for (int off = 0; off < ctx_n;) {
                 int T = std::min(chunk, ctx_n - off);
-                if (!M.elastic_prefill_clamp(off, T, err)) return false;
+                if (!M.elastic_prefill_clamp(off, T, 0, err)) return false;
                 if (!M.forward_layers(tokens.data() + base + off, T, off, false, err)) return false;
                 off += T;
             }
@@ -6302,7 +6993,7 @@ bool CitrusEngine::run_ppl(const std::vector<uint32_t>& tokens, int window, int 
             int p = ctx_n;
             while (p < window - 1) {
                 int T = std::min(chunk, window - 1 - p);
-                if (!M.elastic_prefill_clamp(p, T, err)) return false;
+                if (!M.elastic_prefill_clamp(p, T, 0, err)) return false;
                 if (!M.forward_layers(tokens.data() + base + p, T, p, false, err)) return false;
                 for (int t = 0; t < T; ++t) tg[t] = tokens[base + size_t(p + t + 1)];
                 const bool want_dbg =
@@ -6410,6 +7101,7 @@ bool CitrusEngine::run_gen(const std::vector<uint32_t>& prompt, int gen_n, int r
                            const SamplingParams& sampling) {
     Impl& M = *impl_;
     try {
+        M.set_rope_pos_offset(0);
         out = GenResult();
         if (prompt.empty()) throw std::runtime_error("gen: empty prompt");
         if (gen_n <= 0) throw std::runtime_error("gen: gen_n must be positive");
@@ -6419,6 +7111,7 @@ bool CitrusEngine::run_gen(const std::vector<uint32_t>& prompt, int gen_n, int r
         out.repeats = repeats;
         const int chunk = M.opts.prefill_chunk;
         const int P = int(prompt.size());
+        M.set_moe_partial_fp16_flag(P);
         const bool spec = M.spec_enabled;
         const bool mtp = M.use_mtp;
         M.configure_l2_persist(P + gen_n);
@@ -6438,6 +7131,7 @@ bool CitrusEngine::run_gen(const std::vector<uint32_t>& prompt, int gen_n, int r
         }
         const bool samp_greedy =
             !(sampling.temperature > 0.0) || !std::isfinite(sampling.temperature);
+        const bool ignore_eos = sampling.ignore_eos;
         SampRun samp;
         if (!samp_greedy) M.samp_begin_run(samp, sampling, prompt);
         std::vector<std::vector<uint32_t>> all_gen;
@@ -6461,9 +7155,12 @@ bool CitrusEngine::run_gen(const std::vector<uint32_t>& prompt, int gen_n, int r
             int mtp_cidx = 0;
             for (int off = 0; off < P;) {
                 int T = std::min(chunk, P - off);
-                if (!M.elastic_prefill_clamp(off, T, err)) {
-                    if (spec && !mtp) { M.cap_taps = false; M.cap_active = false; }
-                    return false;
+                {
+                    const int tail_extra = (off + T >= P && P > 16) ? (gen_n + 32) : 0;
+                    if (!M.elastic_prefill_clamp(off, T, tail_extra, err)) {
+                        if (spec && !mtp) { M.cap_taps = false; M.cap_active = false; }
+                        return false;
+                    }
                 }
                 if (spec && !mtp) {
                     M.cap_taps = true;
@@ -6630,7 +7327,7 @@ bool CitrusEngine::run_gen(const std::vector<uint32_t>& prompt, int gen_n, int r
                     cudaEventElapsedTime(&ms, a, b);
                     return double(ms);
                 };
-                bool stop = is_eos_token(tok);
+                bool stop = !ignore_eos && is_eos_token(tok);
                 while (!stop && int(gen.size()) < gen_n) {
                     const int start = pos;
                     if (int64_t(start) != M.pc.seq_len)
@@ -6714,7 +7411,7 @@ bool CitrusEngine::run_gen(const std::vector<uint32_t>& prompt, int gen_n, int r
                     int emit = produced;
                     bool eos_hit = false;
                     for (int i = 0; i < produced; ++i) {
-                        if (is_eos_token(cand[i])) {
+                        if (!ignore_eos && is_eos_token(cand[i])) {
                             emit = i + 1;
                             eos_hit = true;
                             break;
@@ -6838,7 +7535,7 @@ bool CitrusEngine::run_gen(const std::vector<uint32_t>& prompt, int gen_n, int r
                     cudaEventElapsedTime(&ms, a, b);
                     return double(ms);
                 };
-                bool stop = is_eos_token(tok);
+                bool stop = !ignore_eos && is_eos_token(tok);
                 if (M.tree_pipeline) {
                     // ---- P5B-2D Tree-DFlash2 / suffix-chain verification ----
                     // P5K-2A EVICT: with spec_adaptive=1 every round builds an
@@ -6914,10 +7611,8 @@ bool CitrusEngine::run_gen(const std::vector<uint32_t>& prompt, int gen_n, int r
                                 if (M.dyn_deferred_pending) M.dyn_launch_deferred();
                                 ENG_CUDA_TRY(cudaStreamSynchronize(M.stream));
                                 const auto tbuild0 = Clock::now();
-                                TT = build_dflash_tree_evict(M.df, anchor, dflash2::kDraft,
-                                                             TT_nom, start, M.p_topk_ids,
-                                                             M.p_topk_vals, M.p_hproj,
-                                                             M.evict_params, plan);
+                                TT = M.build_tree_plan(dflash2::kDraft, TT_nom, start, anchor,
+                                                       plan);
                                 const double build_ms = secs_since(tbuild0) * 1000.0;
                                 // Combined graph: ev_dr0..ev_sel1 covers the
                                 // entire draft forward + hidden_proj + selector
@@ -6984,12 +7679,11 @@ bool CitrusEngine::run_gen(const std::vector<uint32_t>& prompt, int gen_n, int r
                                 ENG_CUDA_TRY(cudaStreamSynchronize(M.stream));
                                 const auto tbuild0 = Clock::now();
                                 if (evict) {
-                                    TT = build_dflash_tree_evict(
-                                        M.df, anchor, Tsel, TT_nom, start, M.p_topk_ids,
-                                        M.p_topk_vals, M.p_hproj, M.evict_params, plan);
+                                    TT = M.build_tree_plan(Tsel, TT_nom, start, anchor, plan);
                                 } else {
                                     build_dflash_tree(M.df, anchor, Tsel, TT_nom, M.p_topk_ids,
-                                                      M.p_topk_vals, M.p_hproj, plan);
+                                                      M.p_topk_vals, M.p_hproj,
+                                                      M.evict_params, plan);
                                     TT = TT_nom;
                                 }
                                 const double build_ms = secs_since(tbuild0) * 1000.0;
@@ -7165,7 +7859,7 @@ bool CitrusEngine::run_gen(const std::vector<uint32_t>& prompt, int gen_n, int r
                         int emit = produced;
                         bool eos_hit = false;
                         for (int i = 0; i < produced; ++i) {
-                            if (is_eos_token(cand[i])) {
+                            if (!ignore_eos && is_eos_token(cand[i])) {
                                 emit = i + 1;
                                 eos_hit = true;
                                 break;
@@ -7429,7 +8123,7 @@ bool CitrusEngine::run_gen(const std::vector<uint32_t>& prompt, int gen_n, int r
                     int emit = produced;
                     bool eos_hit = false;
                     for (int i = 0; i < produced; ++i) {
-                        if (is_eos_token(cand[i])) {
+                        if (!ignore_eos && is_eos_token(cand[i])) {
                             emit = i + 1;
                             eos_hit = true;
                             break;
@@ -7531,7 +8225,7 @@ bool CitrusEngine::run_gen(const std::vector<uint32_t>& prompt, int gen_n, int r
                     std::fflush(stdout);
                 }
             } else if (use_graph) {
-                bool stop = is_eos_token(tok);
+                bool stop = !ignore_eos && is_eos_token(tok);
                 for (int i = 1; i < gen_n && !stop; ++i) {
                     uint32_t next = 0;
                     if (!M.decode_step_graph(prev, pos, next, err)) return false;
@@ -7551,10 +8245,10 @@ bool CitrusEngine::run_gen(const std::vector<uint32_t>& prompt, int gen_n, int r
                     ++pos;
                     gen.push_back(prev);
                     if (!samp_greedy) M.samp_update_tokens(samp, &prev, 1);
-                    if (is_eos_token(prev)) stop = true;
+                    if (!ignore_eos && is_eos_token(prev)) stop = true;
                 }
             } else {
-                bool stop = is_eos_token(tok);
+                bool stop = !ignore_eos && is_eos_token(tok);
                 for (int i = 1; i < gen_n && !stop; ++i) {
                     const bool pflag = (M.opts.profile && rep == 0);
                     if (!M.forward_layers(&prev, 1, pos, pflag, err)) return false;
@@ -7580,7 +8274,7 @@ bool CitrusEngine::run_gen(const std::vector<uint32_t>& prompt, int gen_n, int r
                     }
                     gen.push_back(prev);
                     if (!samp_greedy) M.samp_update_tokens(samp, &prev, 1);
-                    if (is_eos_token(prev)) stop = true;
+                    if (!ignore_eos && is_eos_token(prev)) stop = true;
                 }
             }
             const double decode_wall = secs_since(td0);
@@ -7662,14 +8356,97 @@ bool CitrusEngine::run_gen_stream(const std::vector<uint32_t>& prompt, int gen_n
                                   const std::vector<size_t>& capture_positions,
                                   const GenStreamCallbacks& cb, GenResult& out,
                                   std::string& err, const SamplingParams& sampling) {
+    return run_gen_stream_core(prompt, nullptr, gen_n, resume_prefix_len, capture_positions,
+                               cb, out, err, sampling);
+}
+
+bool CitrusEngine::run_gen_stream_mm(const std::vector<uint32_t>& prompt,
+                                     const MultimodalInput& mm, int gen_n,
+                                     size_t resume_prefix_len,
+                                     const std::vector<size_t>& capture_positions,
+                                     const GenStreamCallbacks& cb, GenResult& out,
+                                     std::string& err, const SamplingParams& sampling) {
+    return run_gen_stream_core(prompt, &mm, gen_n, resume_prefix_len, capture_positions, cb,
+                               out, err, sampling);
+}
+
+bool CitrusEngine::run_gen_stream_core(const std::vector<uint32_t>& prompt,
+                                       const MultimodalInput* mm, int gen_n,
+                                       size_t resume_prefix_len,
+                                       const std::vector<size_t>& capture_positions,
+                                       const GenStreamCallbacks& cb, GenResult& out,
+                                       std::string& err, const SamplingParams& sampling) {
     Impl& M = *impl_;
     try {
         out = GenResult();
         if (prompt.empty()) throw std::runtime_error("gen: empty prompt");
         if (gen_n <= 0) throw std::runtime_error("gen: gen_n must be positive");
         const int P = int(prompt.size());
+        M.set_moe_partial_fp16_flag(P);
         if (resume_prefix_len > size_t(P))
             throw std::runtime_error("run_gen_stream: resume_prefix_len exceeds prompt");
+        // Text decode uses RoPE offset 0; multimodal decode sets delta after
+        // prefill. Always start a request with the exact text-path state.
+        M.set_rope_pos_offset(0);
+        M.mm_cur = nullptr;
+        M.qctx.mrope_pos3 = nullptr;
+        int32_t* d_pos3 = nullptr;
+        struct MmRunGuard {
+            Impl& M;
+            int32_t*& dp;
+            ~MmRunGuard() {
+                M.mm_cur = nullptr;
+                M.qctx.mrope_pos3 = nullptr;
+                if (dp) {
+                    (void)cudaStreamSynchronize(M.stream);
+                    cudaFree(dp);
+                    dp = nullptr;
+                }
+            }
+        } mm_guard{M, d_pos3};
+        int mm_delta = 0;
+        if (mm != nullptr) {
+            if (mm->token_pos3.size() != prompt.size() * 3)
+                throw std::runtime_error("gen_mm: token_pos3 size mismatch");
+            for (const MmImageSpan& sp : mm->images) {
+                if (sp.token_start < 0 || sp.n_tokens <= 0 ||
+                    sp.token_start + sp.n_tokens > P ||
+                    sp.embd.size() != size_t(sp.n_tokens) * 2048)
+                    throw std::runtime_error("gen_mm: invalid image span");
+                for (int k = 0; k < sp.n_tokens; ++k) {
+                    if (prompt[size_t(sp.token_start + k)] != 248056u)
+                        throw std::runtime_error(
+                            "gen_mm: image span does not cover <|image_pad|>");
+                }
+            }
+            std::vector<int32_t> pos3(mm->token_pos3.begin(), mm->token_pos3.end());
+            cudaError_t ce = cudaMalloc(&d_pos3, size_t(P) * 3 * sizeof(int32_t));
+            if (ce != cudaSuccess) {
+                d_pos3 = nullptr;
+                throw std::runtime_error(std::string("gen_mm: cudaMalloc pos3: ") +
+                                         cudaGetErrorString(ce));
+            }
+            ce = cudaMemcpy(d_pos3, pos3.data(), size_t(P) * 3 * sizeof(int32_t),
+                            cudaMemcpyHostToDevice);
+            if (ce != cudaSuccess)
+                throw std::runtime_error(std::string("gen_mm: pos3 upload: ") +
+                                         cudaGetErrorString(ce));
+            M.mm_cur = mm;
+            M.qctx.mrope_pos3 = d_pos3;
+            mm_delta = mm->next_text_pos - P;
+            if (resume_prefix_len > 0) {
+                const int L = int(resume_prefix_len);
+                const int expected =
+                    (L < P) ? mm->token_pos3[size_t(3) * size_t(L)] : mm->next_text_pos;
+                if (M.restored_mrope_text_pos >= 0 &&
+                    M.restored_mrope_text_pos != expected)
+                    throw std::runtime_error(
+                        "gen_mm: restored anchor M-RoPE text position mismatch");
+            }
+        } else if (resume_prefix_len > 0 && M.restored_mrope_text_pos >= 0 &&
+                   M.restored_mrope_text_pos != int(resume_prefix_len)) {
+            throw std::runtime_error("gen: restored anchor M-RoPE text position mismatch");
+        }
         const int chunk = M.opts.prefill_chunk;
         const bool spec = M.spec_enabled;
         const bool mtp = M.use_mtp;
@@ -7698,11 +8475,20 @@ bool CitrusEngine::run_gen_stream(const std::vector<uint32_t>& prompt, int gen_n
         M.reset_moe_stats();
         const bool samp_greedy =
             !(sampling.temperature > 0.0) || !std::isfinite(sampling.temperature);
+        const bool ignore_eos = sampling.ignore_eos;
         SampRun samp;
         if (!samp_greedy) M.samp_begin_run(samp, sampling, prompt);
         const bool resumed = resume_prefix_len > 0;
         if (!resumed) M.reset_sequence();
         ENG_CUDA_TRY(cudaStreamSynchronize(M.stream));
+        // P0: map the full prompt's KV backing before any prefill chunk (and
+        // therefore before any anchor checkpoint capture) runs. Keeps hot-
+        // expert evictions out of the post-capture window.
+        if (!M.pre_map_kv_for_prefill(P, err)) return false;
+        bool cancelled = false;
+        const auto cancel_requested = [&]() -> bool {
+            return cb.is_cancelled && cb.is_cancelled();
+        };
         const auto t0 = Clock::now();
         int last_T = 0;
         if (spec && !mtp) {
@@ -7731,15 +8517,22 @@ bool CitrusEngine::run_gen_stream(const std::vector<uint32_t>& prompt, int gen_n
                capture_positions[cap_idx] <= resume_prefix_len)
             ++cap_idx;
         for (int off = int(resume_prefix_len); off < P;) {
+            if (cancel_requested()) {
+                cancelled = true;
+                break;
+            }
             int end = std::min(P, off + chunk);
             if (cap_idx < capture_positions.size()) {
                 const size_t cp = capture_positions[cap_idx];
                 if (cp > size_t(off) && cp < size_t(end)) end = int(cp);
             }
             int T = end - off;
-            if (!M.elastic_prefill_clamp(off, T, err)) {
-                if (spec && !mtp) { M.cap_taps = false; M.cap_active = false; }
-                return false;
+            {
+                const int tail_extra = (off + T >= P && P > 16) ? (gen_n + 32) : 0;
+                if (!M.elastic_prefill_clamp(off, T, tail_extra, err)) {
+                    if (spec && !mtp) { M.cap_taps = false; M.cap_active = false; }
+                    return false;
+                }
             }
             end = off + T;
                 if (spec && !mtp) {
@@ -7752,6 +8545,10 @@ bool CitrusEngine::run_gen_stream(const std::vector<uint32_t>& prompt, int gen_n
                 if (!M.forward_layers(prompt.data() + off, T, off, pf_prof, err)) {
                     if (spec && !mtp) { M.cap_taps = false; M.cap_active = false; }
                     return false;
+                }
+                if (cancel_requested()) {
+                    cancelled = true;
+                    break;
                 }
                 if (pf_prof) {
                     ENG_CUDA_TRY(cudaStreamSynchronize(M.stream));
@@ -7871,7 +8668,25 @@ bool CitrusEngine::run_gen_stream(const std::vector<uint32_t>& prompt, int gen_n
             M.cap_active = false;
         }
         ENG_CUDA_TRY(cudaStreamSynchronize(M.stream));
+        if (cancelled || cancel_requested()) {
+            out.cancelled = true;
+            err = "cancelled";
+            return false;
+        }
         const double prefill_layers_s = secs_since(t0);
+        if (mm != nullptr) {
+            // Multimodal prefill complete: generated tokens are text (embedding
+            // table rows, no image spans) and use RoPE position slot + delta in
+            // all three M-RoPE dimensions. Prefill kernels used the per-slot
+            // token_pos3 triples via qctx.mrope_pos3 (MROPE=true).
+            M.mm_cur = nullptr;
+            M.qctx.mrope_pos3 = nullptr;
+            if (d_pos3) {
+                ENG_CUDA_TRY(cudaFree(d_pos3));
+                d_pos3 = nullptr;
+            }
+            M.set_rope_pos_offset(mm_delta);
+        }
         if (M.opts.profile && !M.opts.cuda_graph) {
             SubProf::global().dump("prefill");
             subprof_reset();
@@ -7938,8 +8753,9 @@ bool CitrusEngine::run_gen_stream(const std::vector<uint32_t>& prompt, int gen_n
                     cudaEventElapsedTime(&ms, a, b);
                     return double(ms);
                 };
-                bool stop = is_eos_token(tok) || stream_stopped;
+                bool stop = (!ignore_eos && is_eos_token(tok)) || stream_stopped;
                 while (!stop && int(gen.size()) < gen_n) {
+                    if (cancel_requested()) { cancelled = true; stop = true; break; }
                     const int start = pos;
                     if (int64_t(start) != M.pc.seq_len)
                         throw std::runtime_error("gen mtp: PLE pos mismatch at " +
@@ -8022,7 +8838,7 @@ bool CitrusEngine::run_gen_stream(const std::vector<uint32_t>& prompt, int gen_n
                     int emit = produced;
                     bool eos_hit = false;
                     for (int i = 0; i < produced; ++i) {
-                        if (is_eos_token(cand[i])) {
+                        if (!ignore_eos && is_eos_token(cand[i])) {
                             emit = i + 1;
                             eos_hit = true;
                             break;
@@ -8150,7 +8966,7 @@ bool CitrusEngine::run_gen_stream(const std::vector<uint32_t>& prompt, int gen_n
                     cudaEventElapsedTime(&ms, a, b);
                     return double(ms);
                 };
-                bool stop = is_eos_token(tok) || stream_stopped;
+                bool stop = (!ignore_eos && is_eos_token(tok)) || stream_stopped;
                 if (M.tree_pipeline) {
                     // ---- P5B-2D Tree-DFlash2 / suffix-chain verification ----
                     // P5K-2A EVICT: with spec_adaptive=1 every round builds an
@@ -8164,6 +8980,7 @@ bool CitrusEngine::run_gen_stream(const std::vector<uint32_t>& prompt, int gen_n
                     const bool evict = M.opts.spec_adaptive != 0;
                     bool pending_timing = false;
                     while (!stop && int(gen.size()) < gen_n) {
+                        if (cancel_requested()) { cancelled = true; stop = true; break; }
                         int TT = TT_nom;
                         const int start = pos;
                         if (int64_t(start) != M.pc.seq_len)
@@ -8226,10 +9043,8 @@ bool CitrusEngine::run_gen_stream(const std::vector<uint32_t>& prompt, int gen_n
                                 if (M.dyn_deferred_pending) M.dyn_launch_deferred();
                                 ENG_CUDA_TRY(cudaStreamSynchronize(M.stream));
                                 const auto tbuild0 = Clock::now();
-                                TT = build_dflash_tree_evict(M.df, anchor, dflash2::kDraft,
-                                                             TT_nom, start, M.p_topk_ids,
-                                                             M.p_topk_vals, M.p_hproj,
-                                                             M.evict_params, plan);
+                                TT = M.build_tree_plan(dflash2::kDraft, TT_nom, start, anchor,
+                                                       plan);
                                 const double build_ms = secs_since(tbuild0) * 1000.0;
                                 // Combined graph: ev_dr0..ev_sel1 covers the
                                 // entire draft forward + hidden_proj + selector
@@ -8296,12 +9111,11 @@ bool CitrusEngine::run_gen_stream(const std::vector<uint32_t>& prompt, int gen_n
                                 ENG_CUDA_TRY(cudaStreamSynchronize(M.stream));
                                 const auto tbuild0 = Clock::now();
                                 if (evict) {
-                                    TT = build_dflash_tree_evict(
-                                        M.df, anchor, Tsel, TT_nom, start, M.p_topk_ids,
-                                        M.p_topk_vals, M.p_hproj, M.evict_params, plan);
+                                    TT = M.build_tree_plan(Tsel, TT_nom, start, anchor, plan);
                                 } else {
                                     build_dflash_tree(M.df, anchor, Tsel, TT_nom, M.p_topk_ids,
-                                                      M.p_topk_vals, M.p_hproj, plan);
+                                                      M.p_topk_vals, M.p_hproj,
+                                                      M.evict_params, plan);
                                     TT = TT_nom;
                                 }
                                 const double build_ms = secs_since(tbuild0) * 1000.0;
@@ -8477,7 +9291,7 @@ bool CitrusEngine::run_gen_stream(const std::vector<uint32_t>& prompt, int gen_n
                         int emit = produced;
                         bool eos_hit = false;
                         for (int i = 0; i < produced; ++i) {
-                            if (is_eos_token(cand[i])) {
+                            if (!ignore_eos && is_eos_token(cand[i])) {
                                 emit = i + 1;
                                 eos_hit = true;
                                 break;
@@ -8570,6 +9384,7 @@ bool CitrusEngine::run_gen_stream(const std::vector<uint32_t>& prompt, int gen_n
                     s_hist.assign(8, 0);
                     std::vector<uint32_t> draft(size_t(dflash2::kDraft));
                 while (!stop && int(gen.size()) < gen_n) {
+                    if (cancel_requested()) { cancelled = true; stop = true; break; }
                     const int start = pos;
                     if (int64_t(start) != M.pc.seq_len)
                         throw std::runtime_error("gen spec: PLE pos mismatch at " +
@@ -8746,7 +9561,7 @@ bool CitrusEngine::run_gen_stream(const std::vector<uint32_t>& prompt, int gen_n
                     int emit = produced;
                     bool eos_hit = false;
                     for (int i = 0; i < produced; ++i) {
-                        if (is_eos_token(cand[i])) {
+                        if (!ignore_eos && is_eos_token(cand[i])) {
                             emit = i + 1;
                             eos_hit = true;
                             break;
@@ -8853,8 +9668,9 @@ bool CitrusEngine::run_gen_stream(const std::vector<uint32_t>& prompt, int gen_n
                     std::fflush(stdout);
                 }
             } else if (use_graph) {
-                bool stop = is_eos_token(tok) || stream_stopped;
+                bool stop = (!ignore_eos && is_eos_token(tok)) || stream_stopped;
                 for (int i = 1; i < gen_n && !stop; ++i) {
+                    if (cancel_requested()) { cancelled = true; stop = true; break; }
                     uint32_t next = 0;
                     if (!M.decode_step_graph(prev, pos, next, err)) return false;
                     if (!samp_greedy) {
@@ -8872,11 +9688,12 @@ bool CitrusEngine::run_gen_stream(const std::vector<uint32_t>& prompt, int gen_n
                     prev = next;
                     ++pos;
                     if (!samp_greedy) M.samp_update_tokens(samp, &prev, 1);
-                    if (!emit_token(prev) || is_eos_token(prev)) stop = true;
+                    if (!emit_token(prev) || (!ignore_eos && is_eos_token(prev))) stop = true;
                 }
             } else {
-                bool stop = is_eos_token(tok) || stream_stopped;
+                bool stop = (!ignore_eos && is_eos_token(tok)) || stream_stopped;
                 for (int i = 1; i < gen_n && !stop; ++i) {
+                    if (cancel_requested()) { cancelled = true; stop = true; break; }
                     const bool pflag = (M.opts.profile);
                     if (!M.forward_layers(&prev, 1, pos, pflag, err)) return false;
                     ++pos;
@@ -8900,9 +9717,19 @@ bool CitrusEngine::run_gen_stream(const std::vector<uint32_t>& prompt, int gen_n
                         ++profiled_steps;
                     }
                     if (!samp_greedy) M.samp_update_tokens(samp, &prev, 1);
-                    if (!emit_token(prev) || is_eos_token(prev)) stop = true;
+                    if (!emit_token(prev) || (!ignore_eos && is_eos_token(prev))) stop = true;
                 }
             }
+        if (cancelled) {
+            ENG_CUDA_TRY(cudaStreamSynchronize(M.stream));
+            if (M.rollback_stream)
+                ENG_CUDA_TRY(cudaStreamSynchronize(M.rollback_stream));
+            M.rb_pending = false;
+            M.rb_side_pending = false;
+            out.cancelled = true;
+            err = "cancelled";
+            return false;
+        }
         const double decode_wall = secs_since(td0);
         out.prefill_layers_s = prefill_layers_s;
         out.ttft_s = ttft_s;
@@ -8985,29 +9812,26 @@ bool CitrusEngine::run_gen_mm(const std::vector<uint32_t>& prompt, const Multimo
         }
         const int chunk = M.opts.prefill_chunk;
         const int P = int(prompt.size());
+        M.set_moe_partial_fp16_flag(P);
         out.prompt_tokens = P;
         out.gen_tokens = gen_n;
         out.repeats = repeats;
         M.configure_l2_persist(P + gen_n);
 
-        const int total_cells = P + gen_n;
-        std::vector<int32_t> pos3(size_t(total_cells) * 3, 0);
-        std::memcpy(pos3.data(), mm.token_pos3.data(), mm.token_pos3.size() * sizeof(int32_t));
-        for (int g = 0; g < gen_n; ++g) {
-            const int32_t p = mm.next_text_pos + g;
-            pos3[size_t(P + g) * 3 + 0] = p;
-            pos3[size_t(P + g) * 3 + 1] = p;
-            pos3[size_t(P + g) * 3 + 2] = p;
-        }
+        // Prompt token_pos3 triples are indexed by absolute slot during prefill.
+        // Decode tokens are text: their uniform M-RoPE triple is
+        // (slot + delta, slot + delta, slot + delta) with delta =
+        // next_text_pos - P, applied through the same rope_pos_off scalar used
+        // by the shared CUDA-graph/DFlash2 decode path (bit-identical math).
         int32_t* d_pos3 = nullptr;
         {
-            cudaError_t ce = cudaMalloc(&d_pos3, size_t(total_cells) * 3 * sizeof(int32_t));
+            cudaError_t ce = cudaMalloc(&d_pos3, size_t(P) * 3 * sizeof(int32_t));
             if (ce != cudaSuccess) {
                 d_pos3 = nullptr;
                 throw std::runtime_error(std::string("gen_mm: cudaMalloc pos3: ") +
                                          cudaGetErrorString(ce));
             }
-            ce = cudaMemcpy(d_pos3, pos3.data(), size_t(total_cells) * 3 * sizeof(int32_t),
+            ce = cudaMemcpy(d_pos3, mm.token_pos3.data(), size_t(P) * 3 * sizeof(int32_t),
                             cudaMemcpyHostToDevice);
             if (ce != cudaSuccess) {
                 cudaFree(d_pos3);
@@ -9023,16 +9847,18 @@ bool CitrusEngine::run_gen_mm(const std::vector<uint32_t>& prompt, const Multimo
                 M.mm_cur = nullptr;
                 M.qctx.mrope_pos3 = nullptr;
                 if (d) {
+                    (void)cudaStreamSynchronize(M.stream);
                     cudaFree(d);
                     d = nullptr;
                 }
             }
         } cleanup{M, d_pos3};
-        M.mm_cur = &mm;
-        M.qctx.mrope_pos3 = d_pos3;
+        const int mm_delta = mm.next_text_pos - P;
+        M.set_rope_pos_offset(0);
 
         const bool samp_greedy =
             !(sampling.temperature > 0.0) || !std::isfinite(sampling.temperature);
+        const bool ignore_eos = sampling.ignore_eos;
         SampRun samp;
         if (!samp_greedy) M.samp_begin_run(samp, sampling, prompt);
         std::vector<std::vector<uint32_t>> all_gen;
@@ -9043,16 +9869,23 @@ bool CitrusEngine::run_gen_mm(const std::vector<uint32_t>& prompt, const Multimo
             M.reset_sequence();
             if (!samp_greedy && rep > 0) M.samp_reset_repeat(samp, prompt);
             ENG_CUDA_TRY(cudaStreamSynchronize(M.stream));
+            M.mm_cur = &mm;
+            M.qctx.mrope_pos3 = d_pos3;
             const auto t0 = Clock::now();
             int last_T = 0;
             for (int off = 0; off < P;) {
                 int T = std::min(chunk, P - off);
-                if (!M.elastic_prefill_clamp(off, T, err)) return false;
+                const int tail_extra = (off + T >= P && P > 16) ? (gen_n + 32) : 0;
+                if (!M.elastic_prefill_clamp(off, T, tail_extra, err)) return false;
                 if (!M.forward_layers(prompt.data() + off, T, off, false, err)) return false;
                 last_T = T;
                 off += T;
             }
             ENG_CUDA_TRY(cudaStreamSynchronize(M.stream));
+            // Decode tokens are text with uniform M-RoPE slot + mm_delta.
+            M.mm_cur = nullptr;
+            M.qctx.mrope_pos3 = nullptr;
+            M.set_rope_pos_offset(mm_delta);
             const double prefill_layers_s = secs_since(t0);
             uint32_t tok = 0;
             if (!M.head_last_argmax(last_T - 1, false, tok, err)) return false;
@@ -9078,7 +9911,7 @@ bool CitrusEngine::run_gen_mm(const std::vector<uint32_t>& prompt, const Multimo
             uint32_t prev = tok;
             int pos = P;
             const auto td0 = Clock::now();
-            bool stop = is_eos_token(tok);
+            bool stop = !ignore_eos && is_eos_token(tok);
             for (int i = 1; i < gen_n && !stop; ++i) {
                 if (!M.forward_layers(&prev, 1, pos, false, err)) return false;
                 ++pos;
@@ -9098,7 +9931,7 @@ bool CitrusEngine::run_gen_mm(const std::vector<uint32_t>& prompt, const Multimo
                     M.dyn_on_decode_round(1, 1, Impl::kDynOnlineMaxSwapsT1, nullptr, true);
                 gen.push_back(prev);
                 if (!samp_greedy) M.samp_update_tokens(samp, &prev, 1);
-                if (is_eos_token(prev)) stop = true;
+                if (!ignore_eos && is_eos_token(prev)) stop = true;
             }
             const double decode_wall = secs_since(td0);
             if (rep == 0) {
@@ -9176,6 +10009,7 @@ bool CitrusEngine::run_bench_t8(const std::vector<uint32_t>& tokens, int context
                                 int rounds, BenchT8Result& out, std::string& err) {
     Impl& M = *impl_;
     try {
+        M.set_rope_pos_offset(0);
         out = BenchT8Result();
         if (tokens.size() < size_t(context_tokens) + 8)
             throw std::runtime_error("bench-t8: tokens file too short");
@@ -9189,7 +10023,7 @@ bool CitrusEngine::run_bench_t8(const std::vector<uint32_t>& tokens, int context
         const auto tc0 = Clock::now();
         for (int off = 0; off < ctxn;) {
             int T = std::min(chunk, ctxn - off);
-            if (!M.elastic_prefill_clamp(off, T, err)) return false;
+            if (!M.elastic_prefill_clamp(off, T, 0, err)) return false;
             if (!M.forward_layers(tokens.data() + off, T, off, false, err)) return false;
             off += T;
         }

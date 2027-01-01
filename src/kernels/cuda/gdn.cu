@@ -2744,7 +2744,7 @@ __global__ void __launch_bounds__(192, 2) gdn_prefill_hybrid4_kernel(
 // the prefill layout (bscale b-major stride max_M). Removes the outv write,
 // the quantize_out launch and the outv global re-read.
 __global__ void __launch_bounds__(128) gdn_prefill_epilogue_quant_kernel(
-    const float* __restrict__ outv, const float* __restrict__ z,
+    float* __restrict__ outv, const float* __restrict__ z,
     const float* __restrict__ gamma_ssm, int T, uint2* __restrict__ bpack,
     float* __restrict__ bscale, int nb, int max_M) {
     __shared__ float s[8][kD];
@@ -2776,7 +2776,9 @@ __global__ void __launch_bounds__(128) gdn_prefill_epilogue_quant_kernel(
             for (int k = 0; k < 4; ++k) {
                 const int col = lane + 32 * k;
                 const float gsig = 1.0f / (1.0f + expf(-zv[k]));
-                s[gslot][col] = ((o[k] * inv) * gm[k]) * gsig;
+                const float val = ((o[k] * inv) * gm[k]) * gsig;
+                outv[off + col] = val;
+                s[gslot][col] = val;
             }
         }
     } else {
@@ -2799,7 +2801,9 @@ __global__ void __launch_bounds__(128) gdn_prefill_epilogue_quant_kernel(
                 const int col = lane + 32 * k;
                 const float zval = z[off + col];
                 const float gsig = 1.0f / (1.0f + expf(-zval));
-                s[gslot][col] = ((o[k] * inv) * gm[k]) * gsig;
+                const float val = ((o[k] * inv) * gm[k]) * gsig;
+                outv[off + col] = val;
+                s[gslot][col] = val;
             }
         }
     }
@@ -2854,18 +2858,18 @@ __global__ void __launch_bounds__(128) gdn_prefill_epilogue_quant_kernel(
 // to the T=16 decode gdn_in_ab_kernel<16> (one warp per 256-element K chunk,
 // same per-token fmaf order, lane xor tree, and 8-chunk sequential sum).
 // Grid (64 output rows, ceil(M/16) token batches), 256 threads.
-__global__ void __launch_bounds__(256) gdn_in_ab_prefill_exact_kernel(
+__global__ void __launch_bounds__(256, 2) gdn_in_ab_prefill_exact_kernel(
     const uint16_t* __restrict__ in_b, const uint16_t* __restrict__ in_a,
     const float* __restrict__ x, float* __restrict__ beta_log,
     float* __restrict__ alpha, int M) {
-    // Phase 13S: 8 heads per block and TT=4 tokens per block. The x tile is
-    // loaded once into registers and reused for all 8 heads (cuts x L2
-    // traffic 4x vs 2-head), heads processed sequentially so weight registers
-    // stay small (~64 regs -> 4 CTAs/SM). Per-head FMA order, xor shuffle
-    // tree and 8-chunk sequential sum are unchanged (bit-identical to
-    // gdn_in_ab_kernel<16>).
-    constexpr int TT = 4;
-    constexpr int NH = 8;
+    // Phase 13S/W4A: all 32 heads per block and TT=4 tokens per block. The x
+    // tile is loaded once into registers and reused for all 32 heads (4x less
+    // x L2 traffic than the 8-head variant); head weight registers are loaded
+    // one matrix at a time so the register footprint stays small (3 CTAs/SM).
+    // Per-head FMA order, xor shuffle tree and 8-chunk sequential sum are
+    // unchanged (bit-identical to gdn_in_ab_kernel<16>).
+    constexpr int TT = 8;
+    constexpr int NH = 32;
     __shared__ float sred[NH][2][8][TT];
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -2889,61 +2893,44 @@ __global__ void __launch_bounds__(256) gdn_in_ab_prefill_exact_kernel(
             xv[t][0] = a.x; xv[t][1] = a.y; xv[t][2] = a.z; xv[t][3] = a.w;
             xv[t][4] = b.x; xv[t][5] = b.y; xv[t][6] = b.z; xv[t][7] = b.w;
         }
+        auto run_mat = [&](const uint16_t* __restrict__ W, int mat, int j) {
+            const uint4 wv =
+                __ldg(reinterpret_cast<const uint4*>(W + size_t(j) * kE + off));
+            const uint32_t w0 = wv.x, w1 = wv.y, w2 = wv.z, w3 = wv.w;
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&w0));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&w1));
+            const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&w2));
+            const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&w3));
+            const float wf[8] = {f0.x, f0.y, f1.x, f1.y, f2.x, f2.y, f3.x, f3.y};
+            float acc[TT];
 #pragma unroll
+            for (int t = 0; t < TT; ++t) acc[t] = 0.0f;
+#pragma unroll
+            for (int t = 0; t < TT; ++t)
+#pragma unroll
+                for (int k = 0; k < 8; ++k) acc[t] = fmaf(wf[k], xv[t][k], acc[t]);
+#pragma unroll
+            for (int t = 0; t < TT; ++t) {
+                float v = acc[t];
+                v += __shfl_xor_sync(0xffffffffu, v, 16);
+                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                v += __shfl_xor_sync(0xffffffffu, v, 4);
+                v += __shfl_xor_sync(0xffffffffu, v, 2);
+                v += __shfl_xor_sync(0xffffffffu, v, 1);
+                if (lane == 0) sred[j - jbase][mat][w][t] = v;
+            }
+        };
+#pragma unroll 1
         for (int h = 0; h < NH; ++h) {
             const int j = jbase + h;
-            uint32_t wb0, wb1, wb2, wb3, wa0, wa1, wa2, wa3;
-            q4cuda::ld_global_cs_v4_b32(
-                reinterpret_cast<const uint32_t*>(in_b + size_t(j) * kE + off),
-                wb0, wb1, wb2, wb3);
-            q4cuda::ld_global_cs_v4_b32(
-                reinterpret_cast<const uint32_t*>(in_a + size_t(j) * kE + off),
-                wa0, wa1, wa2, wa3);
-            const float2 fb0 = __half22float2(*reinterpret_cast<const __half2*>(&wb0));
-            const float2 fb1 = __half22float2(*reinterpret_cast<const __half2*>(&wb1));
-            const float2 fb2 = __half22float2(*reinterpret_cast<const __half2*>(&wb2));
-            const float2 fb3 = __half22float2(*reinterpret_cast<const __half2*>(&wb3));
-            const float2 fa0 = __half22float2(*reinterpret_cast<const __half2*>(&wa0));
-            const float2 fa1 = __half22float2(*reinterpret_cast<const __half2*>(&wa1));
-            const float2 fa2 = __half22float2(*reinterpret_cast<const __half2*>(&wa2));
-            const float2 fa3 = __half22float2(*reinterpret_cast<const __half2*>(&wa3));
-            const float wfb[8] = {fb0.x, fb0.y, fb1.x, fb1.y, fb2.x, fb2.y, fb3.x, fb3.y};
-            const float wfa[8] = {fa0.x, fa0.y, fa1.x, fa1.y, fa2.x, fa2.y, fa3.x, fa3.y};
-            float acc_b[TT], acc_a[TT];
-#pragma unroll
-            for (int t = 0; t < TT; ++t) { acc_b[t] = 0.0f; acc_a[t] = 0.0f; }
-#pragma unroll
-            for (int t = 0; t < TT; ++t) {
-#pragma unroll
-                for (int k = 0; k < 8; ++k) acc_b[t] = fmaf(wfb[k], xv[t][k], acc_b[t]);
-#pragma unroll
-                for (int k = 0; k < 8; ++k) acc_a[t] = fmaf(wfa[k], xv[t][k], acc_a[t]);
-            }
-#pragma unroll
-            for (int t = 0; t < TT; ++t) {
-                float vb = acc_b[t];
-                float va = acc_a[t];
-                vb += __shfl_xor_sync(0xffffffffu, vb, 16);
-                vb += __shfl_xor_sync(0xffffffffu, vb, 8);
-                vb += __shfl_xor_sync(0xffffffffu, vb, 4);
-                vb += __shfl_xor_sync(0xffffffffu, vb, 2);
-                vb += __shfl_xor_sync(0xffffffffu, vb, 1);
-                va += __shfl_xor_sync(0xffffffffu, va, 16);
-                va += __shfl_xor_sync(0xffffffffu, va, 8);
-                va += __shfl_xor_sync(0xffffffffu, va, 4);
-                va += __shfl_xor_sync(0xffffffffu, va, 2);
-                va += __shfl_xor_sync(0xffffffffu, va, 1);
-                if (lane == 0) {
-                    sred[h][0][w][t] = vb;
-                    sred[h][1][w][t] = va;
-                }
-            }
+            run_mat(in_b, 0, j);
+            run_mat(in_a, 1, j);
         }
     }
     __syncthreads();
-    if (tid < NH * 2 * TT) {
-        const int h = tid / (2 * TT);
-        const int r = tid - h * (2 * TT);
+    for (int idx = tid; idx < NH * 2 * TT; idx += 256) {
+        const int h = idx / (2 * TT);
+        const int r = idx - h * (2 * TT);
         const int mat = r / TT;
         const int t = r - mat * TT;
         const int tok = tokbase + t;
@@ -3047,7 +3034,7 @@ void gdn_prefill_forward_launch(const GdnLayerGpu& L, const float* x, int M,
     subprof_begin("p.gdn.in_ab", stream);
     // P5C-2B PPL-fix: exact decode-order FP32 kernels for in_b/in_a (matches
     // the T=16 decode gdn_in_ab_kernel arithmetic bit-for-bit).
-    gdn_in_ab_prefill_exact_kernel<<<dim3(4, (M + 3) / 4), 256, 0, stream>>>(
+    gdn_in_ab_prefill_exact_kernel<<<dim3(32 / 32, (M + 7) / 8), 256, 0, stream>>>(
         L.in_b, L.in_a, x, c.beta_log, c.alpha, M);
     subprof_end("p.gdn.in_ab", stream);
     if (diag) {

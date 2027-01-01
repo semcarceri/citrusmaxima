@@ -77,9 +77,16 @@ struct ElasticKvCallbacks {
     // [0, cold_cap)). Must pack the cold expert, update host slot maps and
     // any dynamic-hot shadow state. Returns false on error.
     std::function<bool(int layer, int slot, int expert, int cold_slot, std::string& err)> on_evict;
-    // Restore one hot slot after reclaim: re-upload the base expert weights
-    // into the remapped slot and reset host slot maps. Returns false on error.
+    // Restore one hot slot after reclaim / transient yield: re-upload the base
+    // expert weights into the remapped slot and reset host slot maps. Returns
+    // false on error.
     std::function<bool(int layer, int slot, int expert, std::string& err)> on_restore;
+    // Optional transient-yield hook: drop a slot's hot residency WITHOUT
+    // touching the cold pool (the slot is restored from base_hot_ids by
+    // on_restore when the borrow ends). Must update host slot maps only.
+    // When set, yield_vram_until() uses this path and may borrow below
+    // hot_floor; when unset it falls back to the cold-backed on_evict path.
+    std::function<bool(int layer, int slot, int expert, std::string& err)> on_yield;
 };
 
 struct ElasticKvStats {
@@ -137,6 +144,13 @@ public:
     bool needs_mapping(int needed_tokens) const;
     // Number of new 2 MiB chunks that backing `needed_tokens` would map.
     int chunks_to_map(int needed_tokens) const;
+    // Largest token count <= upper_tokens whose KV backing can be grown with
+    // fresh (non-evicting) 2 MiB chunks while leaving at least `reserve_bytes`
+    // of the supplied `free_bytes` free afterwards. Returns 0 when no fresh
+    // growth is possible. Used by pre_map_kv_for_prefill to stop mapping at
+    // the no-eviction ceiling so hot experts are not evicted upfront.
+    int fresh_token_ceiling(int64_t free_bytes, uint64_t reserve_bytes,
+                            int upper_tokens) const;
     // Free-VRAM headroom required before allocating fresh chunks.
     uint64_t headroom_bytes() const;
 
@@ -153,17 +167,24 @@ public:
     bool reclaim(std::string& err);
 
     // Phase 12C: transient VRAM borrow for on-demand vision encode.
-    // Evicts tail hot-expert slots (on_evict -> host cold pool) and *releases*
-    // their 2 MiB expert chunks back to the driver (cuMemUnmap + cuMemRelease)
-    // until cudaMemGetInfo reports free VRAM >= target_free_bytes or the
-    // configured hot_floor blocks further yielding.  Pair with
-    // restore_yielded() once the transient consumer has freed its buffers.
+    // Unmaps + releases 2 MiB hot-expert chunks (cuMemUnmap + cuMemRelease)
+    // until cudaMemGetInfo reports free VRAM >= target_free_bytes or no more
+    // hot slots remain above `min_hot_slots` (default ecfg.hot_floor when < 0;
+    // 0 allows borrowing the entire hot tail because the LLM is idle during
+    // the vision encode and restore_yielded() immediately re-uploads every
+    // yielded base expert). When the on_yield callback is set, the cold pool
+    // and its contents are left untouched; otherwise the legacy cold-backed
+    // on_evict path is used (bounded by the available free cold slots).
+    // Pair with restore_yielded() once the transient consumer has freed its
+    // buffers.
     bool yield_vram_until(uint64_t target_free_bytes, int& chunks_released,
-                          std::string& err);
+                          std::string& err, int min_hot_slots = -1);
 
-    // Re-creates and re-maps every chunk released by yield_vram_until(), then
-    // restores the evicted hot slots via on_restore (hot_limit returns to
-    // n_hot; free_cold is reset to its load-time state).
+    // Re-creates and re-maps exactly the chunks released by yield_vram_until()
+    // and restores only the slots yielded in this borrow via on_restore
+    // (hot_limit and the cold-slot free list return to their pre-yield
+    // values, so normal elastic KV growth/eviction state is preserved — KV
+    // pages and their lent chunks are never touched by a yield/restore pair).
     bool restore_yielded(std::string& err);
     bool has_yielded() const;
 

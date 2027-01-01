@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -25,6 +26,7 @@
 #include <sys/types.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 namespace q4::server {
 
@@ -45,6 +47,22 @@ uint64_t unix_now_ms() {
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch())
             .count());
+}
+
+// UTC ISO-8601 timestamp with milliseconds for the per-request access log.
+std::string utc_iso_ms_now() {
+    const auto now = std::chrono::system_clock::now();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        now.time_since_epoch())
+                        .count();
+    const std::time_t t = std::time_t(ms / 1000);
+    std::tm tmv{};
+    gmtime_r(&t, &tmv);
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+                  tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, tmv.tm_hour,
+                  tmv.tm_min, tmv.tm_sec, int(ms % 1000));
+    return std::string(buf);
 }
 
 std::string trim_ows(std::string_view s) {
@@ -346,9 +364,9 @@ bool ChunkedWriter::finish() {
     return true;
 }
 
-bool HttpResponder::write_header_block(int status, std::string_view content_type,
-                                       size_t content_length, bool chunked,
-                                       const std::vector<std::pair<std::string, std::string>>& extra) {
+bool HttpResponder::write_header_block(
+    int status, std::string_view content_type, size_t content_length, bool chunked,
+    const std::vector<std::pair<std::string, std::string>>& extra, bool omit_content_length) {
     if (responded_) return false;
     std::string h;
     h.reserve(256);
@@ -364,13 +382,16 @@ bool HttpResponder::write_header_block(int status, std::string_view content_type
     }
     if (chunked) {
         h += "Transfer-Encoding: chunked\r\n";
-    } else {
+    } else if (!omit_content_length) {
         h += "Content-Length: ";
         h += std::to_string(content_length);
         h += "\r\n";
     }
     h += "Connection: close\r\n";
     h += "Access-Control-Allow-Origin: *\r\n";
+    h += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+    h += "Access-Control-Allow-Headers: Authorization, Content-Type\r\n";
+    h += "Access-Control-Max-Age: 86400\r\n";
     h += "Server: CitrusMaxima\r\n";
     for (const auto& kv : extra) {
         h += kv.first;
@@ -409,6 +430,11 @@ bool HttpResponder::send_error(int status, const std::string& message, const std
     e.set("code", Json::integer(status));
     root.set("error", std::move(e));
     return send_json(status, root);
+}
+
+bool HttpResponder::send_no_content() {
+    if (responded_) return false;
+    return write_header_block(204, "", 0, false, {}, true);
 }
 
 bool HttpResponder::start_chunked(int status, std::string_view content_type) {
@@ -480,6 +506,32 @@ public:
         }
         return true;
     }
+    // Lightweight client-liveness probe: non-blocking poll + MSG_PEEK.
+    // Detects peer FIN (recv MSG_PEEK == 0) and socket errors/hangups without
+    // consuming any request bytes.
+    bool peer_closed() const override {
+        struct pollfd pfd;
+        pfd.fd = fd_;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr;
+        do {
+            pr = ::poll(&pfd, 1, 0);
+        } while (pr < 0 && errno == EINTR);
+        if (pr < 0) return false;
+        if (pr == 0) return false;
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return true;
+        if (pfd.revents & POLLIN) {
+            char c = 0;
+            ssize_t n;
+            do {
+                n = ::recv(fd_, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+            } while (n < 0 && errno == EINTR);
+            if (n == 0) return true;
+            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return true;
+        }
+        return false;
+    }
 
 private:
     int fd_;
@@ -511,7 +563,11 @@ void send_simple_http_error(int fd, int status, const std::string& msg) {
     raw += "HTTP/1.1 " + std::to_string(status) + " " + http_reason_phrase(status) + "\r\n";
     raw += "Content-Type: application/json; charset=utf-8\r\n";
     raw += "Content-Length: " + std::to_string(body.size()) + "\r\n";
-    raw += "Connection: close\r\n\r\n";
+    raw += "Connection: close\r\n";
+    raw += "Access-Control-Allow-Origin: *\r\n";
+    raw += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+    raw += "Access-Control-Allow-Headers: Authorization, Content-Type\r\n";
+    raw += "Access-Control-Max-Age: 86400\r\n\r\n";
     raw += body;
     (void)send_all_fd(fd, raw.data(), raw.size());
 }
@@ -813,7 +869,11 @@ void HttpServer::handle_connection(int fd) {
 
     FdSink sink(fd);
     HttpResponder resp(sink);
-    if (handler_) {
+    if (req.method == "OPTIONS") {
+        // CORS preflight is answered at the transport layer, before any
+        // authentication or route dispatch.
+        resp.send_no_content();
+    } else if (handler_) {
         try {
             handler_(req, resp);
         } catch (const std::exception& e) {
@@ -852,15 +912,103 @@ struct GpuInfo {
     bool has_power = false;
     double power_limit_w = 0.0;
     bool has_power_limit = false;
+    int pcie_gen = 0;
+    int pcie_width = 0;
 };
 
 struct SysInfo {
     double cpu_pct = 0.0;
     bool has_cpu_pct = false;
     std::string cpu_name;
+    int cpu_cores = 0;
+    int cpu_threads = 0;
     uint64_t ram_used_bytes = 0;
     uint64_t ram_total_bytes = 0;
+    double disk_read_mb_s = 0.0;
+    double disk_write_mb_s = 0.0;
 };
+
+struct DiskSectors {
+    uint64_t read_sectors = 0;
+    uint64_t write_sectors = 0;
+    bool valid = false;
+};
+
+void read_cpu_topology(int& cores, int& threads) {
+    threads = int(std::thread::hardware_concurrency());
+    if (threads <= 0) threads = 1;
+    FILE* f = std::fopen("/proc/cpuinfo", "r");
+    if (!f) {
+        cores = threads;
+        return;
+    }
+    char line[512];
+    int phys = 0;
+    int core = -1;
+    int procs = 0;
+    std::pair<int, int> seen[1024];
+    int nseen = 0;
+    auto push_core = [&]() {
+        if (core < 0 || nseen >= 1024) return;
+        const std::pair<int, int> p(phys, core);
+        for (int i = 0; i < nseen; ++i) {
+            if (seen[i] == p) return;
+        }
+        seen[nseen++] = p;
+    };
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::strncmp(line, "processor", 9) == 0) {
+            push_core();
+            ++procs;
+            phys = 0;
+            core = -1;
+        } else if (std::strncmp(line, "physical id", 11) == 0) {
+            const char* c = std::strchr(line, ':');
+            if (c) phys = std::atoi(c + 1);
+        } else if (std::strncmp(line, "core id", 7) == 0) {
+            const char* c = std::strchr(line, ':');
+            if (c) core = std::atoi(c + 1);
+        }
+    }
+    push_core();
+    std::fclose(f);
+    if (procs > 0) threads = procs;
+    if (nseen > 0) cores = nseen;
+    else if (procs > 0) cores = procs;
+    else cores = threads;
+}
+
+DiskSectors read_disk_sectors() {
+    DiskSectors d;
+    FILE* f = std::fopen("/proc/diskstats", "r");
+    if (!f) return d;
+    char line[512];
+    while (std::fgets(line, sizeof(line), f)) {
+        char dev[64] = {0};
+        unsigned long long f3 = 0, f4 = 0, f5 = 0, f6 = 0, f7 = 0, f8 = 0, f9 = 0, f10 = 0;
+        const int n = std::sscanf(line, "%*u %*u %63s %llu %llu %llu %llu %llu %llu %llu %llu",
+                                  dev, &f3, &f4, &f5, &f6, &f7, &f8, &f9, &f10);
+        if (n < 9) continue;
+        const std::string name(dev);
+        auto starts = [&](const char* p) { return name.rfind(p, 0) == 0; };
+        if (starts("loop") || starts("ram") || starts("sr") || starts("fd") ||
+            starts("dm-") || starts("md") || starts("zram")) {
+            continue;
+        }
+        bool whole = false;
+        if (starts("nvme") || starts("mmcblk")) {
+            whole = name.find('p') == std::string::npos;
+        } else if (starts("sd") || starts("vd") || starts("xvd") || starts("hd")) {
+            whole = !name.empty() && !std::isdigit(static_cast<unsigned char>(name.back()));
+        }
+        if (!whole) continue;
+        d.read_sectors += f5;
+        d.write_sectors += f9;
+        d.valid = true;
+    }
+    std::fclose(f);
+    return d;
+}
 
 std::string cpu_model_from_proc() {
     FILE* f = std::fopen("/proc/cpuinfo", "r");
@@ -948,7 +1096,8 @@ GpuInfo query_gpu_nvidia_smi() {
     GpuInfo g;
     static const char* kCmd =
         "nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,"
-        "power.draw,power.limit --format=csv,noheader,nounits 2>/dev/null";
+        "power.draw,power.limit,pcie.link.gen.max,pcie.link.gen.current,"
+        "pcie.link.width.max,pcie.link.width.current --format=csv,noheader,nounits 2>/dev/null";
     FILE* p = ::popen(kCmd, "r");
     if (!p) return g;
     char line[512];
@@ -991,6 +1140,15 @@ GpuInfo query_gpu_nvidia_smi() {
         g.power_limit_w = v;
         g.has_power_limit = true;
     }
+    if (fields.size() >= 11) {
+        double gen_max = 0.0, gen_cur = 0.0, wid_max = 0.0, wid_cur = 0.0;
+        parse_csv_double(fields[7], gen_max);
+        parse_csv_double(fields[8], gen_cur);
+        parse_csv_double(fields[9], wid_max);
+        parse_csv_double(fields[10], wid_cur);
+        g.pcie_gen = int(gen_max > 0.0 ? gen_max : gen_cur);
+        g.pcie_width = int(wid_cur > 0.0 ? wid_cur : wid_max);
+    }
     return g;
 }
 
@@ -999,6 +1157,7 @@ public:
     SystemStatsCollector(bool enabled, uint64_t poll_ms)
         : enabled_(enabled), poll_ms_(poll_ms == 0 ? 500 : poll_ms) {
         sys_.cpu_name = cpu_model_from_proc();
+        read_cpu_topology(sys_.cpu_cores, sys_.cpu_threads);
         read_meminfo(sys_.ram_used_bytes, sys_.ram_total_bytes);
         if (enabled_) {
             prev_cpu_ = read_proc_stat();
@@ -1035,17 +1194,34 @@ private:
             cpu_pct = 100.0 * double(dt - std::min(dt, di)) / double(dt);
             has_cpu_pct = true;
         }
+        const DiskSectors dk = read_disk_sectors();
+        const double t_now =
+            std::chrono::duration<double>(SteadyClock::now().time_since_epoch()).count();
+        double read_mb_s = 0.0, write_mb_s = 0.0;
+        if (dk.valid && prev_disk_.valid && prev_disk_t_ > 0.0 && t_now > prev_disk_t_) {
+            const double dts = t_now - prev_disk_t_;
+            const uint64_t dr = dk.read_sectors >= prev_disk_.read_sectors
+                                    ? dk.read_sectors - prev_disk_.read_sectors : 0;
+            const uint64_t dw = dk.write_sectors >= prev_disk_.write_sectors
+                                    ? dk.write_sectors - prev_disk_.write_sectors : 0;
+            read_mb_s = double(dr) * 512.0 / 1048576.0 / dts;
+            write_mb_s = double(dw) * 512.0 / 1048576.0 / dts;
+        }
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (g.available) gpu_ = g;
             sys_.ram_used_bytes = ram_used;
             sys_.ram_total_bytes = ram_total;
+            sys_.disk_read_mb_s = read_mb_s;
+            sys_.disk_write_mb_s = write_mb_s;
             if (has_cpu_pct) {
                 sys_.cpu_pct = cpu_pct;
                 sys_.has_cpu_pct = true;
             }
         }
         prev_cpu_ = now_cpu;
+        prev_disk_ = dk;
+        prev_disk_t_ = t_now;
     }
 
     void run() {
@@ -1064,6 +1240,8 @@ private:
     GpuInfo gpu_;
     SysInfo sys_;
     CpuTimes prev_cpu_;
+    DiskSectors prev_disk_;
+    double prev_disk_t_ = 0.0;
     std::mutex cv_mu_;
     std::condition_variable cv_;
     bool stop_ = false;
@@ -1156,6 +1334,7 @@ struct CitrusServer::Impl {
         double frequency_penalty = 0.0;
         double repetition_penalty = 1.0;
         int64_t seed = -1;
+        bool ignore_eos = false;
         bool stream = false;
         bool include_usage = false;
         std::string model;
@@ -1168,21 +1347,43 @@ struct CitrusServer::Impl {
         bool tool_choice_required = false;    // require >=1 valid tool call
     };
 
+    struct RecentRequestInfo {
+        std::string time;
+        std::string status;
+        int prompt = 0;
+        int cached = 0;
+        int output = 0;
+        double decode_tps = 0.0;
+        double ttft_s = 0.0;
+        double duration_s = 0.0;
+        std::string domain = "none";
+        int domain_id = -1;
+        double hit_rate = 0.0;
+        long long promote_swaps = 0;
+    };
+
     struct LastRequestInfo {
         bool valid = false;
         std::string id;
+        std::string status;
         int prompt_tokens = 0;
         int generated_tokens = 0;
         int reasoning_tokens = 0;
+        int cached_tokens = 0;
         double prefill_s = 0;
         double prefill_tok_s = 0;
+        double effective_prefill_tok_s = 0;
         double decode_s = 0;
         double decode_tok_s = 0;
         double ttft_s = 0;
+        double duration_s = 0;
         bool spec_active = false;
         double spec_accept_rate = 0;
         bool prefix_hit = false;
         int prefix_hit_tokens = 0;
+        double vision_s = 0;
+        bool vision_cache_hit = false;
+        int vision_tokens = 0;
         std::string finish_reason;
     };
 
@@ -1198,16 +1399,19 @@ struct CitrusServer::Impl {
     int waiting = 0;
     int running = 0;
     bool busy = false;
+    int live_state = 0;  // 0 idle, 1 prefilling, 2 decoding
     double live_prefill_tok_s = 0;
     double live_decode_tok_s = 0;
     double live_spec_accept_rate = 0;
     int live_prompt_tokens = 0;
     int live_gen_tokens = 0;
     std::vector<double> tps_history;
+    std::vector<RecentRequestInfo> recent_requests;
     LastRequestInfo last;
     std::atomic<uint64_t> request_seq{1};
     uint64_t requests_total = 0;
     uint64_t errors_total = 0;
+    uint64_t cancellations_total = 0;
 
     Impl(IGenerationBackend& b, Tokenizer& t, PrefixAnchorCache& a, CitrusServerOptions o)
         : backend(b),
@@ -1230,6 +1434,7 @@ struct CitrusServer::Impl {
                 --self->waiting;
                 ++self->running;
                 self->busy = true;
+                self->live_state = 1;
                 self->live_prefill_tok_s = 0;
                 self->live_decode_tok_s = 0;
                 self->live_spec_accept_rate = 0;
@@ -1244,6 +1449,7 @@ struct CitrusServer::Impl {
                 if (self->running <= 0) {
                     self->running = 0;
                     self->busy = false;
+                    self->live_state = 0;
                 }
             }
             self->gen_mu.unlock();
@@ -1300,12 +1506,14 @@ struct CitrusServer::Impl {
         stats_collector.snapshot(g, s);
         const PrefixAnchorCache::Stats cs = anchors.stats();
         Json root = Json::object();
+        const double uptime_s = secs_since(started);
         root.set("object", Json::str("citrusmaxima.stats"));
         root.set("status", Json::str("ok"));
+        root.set("engine", Json::str("qwen4"));
         root.set("model", Json::str(opts.display_model));
         root.set("served_model", Json::str(opts.served_model_name));
         if (!opts.model_dir.empty()) root.set("model_dir", Json::str(opts.model_dir));
-        root.set("uptime_s", Json::number(secs_since(started)));
+        root.set("uptime_s", Json::number(uptime_s));
 
         Json gpu = Json::object();
         if (g.available) {
@@ -1316,14 +1524,20 @@ struct CitrusServer::Impl {
             if (g.has_temp) gpu.set("temp_c", Json::number(g.temp_c));
             if (g.has_power) gpu.set("power_w", Json::number(g.power_w));
             if (g.has_power_limit) gpu.set("power_limit_w", Json::number(g.power_limit_w));
+            gpu.set("pcie_gen", Json::integer(int64_t(g.pcie_gen)));
+            gpu.set("pcie_width", Json::integer(int64_t(g.pcie_width)));
         }
         root.set("gpu", std::move(gpu));
 
         Json sysj = Json::object();
         if (s.has_cpu_pct) sysj.set("cpu_pct", Json::number(s.cpu_pct));
         sysj.set("cpu_name", Json::str(s.cpu_name));
+        sysj.set("cpu_cores", Json::integer(int64_t(s.cpu_cores)));
+        sysj.set("cpu_threads", Json::integer(int64_t(s.cpu_threads)));
         sysj.set("ram_used_bytes", Json::integer(int64_t(s.ram_used_bytes)));
         sysj.set("ram_total_bytes", Json::integer(int64_t(s.ram_total_bytes)));
+        sysj.set("disk_read_mb_s", Json::number(s.disk_read_mb_s));
+        sysj.set("disk_write_mb_s", Json::number(s.disk_write_mb_s));
         root.set("system", std::move(sysj));
 
         Json live = Json::object();
@@ -1331,6 +1545,10 @@ struct CitrusServer::Impl {
         int used_tokens = 0;
         std::vector<double> hist;
         LastRequestInfo lr;
+        std::vector<RecentRequestInfo> recent_copy;
+        int state_i = 0;
+        int live_gen = 0, live_prompt = 0;
+        uint64_t req_total = 0, req_cancelled = 0, req_errors = 0;
         {
             std::lock_guard<std::mutex> lk(state_mu);
             const bool b = busy || running > 0;
@@ -1341,8 +1559,21 @@ struct CitrusServer::Impl {
                             : (last.valid ? last.prompt_tokens + last.generated_tokens : 0);
             hist = tps_history;
             lr = last;
+            recent_copy = recent_requests;
+            state_i = live_state;
+            live_gen = live_gen_tokens;
+            live_prompt = live_prompt_tokens;
+            req_total = requests_total;
+            req_cancelled = cancellations_total;
+            req_errors = errors_total;
         }
+        root.set("state", Json::str(state_i == 2 ? "decoding"
+                                                  : (state_i == 1 ? "prefilling" : "idle")));
+        root.set("live_gen_tokens", Json::integer(live_gen));
+        root.set("live_prompt_tokens", Json::integer(live_prompt));
         live.set("prefill_tok_s", Json::number(pre));
+        live.set("effective_prefill_tok_s",
+                 Json::number(lr.valid ? lr.effective_prefill_tok_s : pre));
         live.set("decode_tok_s", Json::number(dec));
         live.set("spec_accept_rate", Json::number(spec));
         const uint64_t total_lookups = cs.hits + cs.misses;
@@ -1362,50 +1593,106 @@ struct CitrusServer::Impl {
         Json experts = Json::object();
         experts.set("hot", Json::integer(backend.hot_experts()));
         experts.set("total", Json::integer(backend.total_experts()));
+        experts.set("hit_rate", Json::number(0.0));
+        experts.set("cache_bytes", Json::integer(0));
         root.set("experts", std::move(experts));
 
         Json pc = Json::object();
         pc.set("anchors_used", Json::integer(int64_t(cs.anchors_used)));
         pc.set("anchors_max", Json::integer(int64_t(cs.anchors_max)));
+        pc.set("prompt_ends_used", Json::integer(0));
+        pc.set("prompt_ends_max", Json::integer(0));
+        pc.set("snapshots_used", Json::integer(0));
+        pc.set("snapshots_max", Json::integer(0));
+        pc.set("snapshot_bytes", Json::integer(0));
         pc.set("hits", Json::integer(int64_t(cs.hits)));
         pc.set("misses", Json::integer(int64_t(cs.misses)));
+        pc.set("restores", Json::integer(int64_t(cs.restores)));
+        pc.set("restore_failures", Json::integer(int64_t(cs.restore_failures)));
         pc.set("saved_prefill_tokens", Json::integer(int64_t(cs.saved_prefill_tokens)));
         root.set("prefix_cache", std::move(pc));
 
+        const VisionCacheStats vc = backend.vision_cache_stats();
+        Json vcj = Json::object();
+        vcj.set("hits", Json::integer(int64_t(vc.hits)));
+        vcj.set("misses", Json::integer(int64_t(vc.misses)));
+        vcj.set("evictions", Json::integer(int64_t(vc.evictions)));
+        vcj.set("entries", Json::integer(int64_t(vc.entries)));
+        vcj.set("bytes", Json::integer(int64_t(vc.bytes)));
+        vcj.set("max_entries", Json::integer(int64_t(vc.max_entries)));
+        vcj.set("max_bytes", Json::integer(int64_t(vc.max_bytes)));
+        root.set("vision_cache", std::move(vcj));
+
         Json queue = Json::object();
-        int w = 0, r = 0;
+        int wq = 0, rq = 0;
         {
             std::lock_guard<std::mutex> lk(state_mu);
-            w = waiting;
-            r = running;
+            wq = waiting;
+            rq = running;
         }
-        queue.set("running", Json::integer(r));
-        queue.set("waiting", Json::integer(w));
+        queue.set("running", Json::integer(rq));
+        queue.set("waiting", Json::integer(wq));
         queue.set("max_queue", Json::integer(1));
+        queue.set("depth", Json::integer(wq + (rq > 0 ? 1 : 0)));
         root.set("queue", std::move(queue));
 
         Json drafter = Json::object();
         drafter.set("label", Json::str(backend.drafter_label()));
         root.set("drafter", std::move(drafter));
 
+        Json recent_arr = Json::array();
+        for (const auto& rec : recent_copy) {
+            Json o = Json::object();
+            o.set("time", Json::str(rec.time));
+            o.set("status", Json::str(rec.status));
+            o.set("prompt", Json::integer(rec.prompt));
+            o.set("cached", Json::integer(rec.cached));
+            o.set("output", Json::integer(rec.output));
+            o.set("decode_tps", Json::number(rec.decode_tps));
+            o.set("ttft_s", Json::number(rec.ttft_s));
+            o.set("duration_s", Json::number(rec.duration_s));
+            o.set("domain", Json::str(rec.domain));
+            o.set("domain_id", Json::integer(rec.domain_id));
+            o.set("hit_rate", Json::number(rec.hit_rate));
+            o.set("promote_swaps", Json::integer(rec.promote_swaps));
+            recent_arr.push_back(std::move(o));
+        }
+        root.set("recent_requests", std::move(recent_arr));
+
         if (lr.valid) {
             Json l = Json::object();
             l.set("id", Json::str(lr.id));
+            l.set("status", Json::str(lr.status));
             l.set("prompt_tokens", Json::integer(lr.prompt_tokens));
             l.set("generated_tokens", Json::integer(lr.generated_tokens));
             l.set("reasoning_tokens", Json::integer(lr.reasoning_tokens));
+            l.set("cached_tokens", Json::integer(lr.cached_tokens));
             l.set("prefill_s", Json::number(lr.prefill_s));
             l.set("prefill_tok_s", Json::number(lr.prefill_tok_s));
+            l.set("effective_prefill_tok_s", Json::number(lr.effective_prefill_tok_s));
             l.set("decode_s", Json::number(lr.decode_s));
             l.set("decode_tok_s", Json::number(lr.decode_tok_s));
             l.set("ttft_s", Json::number(lr.ttft_s));
+            l.set("duration_s", Json::number(lr.duration_s));
             l.set("spec_active", Json::boolean(lr.spec_active));
             l.set("spec_accept_rate", Json::number(lr.spec_accept_rate));
             l.set("prefix_hit", Json::boolean(lr.prefix_hit));
             l.set("prefix_hit_tokens", Json::integer(lr.prefix_hit_tokens));
+            l.set("vision_ms", Json::number(lr.vision_s * 1000.0));
+            l.set("vision_cache_hit", Json::boolean(lr.vision_cache_hit));
+            l.set("vision_tokens", Json::integer(lr.vision_tokens));
             l.set("finish_reason", Json::str(lr.finish_reason));
             root.set("last_request", std::move(l));
         }
+        Json ctr = Json::object();
+        ctr.set("committed_decode_tokens", Json::integer(0));
+        ctr.set("computed_prefill_tokens", Json::integer(0));
+        ctr.set("decode_rounds", Json::integer(0));
+        ctr.set("requests_total", Json::integer(int64_t(req_total)));
+        ctr.set("cancelled_total", Json::integer(int64_t(req_cancelled)));
+        ctr.set("errors_total", Json::integer(int64_t(req_errors)));
+        root.set("counters", std::move(ctr));
+        root.set("uptime_seconds", Json::number(uptime_s));
         return root;
     }
 
@@ -1460,8 +1747,23 @@ struct CitrusServer::Impl {
                double(cs.hits));
         metric("citrusmaxima_prefix_cache_misses_total", "Prefix anchor misses", "counter",
                double(cs.misses));
+        metric("citrusmaxima_prefix_cache_restores_total", "Successful prefix anchor restores",
+               "counter", double(cs.restores));
+        metric("citrusmaxima_prefix_cache_restore_failures_total",
+               "Failed prefix anchor restores", "counter", double(cs.restore_failures));
         metric("citrusmaxima_saved_prefill_tokens_total", "Prefill tokens skipped by anchors",
                "counter", double(cs.saved_prefill_tokens));
+        {
+            const VisionCacheStats vc = backend.vision_cache_stats();
+            metric("citrusmaxima_vision_cache_hits_total", "Vision embedding cache hits",
+                   "counter", double(vc.hits));
+            metric("citrusmaxima_vision_cache_misses_total", "Vision embedding cache misses",
+                   "counter", double(vc.misses));
+            metric("citrusmaxima_vision_cache_entries", "Vision embedding cache entries",
+                   "gauge", double(vc.entries));
+            metric("citrusmaxima_vision_cache_bytes", "Vision embedding cache bytes", "gauge",
+                   double(vc.bytes));
+        }
         if (g.available) {
             metric("citrusmaxima_gpu_vram_used_bytes", "GPU VRAM used bytes", "gauge",
                    double(g.vram_used_bytes));
@@ -1476,6 +1778,9 @@ struct CitrusServer::Impl {
             std::lock_guard<std::mutex> lk(state_mu);
             metric("citrusmaxima_requests_total", "Completed requests", "counter", double(requests_total));
             metric("citrusmaxima_request_errors_total", "Failed requests", "counter", double(errors_total));
+            metric("citrusmaxima_requests_cancelled_total",
+                   "Requests aborted by client disconnect", "counter",
+                   double(cancellations_total));
         }
         return out;
     }
@@ -1769,6 +2074,17 @@ struct CitrusServer::Impl {
             }
         }
         p.seed = body.has("seed") ? body.get_int("seed", -1) : -1;
+        {
+            const Json* jie = body.find("ignore_eos");
+            if (jie && !jie->is_null()) {
+                if (!jie->is_bool()) {
+                    record_request_error();
+                    resp.send_error(400, "ignore_eos must be a boolean");
+                    return false;
+                }
+                p.ignore_eos = jie->b;
+            }
+        }
         int64_t req_max = body.has("max_completion_tokens")
                               ? body.get_int("max_completion_tokens", opts.default_max_tokens)
                               : body.get_int("max_tokens", opts.default_max_tokens);
@@ -1829,25 +2145,52 @@ struct CitrusServer::Impl {
         const std::string rid = make_short_id(p.is_chat ? "chatcmpl-" : "cmpl-");
         const int64_t created = unix_now_s();
 
+        // ---- Multimodal preparation (vision encode/cache + prompt expansion) ----
+        // Runs before prefix-anchor lookup so multimodal requests participate in
+        // the same anchor machinery as text-only requests. The anchor key
+        // sequence uses hash-derived sentinels for image spans, so identical
+        // history matches while different images at the same position never do.
+        const bool is_mm = !p.image_refs.empty();
+        MultimodalPrep mm_prep;
+        bool prep_ok = true;
+        std::string prep_err;
+        if (is_mm) {
+            GenRequest prep_req;
+            prep_req.prompt_tokens = p.prompt_ids;
+            prep_req.image_refs = p.image_refs;
+            if (!backend.prepare_multimodal(prep_req, mm_prep, prep_err)) prep_ok = false;
+        }
+        const std::vector<uint32_t>& key_seq =
+            (is_mm && prep_ok) ? mm_prep.prefix_key : p.prompt_ids;
+
         // ---- O8 prefix anchor restore ----
         IPrefixStateBackend* ps = backend.prefix_state();
         bool restore_ok = false;
         size_t resume_prefix_len = 0;
         uint64_t matched_anchor_id = 0;
-        if (ps && anchors.capacity() > 0 && p.image_refs.empty() && !p.prompt_ids.empty()) {
+        if (prep_ok && ps && anchors.capacity() > 0 && !key_seq.empty()) {
             const PrefixAnchorCache::Match m =
-                anchors.match_longest(p.prompt_ids.data(), p.prompt_ids.size());
+                anchors.peek_longest(key_seq.data(), key_seq.size());
             if (m.hit) {
                 std::string rerr;
                 if (anchors.restore(*ps, m.anchor_id, rerr)) {
                     restore_ok = true;
                     resume_prefix_len = m.prefix_len;
                     matched_anchor_id = m.anchor_id;
+                    // Record hit/saved tokens ONLY after restore succeeded.
+                    anchors.record_hit(m.prefix_len);
                     // This request will overwrite KV pages from
                     // resume_prefix_len onward, so cached anchors extending
                     // past it must be dropped before their pages go stale.
                     anchors.invalidate_longer(resume_prefix_len);
+                } else {
+                    // Matched anchor failed restore: counts as a miss from the
+                    // cache effectiveness perspective (restore_failures already
+                    // incremented inside restore(); engine logs the detail).
+                    anchors.record_miss();
                 }
+            } else {
+                anchors.record_miss();
             }
         }
         // Single-stream VRAM KV safety: a request that cannot resume from an
@@ -1855,26 +2198,26 @@ struct CitrusServer::Impl {
         // arena, invalidating every previously captured anchor's prefix KV
         // pages. Drop stale anchors before the cold prefill; this request's
         // periodic checkpoints capture fresh anchors while its KV is built.
-        if (ps && anchors.capacity() > 0 && !restore_ok) anchors.clear();
+        if (prep_ok && ps && anchors.capacity() > 0 && !restore_ok) anchors.clear();
         std::vector<size_t> capture_positions;
-        if (ps && anchors.capacity() > 0 && p.image_refs.empty()) {
+        if (prep_ok && ps && anchors.capacity() > 0) {
             // Only request snapshots on the backend's exact cold-prefill chunk
             // grid. Unaligned positions (typically the trailing prompt_len) are
             // refused by the engine for bit-exactness reasons; filtering them
             // here avoids pointless snapshot attempts and any anchor churn.
+            // Multi-scale selection (B2): retain an early base/turn anchor,
+            // evenly spaced milestones across the interior, and the newest
+            // anchors near the prompt end, so a later reasoning-stripped turn
+            // that diverges mid-conversation still finds a pre-divergence
+            // anchor to restore. The cache-aware variant fills free slots
+            // without evicting resident milestones and bounds the batch when
+            // the pool is already full.
             const int raw_align = backend.prefix_anchor_alignment();
             const size_t align = raw_align > 0 ? size_t(raw_align) : 1;
-            const auto pos =
-                PrefixAnchorCache::periodic_positions(p.prompt_ids.size(), opts.anchor_stride);
-            for (size_t pp : pos) {
-                if (pp <= resume_prefix_len || pp > p.prompt_ids.size()) continue;
-                if (align > 1 && (pp % align) != 0) continue;
-                capture_positions.push_back(pp);
-            }
-            if (capture_positions.size() > anchors.capacity()) {
-                capture_positions.erase(capture_positions.begin(),
-                                        capture_positions.end() - anchors.capacity());
-            }
+            const std::vector<size_t> existing_anchors = anchors.anchor_prefix_lens();
+            capture_positions = PrefixAnchorCache::select_capture_positions(
+                key_seq.size(), resume_prefix_len, opts.anchor_stride, align, anchors.capacity(),
+                existing_anchors);
         }
 
         const bool use_parser = p.is_chat;
@@ -1891,6 +2234,17 @@ struct CitrusServer::Impl {
         GenerationMetrics gm;
         std::string gerr;
         bool gen_ok = false;
+        bool gen_cancelled = false;
+        // Non-blocking client-liveness probe polled between prefill chunks and
+        // decode rounds; latches client_closed on first disconnect.
+        auto client_gone = [&]() -> bool {
+            if (client_closed) return true;
+            if (resp.client_closed()) {
+                client_closed = true;
+                return true;
+            }
+            return false;
+        };
 
         auto make_chunk = [&]() {
             Json chunk = Json::object();
@@ -2001,6 +2355,9 @@ struct CitrusServer::Impl {
             }
             StopStringFilter stop_filter(p.stop_strings);
             Tokenizer::IncrementalDecoder raw_dec;
+            const int attempt_prompt_n =
+                (is_mm && prep_ok) ? int(mm_prep.expanded_tokens.size())
+                                   : int(p.prompt_ids.size());
 
             auto emit_deltas_att = [&](const std::vector<Tokenizer::StreamDelta>& deltas) {
                 for (const auto& d : deltas) {
@@ -2078,7 +2435,8 @@ struct CitrusServer::Impl {
             auto handle_generated_token = [&](uint32_t id) -> bool {
                 if (client_closed) return false;
                 const int iid = int(id);
-                if (iid == tok.id_endoftext() || iid == tok.id_im_end()) {
+                if (!p.ignore_eos &&
+                    (iid == tok.id_endoftext() || iid == tok.id_im_end())) {
                     A.stop_hit = true;
                     return false;
                 }
@@ -2129,11 +2487,12 @@ struct CitrusServer::Impl {
                         1e-6, std::chrono::duration<double>(SteadyClock::now() - A.t_first_token)
                                   .count());
                     std::lock_guard<std::mutex> lk(state_mu);
-                    live_prompt_tokens = int(p.prompt_ids.size());
+                    live_state = 2;
+                    live_prompt_tokens = attempt_prompt_n;
                     live_gen_tokens = A.emitted_tokens;
                     if (!A.prefill_live_set) {
                         const double tt = std::max(1e-6, A.first_token_elapsed);
-                        live_prefill_tok_s = double(p.prompt_ids.size()) / tt;
+                        live_prefill_tok_s = double(attempt_prompt_n) / tt;
                         A.prefill_live_set = true;
                     }
                     live_decode_tok_s =
@@ -2163,26 +2522,31 @@ struct CitrusServer::Impl {
             greq.frequency_penalty = p.frequency_penalty;
             greq.repetition_penalty = p.repetition_penalty;
             greq.seed = p.seed >= 0 ? p.seed + attempt : p.seed;
+            greq.ignore_eos = p.ignore_eos;
             greq.stop_strings = p.stop_strings;
             greq.stop_token_ids = {uint32_t(tok.id_endoftext()), uint32_t(tok.id_im_end())};
             greq.resume_prefix_len = att_resume;
-            greq.prefix_cache = (ps && p.image_refs.empty()) ? &anchors : nullptr;
+            greq.prefix_cache = ps ? &anchors : nullptr;
             greq.capture_positions = capture_positions;
             greq.request_seq = request_seq.fetch_add(1);
             greq.image_refs = p.image_refs;
+            greq.multimodal = (is_mm && prep_ok) ? &mm_prep : nullptr;
 
             GenCallbacks gcb;
             gcb.on_token = [&](uint32_t id, int) -> bool {
                 return handle_generated_token(id);
             };
+            gcb.is_cancelled = [&]() -> bool {
+                return client_gone();
+            };
             std::string last_capture_err;
             gcb.on_anchor_checkpoint = [&](size_t pos) -> bool {
-                if (!ps || !greq.prefix_cache || pos == 0 || pos > p.prompt_ids.size()) return true;
+                if (!ps || !greq.prefix_cache || pos == 0 || pos > key_seq.size()) return true;
                 PrefixStateMeta meta;
-                meta.flags = 0;
+                meta.flags = (is_mm && prep_ok) ? 8u : 0u;  // bit3: multimodal M-RoPE metadata
                 meta.created_unix_ms = unix_now_ms();
                 std::string cerr;
-                (void)anchors.capture(*ps, p.prompt_ids.data(), pos, meta, nullptr, cerr);
+                (void)anchors.capture(*ps, key_seq.data(), pos, meta, nullptr, cerr);
                 if (!cerr.empty()) {
                     last_capture_err = cerr;
                     std::fprintf(stderr, "[anchor] capture pos=%zu failed: %s\n", pos,
@@ -2216,7 +2580,11 @@ struct CitrusServer::Impl {
         AttemptState accepted;
         int stream_total_emitted = 0;
         int stream_total_reasoning = 0;
-        for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        if (!prep_ok) {
+            gerr = prep_err;
+            gen_ok = false;
+        }
+        for (int attempt = 0; prep_ok && attempt < max_attempts; ++attempt) {
             const bool final_attempt = (attempt == max_attempts - 1);
             const bool strict = p.is_chat && p.validate_tools && !final_attempt;
             const bool live = (attempt == 0);
@@ -2224,6 +2592,7 @@ struct CitrusServer::Impl {
             run_attempt(attempt, live, strict, A);
             if (!A.ok) {
                 gerr = A.gerr;
+                gen_cancelled = A.gm.cancelled || A.gerr == "cancelled";
                 accepted = std::move(A);
                 gen_ok = false;
                 break;
@@ -2313,13 +2682,44 @@ struct CitrusServer::Impl {
         }
         const bool ok = gen_ok;
         const auto t_end = SteadyClock::now();
-        if (!ok && ps && anchors.capacity() > 0) anchors.clear();
+        const bool cancelled = gen_cancelled || client_closed;
+        if (!ok && !cancelled && ps && anchors.capacity() > 0) anchors.clear();
+
+        if (cancelled) {
+            // Client disconnected/aborted: unwind cleanly. Keep valid prefix
+            // anchors and do NOT overwrite last_request / tps_history with a
+            // bogus aborted prefill/decode sample.
+            {
+                std::lock_guard<std::mutex> lk(state_mu);
+                ++cancellations_total;
+            }
+            const double elapsed_s = std::chrono::duration<double>(t_end - t_request).count();
+            const int fallback_prompt_n =
+                (is_mm && prep_ok) ? int(mm_prep.expanded_tokens.size())
+                                   : int(p.prompt_ids.size());
+            const int cached_n = restore_ok ? int(resume_prefix_len) : 0;
+            const std::string ts = utc_iso_ms_now();
+            std::fprintf(stdout,
+                         "[req %s] id=%s prompt=%d cached=%d suffix=%d finish=cancelled "
+                         "elapsed_ms=%.1f\n",
+                         ts.c_str(), rid.c_str(), fallback_prompt_n, cached_n,
+                         std::max(0, fallback_prompt_n - cached_n), elapsed_s * 1000.0);
+            std::fflush(stdout);
+            if (p.stream) (void)resp.end_stream();
+            return;
+        }
 
         if (!ok) {
             record_request_error();
             const std::string emsg = gerr.empty() ? "generation failed" : gerr;
             const bool client_err = backend.is_client_error(gerr);
             const char* etype = client_err ? "invalid_request_error" : "server_error";
+            std::fprintf(stdout, "[req %s] id=%s prompt=%d error finish=error detail=%s\n",
+                         utc_iso_ms_now().c_str(), rid.c_str(),
+                         (is_mm && prep_ok) ? int(mm_prep.expanded_tokens.size())
+                                            : int(p.prompt_ids.size()),
+                         emsg.c_str());
+            std::fflush(stdout);
             if (p.stream) {
                 if (!client_closed) {
                     Json er = Json::object();
@@ -2341,13 +2741,26 @@ struct CitrusServer::Impl {
         const double total_s = std::chrono::duration<double>(t_end - t_request).count();
         const double wall_ttft = saw_first_token ? first_token_elapsed : total_s;
         const double wall_decode = std::max(0.0, total_s - wall_ttft);
-        const int prompt_n = gm.prompt_tokens > 0 ? gm.prompt_tokens : int(p.prompt_ids.size());
+        const int fallback_prompt_n =
+            (is_mm && prep_ok) ? int(mm_prep.expanded_tokens.size()) : int(p.prompt_ids.size());
+        const int prompt_n = gm.prompt_tokens > 0 ? gm.prompt_tokens : fallback_prompt_n;
         const double prefill_s = gm.prefill_s > 0 ? gm.prefill_s : wall_ttft;
         const double prefill_tps =
             gm.prefill_tok_s > 0
                 ? gm.prefill_tok_s
                 : (prefill_s > 0 ? double(prompt_n) / prefill_s : 0.0);
-        const double ttft_s = gm.ttft_s > 0 ? gm.ttft_s : wall_ttft;
+        const double vision_s =
+            is_mm ? (gm.vision_s > 0 ? gm.vision_s : mm_prep.vision_s) : 0.0;
+        const bool vision_hit =
+            is_mm ? (gm.vision_cache_hit || mm_prep.vision_cache_hit) : false;
+        const int vision_tokens =
+            is_mm ? (gm.vision_tokens > 0 ? gm.vision_tokens : mm_prep.image_tokens) : 0;
+        // Accurate wall-true TTFT: measured from t_request (before vision
+        // encode/prefix lookup/queue wait) to the first emitted token. Fall back
+        // to engine prefill + vision when no token was emitted live.
+        const double ttft_s =
+            saw_first_token ? wall_ttft
+                            : (gm.ttft_s > 0 ? gm.ttft_s + vision_s : total_s);
         const double decode_s = gm.decode_s > 0 ? gm.decode_s : wall_decode;
         double decode_tps = gm.decode_tok_s;
         if (!(decode_tps > 0)) {
@@ -2359,6 +2772,7 @@ struct CitrusServer::Impl {
         const bool prefix_hit = restore_ok || gm.prefix_hit;
         const int prefix_hit_tokens =
             restore_ok ? int(resume_prefix_len) : gm.prefix_hit_tokens;
+        const int suffix_tokens = std::max(0, prompt_n - prefix_hit_tokens);
 
         std::string finish_reason;
         if (!all_tool_calls.empty()) {
@@ -2397,8 +2811,14 @@ struct CitrusServer::Impl {
         timings.set("prefix_hit", Json::boolean(prefix_hit));
         timings.set("prefix_hit_tokens", Json::integer(prefix_hit_tokens));
         timings.set("cache_n", Json::integer(prefix_hit_tokens));
+        timings.set("vision_ms", Json::number(vision_s * 1000.0));
+        timings.set("vision_cache_hit", Json::boolean(vision_hit));
+        timings.set("vision_tokens", Json::integer(vision_tokens));
 
         // ---- Update stats state ----
+        const std::string status_str = (gen_cancelled || client_closed) ? "cancelled" : "ok";
+        const double duration_s = secs_since(t_request);
+        const double effective_prefill_tps = prefill_s > 0 ? double(prompt_n) / prefill_s : 0.0;
         {
             std::lock_guard<std::mutex> lk(state_mu);
             live_prefill_tok_s = prefill_tps;
@@ -2412,20 +2832,55 @@ struct CitrusServer::Impl {
             }
             last.valid = true;
             last.id = rid;
+            last.status = status_str;
             last.prompt_tokens = prompt_n;
             last.generated_tokens = emitted_tokens;
             last.reasoning_tokens = reasoning_tokens;
+            last.cached_tokens = prefix_hit_tokens;
             last.prefill_s = prefill_s;
             last.prefill_tok_s = prefill_tps;
+            last.effective_prefill_tok_s = effective_prefill_tps;
             last.decode_s = decode_s;
             last.decode_tok_s = decode_tps;
             last.ttft_s = ttft_s;
+            last.duration_s = duration_s;
             last.spec_active = spec_active;
             last.spec_accept_rate = spec_rate;
             last.prefix_hit = prefix_hit;
             last.prefix_hit_tokens = prefix_hit_tokens;
+            last.vision_s = vision_s;
+            last.vision_cache_hit = vision_hit;
+            last.vision_tokens = vision_tokens;
             last.finish_reason = finish_reason;
+            RecentRequestInfo rec;
+            rec.time = utc_iso_ms_now();
+            rec.status = status_str;
+            rec.prompt = prompt_n;
+            rec.cached = prefix_hit_tokens;
+            rec.output = emitted_tokens;
+            rec.decode_tps = decode_tps;
+            rec.ttft_s = ttft_s;
+            rec.duration_s = duration_s;
+            rec.domain = "none";
+            rec.domain_id = -1;
+            rec.hit_rate = 0.0;
+            rec.promote_swaps = 0;
+            recent_requests.push_back(rec);
+            if (recent_requests.size() > 8) recent_requests.erase(recent_requests.begin());
             ++requests_total;
+        }
+        // Per-request access log (one crisp line to stdout -> live log file).
+        {
+            const std::string ts = utc_iso_ms_now();
+            std::fprintf(stdout,
+                         "[req %s] id=%s prompt=%d cached=%d suffix=%d vision_ms=%.1f "
+                         "vision_hit=%d prefill_ms=%.1f decode_ms=%.1f decode_tps=%.1f "
+                         "ttft_ms=%.1f spec_active=%d spec_accept=%.3f finish=%s\n",
+                         ts.c_str(), rid.c_str(), prompt_n, prefix_hit_tokens, suffix_tokens,
+                         vision_s * 1000.0, vision_hit ? 1 : 0, prefill_s * 1000.0,
+                         decode_s * 1000.0, decode_tps, ttft_s * 1000.0,
+                         spec_active ? 1 : 0, spec_rate, finish_reason.c_str());
+            std::fflush(stdout);
         }
 
         // ---- Final wire response ----
@@ -2511,6 +2966,12 @@ void CitrusServer::register_routes(HttpServer& server) {
 
 void CitrusServer::handle_request(const HttpRequest& req, HttpResponder& resp) {
     Impl& im = *impl_;
+    // CORS preflight: handled before route/method checks so browsers can probe
+    // any endpoint without an authenticated request body.
+    if (req.method == "OPTIONS") {
+        resp.send_no_content();
+        return;
+    }
     const std::string& path = req.path;
     if (path == "/health") {
         if (req.method != "GET") {

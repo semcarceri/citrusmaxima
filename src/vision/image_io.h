@@ -55,6 +55,11 @@ bool decode_image_file(const std::string& path, rgb_image& out, std::string& err
 
 // Base64 / data URI helpers.
 bool base64_decode(const std::string& in, std::vector<uint8_t>& out, std::string& err);
+// Resolves an image reference to the raw encoded image bytes (data URI base64
+// payload, local file contents, or raw base64 payload) without decoding pixels.
+// Used for content-hash vision embedding cache keys.
+bool resolve_image_ref_bytes(const std::string& ref, std::vector<uint8_t>& bytes,
+                             std::string& err);
 // Accepts "data:image/...;base64,....", "file://path", a local path, or raw base64.
 bool decode_image_ref(const std::string& ref, rgb_image& out, std::string& err);
 

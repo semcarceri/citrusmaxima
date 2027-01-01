@@ -2994,7 +2994,11 @@ bool router_shared_scratch_init(RouterSharedScratch& s, int Tmax, cudaStream_t s
         Q4_CUDA_TRY(cudaMalloc(&s.top_ids, size_t(tr) * 8 * sizeof(int32_t)));
         Q4_CUDA_TRY(cudaMalloc(&s.top_weights, size_t(tr) * 8 * sizeof(float)));
         Q4_CUDA_TRY(cudaMalloc(&s.is_cold, size_t(tr) * 8));
-        Q4_CUDA_TRY(cudaMalloc(&s.router_gate_out, size_t(Tmax) * 257 * sizeof(float)));
+        // W5A: router sub-slices may exceed the shared-expert compute Tmax
+        // (up to the full prefill route chunk `tr`), so size the router
+        // output for max(Tmax, tr) rows to avoid overrunning on large chunks.
+        const int rg_rows = (tr > Tmax) ? tr : Tmax;
+        Q4_CUDA_TRY(cudaMalloc(&s.router_gate_out, size_t(rg_rows) * 257 * sizeof(float)));
         Q4_CUDA_TRY(cudaMalloc(&s.route_hot_slot, size_t(tr) * 8 * sizeof(int16_t)));
         Q4_CUDA_TRY(cudaMalloc(&s.route_cold_slot, size_t(tr) * 8 * sizeof(int16_t)));
         Q4_CUDA_TRY(cudaMalloc(&s.sh_gate, size_t(Tmax) * 512 * sizeof(float)));
@@ -3337,11 +3341,14 @@ constexpr int kB = 4096;   // 16 token-tiles * 32 lanes * 8 B (B fragments)
 constexpr int kWS = 128;   // 4 row-tiles * 8 u32 (half2 weight scales)
 constexpr int kBS = 512;   // 128 tokens * 4 B (activation scales)
 constexpr int kStage = kA + kB + kWS + kBS;
+// L3: 3-stage ring (2 blocks prefetched) with wait_group 1 so issue(b+2)
+// overlaps compute(b) just like pipe2/pair kernels.
 struct alignas(16) Smem {
-    uint8_t ring[2][kStage];
+    uint8_t ring[3][kStage];
 };
 __device__ __forceinline__ void commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 __device__ __forceinline__ void wait0() { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
+__device__ __forceinline__ void wait1() { asm volatile("cp.async.wait_group 1;\n" ::: "memory"); }
 }  // namespace q8pf
 
 template <DenseQuant Q, int EPI, bool QKVZ>
@@ -3434,7 +3441,13 @@ __global__ void __launch_bounds__(256, 2) q8_gemm_prefill_pipe_kernel(
         q8pf::commit();
     };
 
+    // Prefetch blocks 0 and 1 (keep exactly 2 cp.async groups in flight even
+    // for a degenerate nb == 1 matrix by committing an empty second group).
     issue(0, 0);
+    if (nb > 1) issue(1, 1);
+    else q8pf::commit();
+    int cur_stage = 0;
+    int pf_stage = 2;
 
     float acc[2][4][4];
     float sum[2][4][4];
@@ -3455,10 +3468,19 @@ __global__ void __launch_bounds__(256, 2) q8_gemm_prefill_pipe_kernel(
 #pragma unroll
                 for (int k = 0; k < 4; ++k) acc[mt][nt][k] = 0.0f;
         for (int b = b0; b < b1; ++b) {
-            q8pf::wait0();
+            // L3: wait_group 1 retires block b's group while b+1 (and after
+            // issue, b+2) stay in flight; __syncthreads also guarantees every
+            // thread finished reading stage (b-1)%3 before issue(b+2) reuses
+            // it. Arithmetic order (segments 0..7, ascending b fmaf) is
+            // unchanged.
+            q8pf::wait1();
             __syncthreads();
-            if (b + 1 < nb) issue(b + 1, (b + 1) & 1);
-            const uint8_t* sp = sh.ring[b & 1];
+            const int pf = b + 2;
+            if (pf < nb) issue(pf, pf_stage);
+            else q8pf::commit();
+            if (++pf_stage == 3) pf_stage = 0;
+            const uint8_t* sp = sh.ring[cur_stage];
+            if (++cur_stage == 3) cur_stage = 0;
             const uint2* sB = reinterpret_cast<const uint2*>(sp + q8pf::kA);
             const uint32_t* sWS =
                 reinterpret_cast<const uint32_t*>(sp + q8pf::kA + q8pf::kB);
@@ -3756,7 +3778,8 @@ __global__ void __launch_bounds__(256, 2) q8_gemm_prefill_pipe2_kernel(
     };
 
     issue(0, 0);
-    issue(1, 1);
+    if (nb > 1) issue(1, 1);
+    else asm volatile("cp.async.commit_group;\n" ::: "memory");
     int cur_stage = 0;
     int pf_stage = 2;
     float acc[2][NT][4];
@@ -3918,6 +3941,8 @@ __global__ void __launch_bounds__(256, 2) q8_gemm_prefill_pipe2_kernel(
 // segment, segmented register sum, scatter epilogue). MODE: 0 single matrix,
 // 1 combined qkv+z split output, 2 two independent matrices sharing x (fused
 // shared expert gate+up). Requires nb % 16 == 0 and O/O0/O1 multiples of 128.
+// NOTE: W5A A/B measured the 64x128 retile slower on 32K prefill (dense
+// components +5..19%); restored the 128x64 tile which measured faster.
 template <DenseQuant Q, int EPI, int MODE>
 __global__ void __launch_bounds__(256, 2) q8_gemm_prefill_pair_kernel(
     const uint4* __restrict__ wp0, const uint8_t* __restrict__ wh0,
@@ -3946,7 +3971,7 @@ __global__ void __launch_bounds__(256, 2) q8_gemm_prefill_pair_kernel(
     const uint8_t* wh = wh0;
     const uint32_t* ws = ws0;
     if constexpr (MODE == 2) {
-        const int nt0 = O0 / 128;
+        const int nt0 = O0 / BM;
         if (tile0 >= nt0) {
             tile_local = tile0 - nt0;
             wp = wp1; wh = wh1; ws = ws1;
@@ -3963,7 +3988,7 @@ __global__ void __launch_bounds__(256, 2) q8_gemm_prefill_pair_kernel(
             cp_async_cg_16(sp + kA + (l * 32 + 2 * c) * 8, src);
         }
         if constexpr (Q == Q8) {
-            if (tid < 256) {
+            if (tid < NTILES * 32) {
                 const int gt = tid >> 5, lw = tid & 31;
                 const uint4* src = wp + ((size_t(gtile_base + gt) * size_t(nb) + size_t(b)) * 32 + lw);
                 cp_async_cg_16(sp + (gt * 32 + lw) * 16, src);
@@ -4014,6 +4039,7 @@ __global__ void __launch_bounds__(256, 2) q8_gemm_prefill_pair_kernel(
 #pragma unroll
     for (int ps = 0; ps < PSTAGES - 1; ++ps) {
         if (ps < npairs) issue_pair(ps, ps);
+        else asm volatile("cp.async.commit_group;\n" ::: "memory");
     }
     int curp = 0, pfp = PSTAGES - 1;
     float acc[2][NT][4], sum[2][NT][4];
@@ -4161,8 +4187,8 @@ __global__ void __launch_bounds__(256, 2) q8_gemm_prefill_pair_kernel(
                     }
                 }
             } else if constexpr (MODE == 2) {
-                float* yo = (tile0 >= O0 / 128) ? y1 : y0;
-                const size_t os = (tile0 >= O0 / 128) ? size_t(O1) : size_t(O0);
+                float* yo = (tile0 >= O0 / BM) ? y1 : y0;
+                const size_t os = (tile0 >= O0 / BM) ? size_t(O1) : size_t(O0);
                 if (t0 < M) {
                     yo[size_t(t0) * os + row0] = v00;
                     yo[size_t(t0) * os + row8] = v10;
@@ -4635,39 +4661,26 @@ __global__ void prefill_gate_scale_kernel(const float* __restrict__ gate_vals,
 // 2-row/pair warp layout, same fmaf order and split-sum order).
 //
 // Phase 8D: reworked for speed while preserving that exact bit order. Each
-// warp still owns one K split (2 chunks of 256) and reduces its 32 lanes with
-// the exact 16/8/4/2/1 xor tree, but now handles R=8 output rows per warp
-// (x loads reused 8x) and TT=8 tokens per block; weights are loaded with
-// cached ld.global.nc (__ldg) instead of streaming .cs and held as packed
-// half2 words. A 128-thread block covers 8 rows x 8 tokens. Per-(row,token)
-// accumulate sequence is unchanged: chunk 0 (8 ascending fmaf), chunk 1
-// (8 ascending fmaf), xor tree, then splits 0..3 summed in order. (~2.1x
-// faster than the original kernel at equal latency/bit-exact outputs; the
-// earlier 8D TC router used f16 hi/lo MMA accumulation, which is not bit-
-// identical to the decode-order FP32 sum and shifted prefill PPL/routes.)
-__global__ void __launch_bounds__(256) router_prefill_exact_kernel(
+// warp owns one K split (2 chunks of 256) and reduces its 32 lanes with the
+// exact 16/8/4/2/1 xor tree, handles 4 output rows x 8 tokens. W5A: 128-thread
+// CTA = 4 row-tiles x 1 token group (block covers 16 rows x 8 tokens); A/B
+// measured 0.1787 vs 0.1874 ms/call (M=512) at bit-identical outputs.
+// Per-(row,token) accumulate sequence is unchanged: chunk 0 (8 ascending fmaf),
+// chunk 1 (8 ascending fmaf), xor tree, then splits 0..3 summed in order.
+__global__ void __launch_bounds__(128, 4) router_prefill_exact_kernel(
     const uint16_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
     int M) {
     constexpr int O = 257;
     constexpr int I = Qwen4Config::kHidden;  // 2048
-    // P13R: half-warp leaf pairing. Each half-warp (16 lanes) computes one
-    // 4-row x 4-token output group per warp slot; lane l owns leaves l and
-    // l+16 of each 256-element K chunk (same 8-element ascending fmaf leaves
-    // as before). The exact 16/8/4/2/1 xor tree is reproduced by the in-thread
-    // leaf pair add (xor16) followed by xor 8/4/2/1 within the 16-lane half,
-    // and splits are summed in order ((sp0+sp1)+sp2)+sp3 -> bit-identical.
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int half = lane >> 4;
-    const int lid = lane & 15;
-    const int rowtile = warp & 3;
-    const int tokgrp = warp >> 2;
+    const int rowtile = warp;
     const int rows_base = int(blockIdx.x) * 16 + rowtile * 4;
-    const int tokbase = int(blockIdx.y) * 16 + tokgrp * 8;
-    __shared__ float sp[8][2][4][4][4];
-    float accA[4][4], accB[4][4];
-    auto do_leaf = [&](int ch, int leaf, float (&acc)[4][4]) {
-        const int off = ch * 256 + (lid + leaf * 16) * 8;
+    const int tokbase = int(blockIdx.y) * 8;
+    __shared__ float sp[4][4][8][4];  // [warp][ks][token 0..7][row 0..3]
+    float acc[4][8];
+    auto do_chunk = [&](int ch) {
+        const int off = ch * 256 + lane * 8;
         float wf[4][8];
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
@@ -4683,8 +4696,8 @@ __global__ void __launch_bounds__(256) router_prefill_exact_kernel(
             wf[r][4] = f2.x; wf[r][5] = f2.y; wf[r][6] = f3.x; wf[r][7] = f3.y;
         }
 #pragma unroll
-        for (int tl = 0; tl < 4; ++tl) {
-            const int tok = tokbase + half * 4 + tl;
+        for (int t = 0; t < 8; ++t) {
+            const int tok = tokbase + t;
             float4 x0 = make_float4(0.f, 0.f, 0.f, 0.f);
             float4 x1 = x0;
             if (tok < M) {
@@ -4694,7 +4707,7 @@ __global__ void __launch_bounds__(256) router_prefill_exact_kernel(
             }
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                float v = acc[r][tl];
+                float v = acc[r][t];
                 v = fmaf(wf[r][0], x0.x, v);
                 v = fmaf(wf[r][1], x0.y, v);
                 v = fmaf(wf[r][2], x0.z, v);
@@ -4703,7 +4716,7 @@ __global__ void __launch_bounds__(256) router_prefill_exact_kernel(
                 v = fmaf(wf[r][5], x1.y, v);
                 v = fmaf(wf[r][6], x1.z, v);
                 v = fmaf(wf[r][7], x1.w, v);
-                acc[r][tl] = v;
+                acc[r][t] = v;
             }
         }
     };
@@ -4711,38 +4724,33 @@ __global__ void __launch_bounds__(256) router_prefill_exact_kernel(
 #pragma unroll
         for (int r = 0; r < 4; ++r)
 #pragma unroll
-            for (int t = 0; t < 4; ++t) { accA[r][t] = 0.f; accB[r][t] = 0.f; }
-#pragma unroll
-        for (int cc = 0; cc < 2; ++cc) {
-            const int ch = ks * 2 + cc;
-            do_leaf(ch, 0, accA);
-            do_leaf(ch, 1, accB);
-        }
+            for (int t = 0; t < 8; ++t) acc[r][t] = 0.f;
+        do_chunk(ks * 2 + 0);
+        do_chunk(ks * 2 + 1);
 #pragma unroll
         for (int r = 0; r < 4; ++r)
 #pragma unroll
-            for (int tl = 0; tl < 4; ++tl) {
-                float v = accA[r][tl] + accB[r][tl];
+            for (int t = 0; t < 8; ++t) {
+                float v = acc[r][t];
+                v += __shfl_xor_sync(0xffffffffu, v, 16);
                 v += __shfl_xor_sync(0xffffffffu, v, 8);
                 v += __shfl_xor_sync(0xffffffffu, v, 4);
                 v += __shfl_xor_sync(0xffffffffu, v, 2);
                 v += __shfl_xor_sync(0xffffffffu, v, 1);
-                if (lid == 0) sp[warp][half][ks][r][tl] = v;
+                if (lane == 0) sp[warp][ks][t][r] = v;
             }
     }
+    __syncwarp();
     {
-        const int slot = lane & 15;
-        const int h = lane >> 4;
-        const int r = slot & 3;
-        const int tl = slot >> 2;
+        const int r = lane & 3;
+        const int t = lane >> 2;
         const int gr = rows_base + r;
-        const int gt = tokbase + h * 4 + tl;
+        const int gt = tokbase + t;
         if (gr < O && gt < M) {
-            const float* p0 = &sp[warp][h][0][r][tl];
-            float v = p0[0];
-            v += p0[16];
-            v += p0[32];
-            v += p0[48];
+            float v = sp[warp][0][t][r];
+            v += sp[warp][1][t][r];
+            v += sp[warp][2][t][r];
+            v += sp[warp][3][t][r];
             y[size_t(gt) * size_t(O) + size_t(gr)] = v;
         }
     }
@@ -4871,11 +4879,24 @@ void router_prefill_launch(const uint16_t* router_gate_f16, const float* x, int 
                            RouterSharedScratch& s, const int16_t* hot_slot_map,
                            const int16_t* cold_slot_map, cudaStream_t stream,
                            int16_t* route_ids_out, float* gate_scalars_out) {
+    // Wave 6A B2: hi/lo FP16 Tensor-Core router (reuses the tiled f16
+    // prefill GEMM: BM=64 rows x BN=32 tokens, hi+lo x split, 2-term MMA).
+    // relL2 ~5e-6 vs FP32 reference; PPL-gated (Q3_K <= 2.9112, EXL3 <= 2.9196).
+    // Q4_ROUTER_TC=0 restores the exact FP32-order kernel for A/B / fallback.
+    static const bool use_tc = []() {
+        const char* e = std::getenv("Q4_ROUTER_TC");
+        return !(e && e[0] == '0');
+    }();
     subprof_begin("p.rt.linear", stream);
     if (M > 0) {
-        const dim3 rgrid((257 + 15) / 16, (M + 15) / 16);
-        router_prefill_exact_kernel<<<rgrid, 256, 0, stream>>>(
-            router_gate_f16, x, s.router_gate_out, M);
+        if (use_tc) {
+            f16_linear_prefill_launch(router_gate_f16, 257, Qwen4Config::kHidden, x, M, 257,
+                                      s.router_gate_out, stream);
+        } else {
+            const dim3 rgrid((257 + 15) / 16, (M + 7) / 8);
+            router_prefill_exact_kernel<<<rgrid, 128, 0, stream>>>(
+                router_gate_f16, x, s.router_gate_out, M);
+        }
     }
     subprof_end("p.rt.linear", stream);
     subprof_begin("p.rt.topk", stream);

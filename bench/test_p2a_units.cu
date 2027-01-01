@@ -4759,6 +4759,9 @@ int main(int argc, char** argv) {
             HcPrefillContext pc_hc;
             if (!hc_prefill_context_init(pc_hc, 512, stream, err))
                 throw std::runtime_error(err);
+            // L7: production skips the [M][8192] xn write; enable the test
+            // emission hook so the xn parity gate stays meaningful.
+            pc_hc.emit_xn = true;
             GpuHcContext hcx{};
             const HcGpu& hw = gpu.layers[0].hc_mlp;
             hcx.down_w = hw.down.w;

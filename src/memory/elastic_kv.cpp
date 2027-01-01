@@ -92,6 +92,14 @@ struct ElasticKvAllocator::Impl {
     uint64_t evict_cursor = 0;
     uint64_t yield_cursor = 0;
     ElasticKvStats stats;
+    // Transient vision-yield transaction baseline (captured on the first
+    // yield_vram_until() of a borrow, consumed by restore_yielded()). Only
+    // chunks/slots released inside this borrow are restored, so lent KV
+    // chunks and existing cold evictions stay intact across vision encodes.
+    bool yield_active = false;
+    std::vector<int> yield_base_mapped;              // [expert.size()] chunks
+    std::vector<int> yield_base_hot;                 // [n_layers] hot_limit
+    std::vector<std::vector<int>> yield_base_cold;   // [n_layers] free_cold
 
     // ---- helpers ----
     uint64_t kv_linear_bytes(int layer, int which, int tokens) const {
@@ -276,10 +284,22 @@ struct ElasticKvAllocator::Impl {
         return false;
     }
 
-    // Phase 12C: evict tail slots on one layer and UNMAP + RELEASE (not
-    // recycle) the freed expert chunks so physical VRAM actually returns to
-    // the driver's free pool.  Returns the number of released 2 MiB chunks.
-    bool yield_one_step(int& released, std::string& err) {
+    void snapshot_yield_baseline() {
+        if (yield_active) return;
+        yield_base_mapped.resize(expert.size());
+        for (size_t i = 0; i < expert.size(); ++i)
+            yield_base_mapped[i] = expert[i].mapped;
+        yield_base_hot = hot_limit;
+        yield_base_cold = free_cold;
+        yield_active = true;
+    }
+
+    // Phase 12C: evict tail slots on one layer down to `min_hot` and UNMAP +
+    // RELEASE (not recycle) the freed expert chunks so physical VRAM actually
+    // returns to the driver's free pool. Returns the number of released 2 MiB
+    // chunks. When cb.on_yield is set the cold pool is not touched (the slots
+    // are restored from base_hot_ids by restore_yielded()).
+    bool yield_one_step(int& released, int min_hot, std::string& err) {
         released = 0;
         if (!expert_configured || !expert_ready) {
             err = "elastic_kv: no expert arrays configured for yield";
@@ -289,56 +309,81 @@ struct ElasticKvAllocator::Impl {
         for (int tries = 0; tries < L; ++tries) {
             const int l = int((yield_cursor + uint64_t(tries)) % uint64_t(L));
             const int h = hot_limit[size_t(l)];
-            if (h <= ecfg.hot_floor) continue;
+            if (h <= min_hot) continue;
             const int mapped_chunks = expert_layer_mapped_chunks(l);
             int h_new = h - 1;
             int freed = 0;
-            while (h_new >= ecfg.hot_floor) {
+            while (h_new >= min_hot) {
                 const int need = expert_layer_chunks_required(l, h_new);
                 freed = mapped_chunks - need;
                 if (freed >= 1) break;
                 --h_new;
             }
-            if (h_new < ecfg.hot_floor || freed < 1) continue;
+            if (h_new < min_hot || freed < 1) continue;
             const int n_ev = h - h_new;
-            if (int(free_cold[size_t(l)].size()) < n_ev) {
-                err = "elastic_kv: cold-slot capacity exhausted during yield (layer " +
-                      std::to_string(l) + ", need " + std::to_string(n_ev) + ", free " +
-                      std::to_string(free_cold[size_t(l)].size()) + ")";
-                return false;
-            }
-            if (!cb.on_evict) {
-                err = "elastic_kv: on_evict callback missing";
-                return false;
-            }
-            std::vector<int> popped_cs;
-            popped_cs.reserve(size_t(n_ev));
-            for (int s = h_new; s < h; ++s) {
-                const int e =
-                    cb.slot_expert ? cb.slot_expert(l, s)
-                                   : int(ecfg.base_hot_ids[size_t(l) * size_t(ecfg.n_hot) +
-                                                           size_t(s)]);
-                if (e < 0 || e >= 256) {
-                    err = "elastic_kv: invalid slot occupant during yield (layer " +
-                          std::to_string(l) + " slot " + std::to_string(s) + ")";
-                    for (size_t i = popped_cs.size(); i > 0; --i)
-                        free_cold[size_t(l)].push_back(popped_cs[i - 1]);
+            if (cb.on_yield) {
+                // Validate all occupants before touching any state. The
+                // on_yield hook only clears host slot maps; the base experts
+                // come back via on_restore when restore_yielded() runs.
+                int ids[256];
+                for (int s = h_new; s < h; ++s) {
+                    const int e =
+                        cb.slot_expert ? cb.slot_expert(l, s)
+                                       : int(ecfg.base_hot_ids[size_t(l) * size_t(ecfg.n_hot) +
+                                                               size_t(s)]);
+                    if (e < 0 || e >= 256) {
+                        err = "elastic_kv: invalid slot occupant during yield (layer " +
+                              std::to_string(l) + " slot " + std::to_string(s) + ")";
+                        return false;
+                    }
+                    ids[s - h_new] = e;
+                }
+                for (int s = h_new; s < h; ++s) {
+                    if (!cb.on_yield(l, s, ids[s - h_new], err)) {
+                        if (err.empty()) err = "elastic_kv: on_yield reported failure";
+                        return false;
+                    }
+                }
+            } else {
+                if (int(free_cold[size_t(l)].size()) < n_ev) {
+                    err = "elastic_kv: cold-slot capacity exhausted during yield (layer " +
+                          std::to_string(l) + ", need " + std::to_string(n_ev) + ", free " +
+                          std::to_string(free_cold[size_t(l)].size()) + ")";
                     return false;
                 }
-                if (free_cold[size_t(l)].empty()) {
-                    err = "elastic_kv: cold pool empty during yield";
-                    for (size_t i = popped_cs.size(); i > 0; --i)
-                        free_cold[size_t(l)].push_back(popped_cs[i - 1]);
+                if (!cb.on_evict) {
+                    err = "elastic_kv: on_evict callback missing";
                     return false;
                 }
-                const int cs = free_cold[size_t(l)].back();
-                free_cold[size_t(l)].pop_back();
-                popped_cs.push_back(cs);
-                if (!cb.on_evict(l, s, e, cs, err)) {
-                    if (err.empty()) err = "elastic_kv: on_evict reported failure";
-                    for (size_t i = popped_cs.size(); i > 0; --i)
-                        free_cold[size_t(l)].push_back(popped_cs[i - 1]);
-                    return false;
+                std::vector<int> popped_cs;
+                popped_cs.reserve(size_t(n_ev));
+                for (int s = h_new; s < h; ++s) {
+                    const int e =
+                        cb.slot_expert ? cb.slot_expert(l, s)
+                                       : int(ecfg.base_hot_ids[size_t(l) * size_t(ecfg.n_hot) +
+                                                               size_t(s)]);
+                    if (e < 0 || e >= 256) {
+                        err = "elastic_kv: invalid slot occupant during yield (layer " +
+                              std::to_string(l) + " slot " + std::to_string(s) + ")";
+                        for (size_t i = popped_cs.size(); i > 0; --i)
+                            free_cold[size_t(l)].push_back(popped_cs[i - 1]);
+                        return false;
+                    }
+                    if (free_cold[size_t(l)].empty()) {
+                        err = "elastic_kv: cold pool empty during yield";
+                        for (size_t i = popped_cs.size(); i > 0; --i)
+                            free_cold[size_t(l)].push_back(popped_cs[i - 1]);
+                        return false;
+                    }
+                    const int cs = free_cold[size_t(l)].back();
+                    free_cold[size_t(l)].pop_back();
+                    popped_cs.push_back(cs);
+                    if (!cb.on_evict(l, s, e, cs, err)) {
+                        if (err.empty()) err = "elastic_kv: on_evict reported failure";
+                        for (size_t i = popped_cs.size(); i > 0; --i)
+                            free_cold[size_t(l)].push_back(popped_cs[i - 1]);
+                        return false;
+                    }
                 }
             }
             int rel = 0;
@@ -372,7 +417,8 @@ struct ElasticKvAllocator::Impl {
             released = rel;
             return true;
         }
-        err = "elastic_kv: tail hot-expert yield capacity exhausted (hot_floor=" +
+        err = "elastic_kv: tail hot-expert yield capacity exhausted (min_hot=" +
+              std::to_string(min_hot) + ", hot_floor=" +
               std::to_string(ecfg.hot_floor) + ")";
         return false;
     }
@@ -466,6 +512,11 @@ bool ElasticKvAllocator::init(const ElasticKvConfig& cfg, std::string& err) {
         return false;
     }
     I.cfg = cfg;
+    // Wave 4A: the 64 MiB headroom reserve kept EXL3 at a 12-slot eviction even
+    // at 32K (exact 2 MiB chunk boundaries need 70 fresh chunks = 140 MiB vs
+    // 124 MiB usable). 48 MiB still keeps a large free-VRAM safety margin while
+    // letting the 32K prompt+headroom map with zero hot-expert evictions.
+    if (I.cfg.headroom_bytes > (48ull << 20)) I.cfg.headroom_bytes = 48ull << 20;
     I.max_ctx = (cfg.max_ctx_tokens / cfg.kv_page_size) * cfg.kv_page_size;
     I.init_tokens = std::min(I.max_ctx, cfg.initial_tokens);
     I.init_tokens = std::max(cfg.kv_page_size, (I.init_tokens / cfg.kv_page_size) * cfg.kv_page_size);
@@ -738,6 +789,25 @@ int ElasticKvAllocator::chunks_to_map(int needed_tokens) const {
     }
     return total;
 }
+int ElasticKvAllocator::fresh_token_ceiling(int64_t free_bytes, uint64_t reserve_bytes,
+                                            int upper_tokens) const {
+    const Impl& I = *impl_;
+    if (upper_tokens <= 0) return 0;
+    if (upper_tokens > I.max_ctx) upper_tokens = I.max_ctx;
+    if (free_bytes <= int64_t(reserve_bytes)) return 0;
+    const int64_t budget = free_bytes - int64_t(reserve_bytes);
+    const int64_t max_chunks = budget / int64_t(I.chunk);
+    if (max_chunks <= 0) return 0;
+    if (int64_t(chunks_to_map(upper_tokens)) <= max_chunks) return upper_tokens;
+    int lo = 0, hi = upper_tokens;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (mid <= 0 || int64_t(chunks_to_map(mid)) <= max_chunks) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
 uint64_t ElasticKvAllocator::headroom_bytes() const { return impl_->cfg.headroom_bytes; }
 
 bool ElasticKvAllocator::ensure_tokens(int needed_tokens, std::string& err) {
@@ -794,6 +864,13 @@ bool ElasticKvAllocator::needs_reclaim() const {
 bool ElasticKvAllocator::reclaim(std::string& err) {
     Impl& I = *impl_;
     if (I.kv.empty()) return true;
+    if (I.yield_active) {
+        std::string ye;
+        if (!restore_yielded(ye)) {
+            err = "elastic_kv: reclaim during active yield: " + ye;
+            return false;
+        }
+    }
     const bool any_growth = [&] {
         for (const auto& a : I.kv) {
             if (a.mapped > a.init_chunks) return true;
@@ -811,6 +888,10 @@ bool ElasticKvAllocator::reclaim(std::string& err) {
     }
     if (!any_growth && !any_evict && I.free_handles.empty()) {
         I.mapped_tokens = std::min(I.mapped_tokens, I.init_tokens);
+        // Deterministic sequence reset: restart the eviction round-robin so a
+        // repeated sequence evicts the same layers/slots as the first pass.
+        I.evict_cursor = 0;
+        I.yield_cursor = 0;
         I.refresh_stats();
         return true;
     }
@@ -899,12 +980,18 @@ bool ElasticKvAllocator::reclaim(std::string& err) {
         }
     }
     I.mapped_tokens = I.init_tokens;
+    // Deterministic sequence reset: after reclaim restores every hot slot and
+    // the cold free lists, restart the eviction round-robin so the next
+    // sequence produces the identical hot/cold expert mapping as the first.
+    I.evict_cursor = 0;
+    I.yield_cursor = 0;
     I.refresh_stats();
     return true;
 }
 
 bool ElasticKvAllocator::yield_vram_until(uint64_t target_free_bytes,
-                                          int& chunks_released, std::string& err) {
+                                          int& chunks_released, std::string& err,
+                                          int min_hot_slots) {
     Impl& I = *impl_;
     chunks_released = 0;
     err.clear();
@@ -912,6 +999,11 @@ bool ElasticKvAllocator::yield_vram_until(uint64_t target_free_bytes,
         err = "elastic_kv: yield_vram_until before init";
         return false;
     }
+    int min_hot = min_hot_slots;
+    if (min_hot < 0) min_hot = I.ecfg.hot_floor;
+    if (I.ecfg.n_layers > 0)
+        min_hot = std::max(0, std::min(min_hot, I.ecfg.n_hot));
+    I.snapshot_yield_baseline();
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
         err = "elastic_kv: cudaMemGetInfo failed";
@@ -921,7 +1013,7 @@ bool ElasticKvAllocator::yield_vram_until(uint64_t target_free_bytes,
     if (free_b < I.stats.min_free_bytes) I.stats.min_free_bytes = free_b;
     while (uint64_t(free_b) < target_free_bytes) {
         int rel = 0;
-        if (!I.yield_one_step(rel, err)) {
+        if (!I.yield_one_step(rel, min_hot, err)) {
             I.refresh_stats();
             return false;
         }
@@ -940,11 +1032,16 @@ bool ElasticKvAllocator::yield_vram_until(uint64_t target_free_bytes,
 bool ElasticKvAllocator::restore_yielded(std::string& err) {
     Impl& I = *impl_;
     err.clear();
-    if (I.expert.empty()) return true;
-    // 1) Re-create and re-map every released expert-tail chunk at its
-    //    original VA offset (load-time init_chunks per array).
-    for (auto& a : I.expert) {
-        while (a.mapped < a.init_chunks) {
+    if (!I.yield_active) return true;
+    // 1) Re-create and re-map exactly the chunks released by this borrow at
+    //    their original VA offsets (per-array pre-yield chunk watermark; KV
+    //    lent chunks are never touched).
+    for (size_t i = 0; i < I.expert.size(); ++i) {
+        ExpertArray& a = I.expert[i];
+        const int target = i < I.yield_base_mapped.size()
+                               ? I.yield_base_mapped[i]
+                               : a.init_chunks;
+        while (a.mapped < target) {
             CUmemGenericAllocationHandle h = 0;
             if (!I.create_chunk(h, err)) return false;
             if (!I.map_chunk(a.va + uint64_t(a.mapped) * I.chunk, h, err)) {
@@ -957,11 +1054,13 @@ bool ElasticKvAllocator::restore_yielded(std::string& err) {
             ++a.mapped;
         }
     }
-    // 2) Restore evicted hot slots (same path as reclaim step 3).
+    // 2) Restore only the slots yielded in this borrow (from base_hot_ids via
+    //    the same on_restore path as reclaim step 3). Slots that were already
+    //    evicted to the cold pool before the borrow remain evicted.
     if (I.expert_configured) {
         bool any = false;
         for (int l = 0; l < I.ecfg.n_layers; ++l)
-            if (I.hot_limit[size_t(l)] < I.ecfg.n_hot) {
+            if (I.hot_limit[size_t(l)] < I.yield_base_hot[size_t(l)]) {
                 any = true;
                 break;
             }
@@ -972,31 +1071,31 @@ bool ElasticKvAllocator::restore_yielded(std::string& err) {
             }
             for (int l = 0; l < I.ecfg.n_layers; ++l) {
                 const int h = I.hot_limit[size_t(l)];
-                for (int s = h; s < I.ecfg.n_hot; ++s) {
+                const int base_h = I.yield_base_hot[size_t(l)];
+                for (int s = h; s < base_h; ++s) {
                     const int e = int(
                         I.ecfg.base_hot_ids[size_t(l) * size_t(I.ecfg.n_hot) + size_t(s)]);
                     if (!I.cb.on_restore(l, s, e, err)) return false;
                     ++I.stats.reclaimed_slots;
                 }
-                I.hot_limit[size_t(l)] = I.ecfg.n_hot;
-                auto& st = I.free_cold[size_t(l)];
-                st.clear();
-                for (int cs = I.ecfg.cold_cap - 1; cs >= I.ecfg.cold_init; --cs)
-                    st.push_back(cs);
+                I.hot_limit[size_t(l)] = base_h;
             }
         }
     }
+    // 3) Restore the cold-slot free list baseline (only the legacy cold-backed
+    //    yield path mutates it; the on_yield path leaves it untouched).
+    if (I.yield_base_cold.size() == I.free_cold.size())
+        I.free_cold = I.yield_base_cold;
+    I.yield_active = false;
+    I.yield_base_mapped.clear();
+    I.yield_base_hot.clear();
+    I.yield_base_cold.clear();
     I.refresh_stats();
     return true;
 }
 
 bool ElasticKvAllocator::has_yielded() const {
-    const Impl& I = *impl_;
-    for (const auto& a : I.expert)
-        if (a.mapped < a.init_chunks) return true;
-    for (int h : I.hot_limit)
-        if (h < I.ecfg.n_hot) return true;
-    return false;
+    return impl_->yield_active;
 }
 
 bool ElasticKvAllocator::zero_mapped_pools(cudaStream_t stream, std::string& err) {

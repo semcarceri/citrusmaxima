@@ -39,11 +39,13 @@ struct FrontierCand {
 
 // P5B-3B confidence-gated tree branching: a side candidate at draft position
 // `pos` is only added when the position's primary (top-1) token probability is
-// below this gate, or when the side branch's own path log-probability beats
-// the deepest node of the greedy full-depth chain. High-confidence stretches
-// therefore keep the full depth-(Tmax-1) chain (no depth stolen by branches),
-// while uncertain positions branch normally.
+// below TreeEvictParams::conf_gate (default 0.85), or when the side branch's
+// own path log-probability beats the deepest node of the greedy full-depth
+// chain. High-confidence stretches therefore keep the full depth-(Tmax-1)
+// chain (no depth stolen by branches), while uncertain positions branch
+// normally. max_branch_points is bounded by 4 (GDN tree branch scratch).
 constexpr double kConfidenceGateP1 = 0.85;
+constexpr int kMaxBranchPoints = 4;
 
 struct CandCmp {
     bool operator()(const FrontierCand& a, const FrontierCand& b) const {
@@ -53,8 +55,6 @@ struct CandCmp {
         return a.token > b.token;
     }
 };
-
-constexpr int kMaxBranchPoints = 4;
 struct TreeScratch {
     // P8A O6: transposed [npos][kRank][16] f32 codebook rows so the AVX-512
     // dot product runs 16 candidate lanes in parallel (bit-exact r order).
@@ -80,9 +80,13 @@ inline double evict_cal_prob(double p, const TreeEvictParams& ev) {
 // nodes[0..k-1] is the optimal k-node tree of the gated frontier.
 int build_frontier_nodes(const DFlash2Gpu& df, uint32_t anchor, int npos, int Tmax,
                          const int32_t* cand_ids, const float* unary, const float* h_proj,
-                         std::vector<TempNode>& nodes) {
+                         const TreeEvictParams& ev, std::vector<TempNode>& nodes) {
     constexpr int kRank = dflash2::kRank;
     constexpr int kTopK = dflash2::kTopK;
+    const double conf_gate = ev.conf_gate >= 0.0 ? ev.conf_gate : kConfidenceGateP1;
+    int max_branch = ev.max_branch_points;
+    if (max_branch < 0) max_branch = 0;
+    if (max_branch > kMaxBranchPoints) max_branch = kMaxBranchPoints;
 
     TreeScratch& sc = g_scratch;
     const size_t cache_elems = size_t(npos) * size_t(kRank) * size_t(kTopK);
@@ -209,7 +213,7 @@ int build_frontier_nodes(const DFlash2Gpu& df, uint32_t anchor, int npos, int Tm
         }
         if (best_k < 0) return;
         const double p_top1 = std::exp(double(scores[best_k]) - logz);
-        const bool low_conf = p_top1 < kConfidenceGateP1;
+        const bool low_conf = p_top1 < conf_gate;
         for (int k = 0; k < kTopK; ++k) {
             if (!ok[k]) continue;
             FrontierCand c;
@@ -245,7 +249,7 @@ int build_frontier_nodes(const DFlash2Gpu& df, uint32_t anchor, int npos, int Tm
         if (cc >= 1) {
             // Adding a second child creates a new branch point; a third or
             // later child reuses an existing branch point.
-            if (cc == 1 && branch_count >= kMaxBranchPoints) continue;
+            if (cc == 1 && branch_count >= max_branch) continue;
         }
         if (c.depth > npos) continue;
         TempNode nd;
@@ -350,7 +354,7 @@ void finalize_plan_from_nodes(const std::vector<TempNode>& nodes, int n_out, Tre
 
 void build_dflash_tree(const DFlash2Gpu& df, uint32_t anchor, int npos, int Tmax,
                        const int32_t* cand_ids, const float* unary, const float* h_proj,
-                       TreePlan& out) {
+                       const TreeEvictParams& ev, TreePlan& out) {
     out = TreePlan{};
     if (!df.pred_cb || !df.succ_cb || npos <= 0 || Tmax <= 1 || Tmax > 16) {
         const uint32_t tok = anchor;
@@ -360,7 +364,8 @@ void build_dflash_tree(const DFlash2Gpu& df, uint32_t anchor, int npos, int Tmax
     if (npos > dflash2::kDraft) npos = dflash2::kDraft;
 
     std::vector<TempNode> nodes;
-    const int n = build_frontier_nodes(df, anchor, npos, Tmax, cand_ids, unary, h_proj, nodes);
+    const int n =
+        build_frontier_nodes(df, anchor, npos, Tmax, cand_ids, unary, h_proj, ev, nodes);
     if (n < Tmax) {
         // Deterministic safety fallback (no valid candidates beyond the
         // greedy chain): pad to Tmax as a linear chain repeating the anchor.
@@ -383,7 +388,7 @@ int build_dflash_tree_evict(const DFlash2Gpu& df, uint32_t anchor, int npos, int
 
     std::vector<TempNode> nodes;
     const int n =
-        build_frontier_nodes(df, anchor, npos, Tmax, cand_ids, unary, h_proj, nodes);
+        build_frontier_nodes(df, anchor, npos, Tmax, cand_ids, unary, h_proj, ev, nodes);
     if (n < 4) {
         // Frontier too small for the smallest candidate T=4: deterministic
         // Tmax chain fallback (also guarantees the captured T=8 graph exists).
@@ -414,6 +419,7 @@ int build_dflash_tree_evict(const DFlash2Gpu& df, uint32_t anchor, int npos, int
 
     int chosen = -1;
     double best_score = -1.0;
+    double s4 = 0.0;
     for (int ci = 0; ci < 2; ++ci) {
         const int k = kCandK[ci];
         if (k > n || k > Tmax) continue;
@@ -422,6 +428,11 @@ int build_dflash_tree_evict(const DFlash2Gpu& df, uint32_t anchor, int npos, int
         const double cost = ev.c_draft + c_verify;
         if (!(cost > 0.0)) continue;
         const double score = e_tok[k] / cost;
+        if (k == 4) s4 = score;
+        // Wave 7A 1-Policy: optional T=8 score margin over T=4.
+        if (k == 8 && ev.t8_min_ratio > 1.0 && s4 > 0.0 &&
+            score < s4 * ev.t8_min_ratio)
+            continue;
         if (score > best_score) {
             best_score = score;
             chosen = k;
@@ -433,7 +444,7 @@ int build_dflash_tree_evict(const DFlash2Gpu& df, uint32_t anchor, int npos, int
         // tree with the Tsel=3 / Tmax=4 shape (identical to fixed T=4) instead
         // of truncating the 8-node frontier, whose branching layout differs.
         TreePlan p4;
-        build_dflash_tree(df, anchor, 3, 4, cand_ids, unary, h_proj, p4);
+        build_dflash_tree(df, anchor, 3, 4, cand_ids, unary, h_proj, ev, p4);
         if (p4.n_nodes == 4) {
             out = p4;
             return 4;

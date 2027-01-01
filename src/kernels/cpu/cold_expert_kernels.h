@@ -11,9 +11,10 @@
 namespace q4 {
 namespace cold {
 
-// P5L-1: prefill buckets up to 16 same-expert cold routes per task so each
-// INT8 weight matrix is loaded once per 16 tokens (M=1..16 dispatch).
-constexpr int kMaxBatch = 16;
+// P5L-1: prefill buckets up to 32 same-expert cold routes per task (matches
+// the 32-entry plan task chunking) so each INT8 weight matrix is loaded once
+// per up-to-32 tokens (M=1..32 dispatch).
+constexpr int kMaxBatch = 32;
 
 // Per-worker scratch buffers (identical layout for all backends).
 struct Scratch {
@@ -55,18 +56,26 @@ struct Backend {
     void (*expert_forward_direct)(int M, const ExpertHost& ex, Scratch& sc,
                                   const float* const* xin, float* const* out,
                                   const float* wgt);
-    // Full INT8-VNNI cold expert forward, M = 1..16.
-    void (*expert_forward_int8)(int M, const ExpertHost& ex, const int8_t* wg, const int8_t* wu,
-                                const int8_t* wd, const uint16_t* sg, const uint16_t* su,
-                                const uint16_t* sd, const int16_t* gs, const int16_t* us,
-                                const int16_t* ds, Scratch& sc, const float* const* xin,
-                                float* const* out, const float* wgt);
+    // Full INT8-VNNI cold expert forward, M = 1..kMaxBatch. When xf16 is true
+    // the gate/up inputs xin[m] point to kColdHidden IEEE binary16 values
+    // (the FP16 x_host PCIe transfer); otherwise to kColdHidden FP32 floats.
+    void (*expert_forward_int8)(int M, bool xf16, bool of16, const ExpertHost& ex,
+                                const int8_t* wg, const int8_t* wu, const int8_t* wd,
+                                const uint16_t* sg, const uint16_t* su, const uint16_t* sd,
+                                const int16_t* gs, const int16_t* us, const int16_t* ds,
+                                Scratch& sc, const float* const* xin, float* const* out,
+                                const float* wgt);
+    // Rotate + FWHT128 from IEEE binary16 input x (I values) -> FP32 out.
+    void (*rotate_suh_fwht128_f16)(const uint16_t* x, const uint16_t* suh, int I,
+                                   float* out);
     // Row-major FP16 GGUF cold expert forward, M = 1..16.
     void (*expert_forward_fp16)(int M, const uint16_t* wg, const uint16_t* wu, const uint16_t* wd,
                                 Scratch& sc, const float* const* xin, float* const* out,
                                 const float* wgt);
     // Exhaustive mul1 decode validation against the exact LUT; returns mismatches.
     int (*validate_mul1)(const float* lut);
+    // W7B: convert n FP32 values to IEEE binary16 (round-to-nearest-even).
+    void (*f32_to_f16_host)(const float* src, uint16_t* dst, int n);
 };
 
 const Backend& backend_avx512();  // AVX-512 F/BW/VL/DQ/VNNI

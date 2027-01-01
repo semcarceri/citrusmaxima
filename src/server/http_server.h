@@ -74,6 +74,9 @@ public:
     virtual ~IByteSink() = default;
     virtual bool write(const char* data, size_t len) = 0;
     bool write(std::string_view s) { return write(s.data(), s.size()); }
+    // Non-blocking client-liveness probe (poll + MSG_PEEK EOF/POLLHUP/POLLERR).
+    // Buffer/memory sinks are always "connected".
+    virtual bool peer_closed() const { return false; }
 };
 
 class StringSink : public IByteSink {
@@ -108,6 +111,8 @@ public:
 
     bool responded() const { return responded_; }
     bool streaming() const { return streaming_; }
+    // True once the peer socket has closed/errored (non-blocking poll+peek).
+    bool client_closed() const { return sink_.peer_closed(); }
 
     bool send_json(int status, const Json& body,
                    const std::vector<std::pair<std::string, std::string>>& extra_headers = {});
@@ -115,6 +120,8 @@ public:
                    std::string_view content_type = "text/plain; charset=utf-8");
     bool send_error(int status, const std::string& message,
                     const std::string& type = "invalid_request_error");
+    // Empty 204 No Content response with CORS headers (OPTIONS preflight).
+    bool send_no_content();
 
     bool start_chunked(int status, std::string_view content_type);
     bool start_sse(int status = 200);
@@ -128,7 +135,8 @@ public:
 private:
     bool write_header_block(int status, std::string_view content_type, size_t content_length,
                             bool chunked,
-                            const std::vector<std::pair<std::string, std::string>>& extra);
+                            const std::vector<std::pair<std::string, std::string>>& extra,
+                            bool omit_content_length = false);
 
     IByteSink& sink_;
     bool responded_ = false;
@@ -195,6 +203,41 @@ struct GenerationMetrics {
     int prefix_hit_tokens = 0;
     bool stopped_on_eos = false;
     bool hit_max_tokens = false;
+    // True when generation was unwound early due to client disconnect/abort.
+    bool cancelled = false;
+    // Multimodal vision preparation timing/cache observability.
+    double vision_s = 0.0;
+    bool vision_cache_hit = false;
+    int vision_tokens = 0;
+};
+
+// Prepared multimodal request (vision encode / cache hit + prompt expansion +
+// deterministic anchor key sequence with hash-derived image sentinels).
+struct MultimodalPrep {
+    std::vector<uint32_t> expanded_tokens;  // expanded prompt (image pads -> nx*ny)
+    // Deterministic prefix-anchor key sequence (same length as expanded_tokens):
+    // text tokens keep their id (< 2^31); each image span is replaced by a
+    // per-image hash-derived sentinel sequence (>= 2^31), so different images at
+    // the same prompt position never collide while identical history matches.
+    std::vector<uint32_t> prefix_key;
+    int image_count = 0;
+    int image_tokens = 0;
+    double vision_s = 0.0;
+    bool vision_cache_hit = false;
+    bool vision_all_hit = true;
+    // Backend-owned payload (q4::MultimodalInput + image hashes); kept alive
+    // through the request and shared across retry attempts.
+    std::shared_ptr<void> payload;
+};
+
+struct VisionCacheStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t evictions = 0;
+    uint64_t entries = 0;
+    uint64_t bytes = 0;
+    uint64_t max_entries = 0;
+    uint64_t max_bytes = 0;
 };
 
 struct GenRequest {
@@ -207,6 +250,7 @@ struct GenRequest {
     double frequency_penalty = 0.0;
     double repetition_penalty = 1.0;
     int64_t seed = -1;
+    bool ignore_eos = false;
     std::vector<std::string> stop_strings;
     std::vector<uint32_t> stop_token_ids;
     // >0: engine state was restored from a prefix anchor covering this many
@@ -220,6 +264,10 @@ struct GenRequest {
     // Phase 8V: image references (data URI / file path / base64) in reading
     // order, one per <|image_pad|> placeholder in prompt_tokens.
     std::vector<std::string> image_refs;
+    // Prepared multimodal input from IGenerationBackend::prepare_multimodal.
+    // When non-null the backend uses its expanded prompt and vision payload
+    // instead of re-encoding images.
+    const MultimodalPrep* multimodal = nullptr;
     bool has_images() const { return !image_refs.empty(); }
 };
 
@@ -231,12 +279,17 @@ struct GenCallbacks {
     // (absolute count), with engine state at a clean snapshot boundary.
     // `pos` is one of GenRequest::capture_positions. Return false to abort.
     std::function<bool(size_t pos)> on_anchor_checkpoint;
+    // Polled by the backend between prefill chunks and decode rounds. Returning
+    // true unwinds generation promptly (client disconnected / aborted).
+    std::function<bool()> is_cancelled;
 };
 
 class IGenerationBackend {
 public:
     virtual ~IGenerationBackend() = default;
     virtual bool is_ready(std::string* err = nullptr) const = 0;
+    // Optional sequence-state reset (startup warmup cleans partial state).
+    virtual void reset_sequence() {}
     virtual std::string model_name() const = 0;
     virtual int max_seq_len() const = 0;
     virtual int vocab_size() const = 0;
@@ -248,6 +301,20 @@ public:
     // O8: valid anchor boundary (1 = any token position; real engine returns
     // the effective cold-prefill chunk grid size, e.g. 2048/1024).
     virtual int prefix_anchor_alignment() const { return 1; }
+    // Optional multimodal preparation (vision encode with bounded cache +
+    // prompt expansion + deterministic prefix key). Called before prefix-anchor
+    // lookup/generation; returns false with err on invalid image references.
+    // Default preserves legacy backends: identity expansion/key, then the
+    // backend's generate() handles (or rejects) the request as before.
+    virtual bool prepare_multimodal(const GenRequest& req, MultimodalPrep& out,
+                                    std::string& err) {
+        out = MultimodalPrep{};
+        out.expanded_tokens = req.prompt_tokens;
+        out.prefix_key = req.prompt_tokens;
+        err.clear();
+        return true;
+    }
+    virtual VisionCacheStats vision_cache_stats() const { return {}; }
     virtual bool generate(const GenRequest& req, const GenCallbacks& cb, GenerationMetrics& out,
                           std::string& err) = 0;
     // True when a failed generate() error was caused by invalid client input

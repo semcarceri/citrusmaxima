@@ -86,10 +86,10 @@ bool encode_image_ref(const VisionWeights& weights, const std::string& ref,
     return true;
 }
 
-bool build_multimodal_prompt(const std::vector<uint32_t>& prompt_with_pads,
-                             const std::vector<PreparedVisionImage>& images,
-                             std::vector<uint32_t>& expanded_ids, MultimodalInput& mm,
-                             std::string& err) {
+bool build_multimodal_prompt_ptrs(const std::vector<uint32_t>& prompt_with_pads,
+                                  const std::vector<const PreparedVisionImage*>& images,
+                                  std::vector<uint32_t>& expanded_ids, MultimodalInput& mm,
+                                  std::string& err) {
     expanded_ids.clear();
     mm = MultimodalInput{};
     size_t n_pads = 0;
@@ -106,9 +106,13 @@ bool build_multimodal_prompt(const std::vector<uint32_t>& prompt_with_pads,
     int text_pos = 0;
     for (uint32_t tok : prompt_with_pads) {
         if (tok == kIdImagePad) {
-            const PreparedVisionImage& im = images[img_idx++];
-            const int R = im.nx * im.ny;
-            if (R <= 0 || im.embd.size() != size_t(R) * 2048) {
+            const PreparedVisionImage* im = images[img_idx++];
+            if (im == nullptr) {
+                err = "multimodal prompt: null image entry";
+                return false;
+            }
+            const int R = im->nx * im->ny;
+            if (R <= 0 || im->embd.size() != size_t(R) * 2048) {
                 err = "multimodal prompt: image has invalid embedding shape";
                 return false;
             }
@@ -116,18 +120,18 @@ bool build_multimodal_prompt(const std::vector<uint32_t>& prompt_with_pads,
             MmImageSpan span;
             span.token_start = int(expanded_ids.size());
             span.n_tokens = R;
-            span.nx = im.nx;
-            span.ny = im.ny;
+            span.nx = im->nx;
+            span.ny = im->ny;
             span.p0 = p0;
-            span.embd = im.embd;
+            span.embd = im->embd;
             for (int i = 0; i < R; ++i) {
                 expanded_ids.push_back(kIdImagePad);
                 mm.token_pos3.push_back(p0);
-                mm.token_pos3.push_back(p0 + i / im.nx);
-                mm.token_pos3.push_back(p0 + i % im.nx);
+                mm.token_pos3.push_back(p0 + i / im->nx);
+                mm.token_pos3.push_back(p0 + i % im->nx);
             }
             mm.images.push_back(std::move(span));
-            text_pos += (im.nx > im.ny) ? im.nx : im.ny;
+            text_pos += (im->nx > im->ny) ? im->nx : im->ny;
         } else {
             expanded_ids.push_back(tok);
             mm.token_pos3.push_back(text_pos);
@@ -139,6 +143,16 @@ bool build_multimodal_prompt(const std::vector<uint32_t>& prompt_with_pads,
     mm.next_text_pos = text_pos;
     err.clear();
     return true;
+}
+
+bool build_multimodal_prompt(const std::vector<uint32_t>& prompt_with_pads,
+                             const std::vector<PreparedVisionImage>& images,
+                             std::vector<uint32_t>& expanded_ids, MultimodalInput& mm,
+                             std::string& err) {
+    std::vector<const PreparedVisionImage*> ptrs;
+    ptrs.reserve(images.size());
+    for (const auto& im : images) ptrs.push_back(&im);
+    return build_multimodal_prompt_ptrs(prompt_with_pads, ptrs, expanded_ids, mm, err);
 }
 
 }  // namespace q4::vision

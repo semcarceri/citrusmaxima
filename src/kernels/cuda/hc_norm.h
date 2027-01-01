@@ -76,12 +76,13 @@ void hc_gpu_mix_combine_launch(GpuHcContext& ctx, float* res_io, const float* bl
 // ---- Phase 5C-2: large-M chunked prefill HC mixer ----
 struct HcPrefillContext {
     int max_M = 0;
-    float* xn = nullptr;        // [max_M][8192]
+    float* xn = nullptr;        // [max_M][8192] (legacy/test emission only)
     float* lo = nullptr;        // [max_M][256]
     float* inj = nullptr;       // [max_M][4] shared sequential injection buffer
-    float* gate_buf = nullptr;  // [max_M][8192] up gates
+    float* gate_buf = nullptr;  // [max_M][8192] down/inj scratch + inv_rms tail
     bool owns_xn = true, owns_gate = true;
     bool initialized = false;
+    bool emit_xn = false;       // test hook: fused cnorm also writes pc.xn
 };
 bool hc_prefill_context_init(HcPrefillContext& pc, int max_M, cudaStream_t stream,
                              std::string& err);

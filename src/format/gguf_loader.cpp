@@ -1,14 +1,19 @@
 #include "format/gguf_loader.h"
 
 #include "common/half.h"
+#include "m5/m5_quant.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -190,7 +195,13 @@ uint32_t gguf_block_elems(uint32_t type) {
         case GGUF_TYPE_Q3_K:
         case GGUF_TYPE_Q4_K:
         case GGUF_TYPE_Q5_K:
-        case GGUF_TYPE_Q6_K: return 256;
+        case GGUF_TYPE_Q6_K:
+        case GGUF_TYPE_IQ2_XXS:
+        case GGUF_TYPE_IQ2_XS:
+        case GGUF_TYPE_IQ3_XXS:
+        case GGUF_TYPE_IQ3_S:
+        case GGUF_TYPE_IQ2_S:
+        case GGUF_TYPE_IQ4_XS: return 256;
         case GGUF_TYPE_Q2_0: return 64;
         default: return 0;
     }
@@ -207,6 +218,12 @@ uint32_t gguf_block_bytes(uint32_t type) {
         case GGUF_TYPE_Q4_K: return 144;
         case GGUF_TYPE_Q5_K: return 176;
         case GGUF_TYPE_Q6_K: return 210;
+        case GGUF_TYPE_IQ2_XXS: return 66;
+        case GGUF_TYPE_IQ2_XS: return 74;
+        case GGUF_TYPE_IQ3_XXS: return 98;
+        case GGUF_TYPE_IQ3_S: return 110;
+        case GGUF_TYPE_IQ2_S: return 82;
+        case GGUF_TYPE_IQ4_XS: return 136;
         case GGUF_TYPE_Q2_0: return 18;
         default: return 0;
     }
@@ -253,6 +270,15 @@ void gguf_dequant_row(uint32_t type, const uint8_t* src, int64_t ne0, float* dst
                 float* out = dst + b * 32;
                 for (int i = 0; i < 32; ++i) out[i] = d * float(qs[i]);
             }
+            return;
+        }
+        case GGUF_TYPE_IQ2_XXS:
+        case GGUF_TYPE_IQ2_XS:
+        case GGUF_TYPE_IQ3_XXS:
+        case GGUF_TYPE_IQ3_S:
+        case GGUF_TYPE_IQ2_S:
+        case GGUF_TYPE_IQ4_XS: {
+            m5::dequant_row(type, src, ne0, dst);
             return;
         }
         case GGUF_TYPE_Q2_0: {
@@ -534,15 +560,67 @@ bool GgufFile::map_shard(const std::string& path, Shard& s, std::string& err) {
         ::close(fd);
         return false;
     }
-    void* m = ::mmap(nullptr, size_t(st.st_size), PROT_READ, MAP_SHARED, fd, 0);
+    const size_t fsize = size_t(st.st_size);
+    const char* ah_env = std::getenv("M5_GGUF_ANON_HUGE");
+    const bool anon_huge =
+        ah_env && !(std::strcmp(ah_env, "0") == 0 || std::strcmp(ah_env, "off") == 0) &&
+        fsize >= (size_t(64) << 20);
+    if (anon_huge) {
+        // Anonymous 2 MiB THP copy: file-backed MADV_HUGEPAGE is a no-op on
+        // this ext4 setup (FilePmdMapped stays 0); the copy gives real huge
+        // pages for the 35.6 GiB expert region at the cost of a one-time copy.
+        const size_t map_bytes = fsize;
+        void* a = ::mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (a != MAP_FAILED) {
+            (void)::madvise(a, map_bytes, MADV_HUGEPAGE);
+            uint8_t* dst = static_cast<uint8_t*>(a);
+            const unsigned nthr = 8;
+            const size_t chunk = size_t(64) << 20;
+            const size_t nch = (fsize + chunk - 1) / chunk;
+            std::atomic<size_t> next{0};
+            std::vector<std::thread> th;
+            th.reserve(nthr - 1);
+            auto work = [&]() {
+                for (;;) {
+                    const size_t ci = next.fetch_add(1);
+                    if (ci >= nch) break;
+                    const size_t off = ci * chunk;
+                    const size_t len = std::min(chunk, fsize - off);
+                    size_t got = 0;
+                    while (got < len) {
+                        const ssize_t r = ::pread(fd, dst + off + got, len - got,
+                                                  off_t(off + got));
+                        if (r <= 0) break;
+                        got += size_t(r);
+                    }
+                }
+            };
+            for (unsigned i = 1; i < nthr; ++i) th.emplace_back(work);
+            work();
+            for (auto& t : th) t.join();
+            s.fd = fd;
+            s.map = dst;
+            s.size = fsize;
+            return true;
+        }
+    }
+    void* m = ::mmap(nullptr, fsize, PROT_READ, MAP_SHARED, fd, 0);
     if (m == MAP_FAILED) {
         err = "mmap shard " + path + " failed: " + std::strerror(errno);
         ::close(fd);
         return false;
     }
+    {
+        const char* hp = std::getenv("M5_HUGEPAGE");
+        const bool on = !(hp && (std::strcmp(hp, "0") == 0 || std::strcmp(hp, "off") == 0));
+        // Advisory: file-backed THP works only when the kernel/fs supports
+        // read-only THP for the mapping; harmless no-op otherwise.
+        if (on) (void)::madvise(m, fsize, MADV_HUGEPAGE);
+    }
     s.fd = fd;
     s.map = reinterpret_cast<uint8_t*>(m);
-    s.size = size_t(st.st_size);
+    s.size = fsize;
     return true;
 }
 
@@ -751,6 +829,138 @@ bool GgufFile::parse_shard_header(Shard& s, const std::string& path,
         local_tensors[i].data = s.map + s.data_start + off;
     }
     return true;
+}
+
+bool GgufFile::advise_tensor_mapping(std::string_view name, GgufMmapAdvice advice) const {
+    const GgufTensorRef* t = find(name);
+    if (!t || !t->data || t->nbytes == 0 || t->shard < 0 ||
+        size_t(t->shard) >= shards_.size()) return false;
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    if (ps <= 0) return false;
+    const uintptr_t page_mask = uintptr_t(ps) - 1;
+    uintptr_t lo = reinterpret_cast<uintptr_t>(t->data) & ~page_mask;
+    uintptr_t hi = (reinterpret_cast<uintptr_t>(t->data) + size_t(t->nbytes) + page_mask) &
+                   ~page_mask;
+    const Shard& s = shards_[size_t(t->shard)];
+    const uintptr_t mlo = reinterpret_cast<uintptr_t>(s.map);
+    const uintptr_t mhi = mlo + s.size;
+    if (lo < mlo) lo = mlo;
+    if (hi > mhi) hi = mhi;
+    if (hi <= lo) return false;
+    const size_t len = size_t(hi - lo);
+    void* addr = reinterpret_cast<void*>(lo);
+    if (advice == GgufMmapAdvice::Random) {
+        // File-backed MADV_HUGEPAGE makes every cold random fault pull a
+        // multi-MiB readahead window on this kernel; clear it for the n-gram
+        // table before enabling MADV_RANDOM.
+#ifdef MADV_NOHUGEPAGE
+        (void)::madvise(addr, len, MADV_NOHUGEPAGE);
+#endif
+        return ::madvise(addr, len, MADV_RANDOM) == 0;
+    }
+    if (advice == GgufMmapAdvice::WillNeed) {
+#ifdef MADV_NOHUGEPAGE
+        (void)::madvise(addr, len, MADV_NOHUGEPAGE);
+#endif
+        return ::madvise(addr, len, MADV_WILLNEED) == 0;
+    }
+    return ::madvise(addr, len, MADV_SEQUENTIAL) == 0;
+}
+
+GgufFile::GgufPrefetchResult GgufFile::prefetch_tensor_pages(std::string_view name, int nthreads,
+                                                             size_t chunk_bytes,
+                                                             bool skip_if_resident) const {
+    GgufPrefetchResult r;
+    const GgufTensorRef* t = find(name);
+    if (!t || !t->data || t->nbytes == 0 || t->shard < 0 ||
+        size_t(t->shard) >= shards_.size()) {
+        r.err = "prefetch: tensor not mapped";
+        return r;
+    }
+    const Shard& s = shards_[size_t(t->shard)];
+    if (s.fd < 0) {
+        r.err = "prefetch: invalid shard fd";
+        return r;
+    }
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    if (ps <= 0) {
+        r.err = "prefetch: invalid page size";
+        return r;
+    }
+    const size_t page = size_t(ps);
+    const uintptr_t page_mask = uintptr_t(ps) - 1;
+    uintptr_t lo = reinterpret_cast<uintptr_t>(t->data) & ~page_mask;
+    uintptr_t hi = (reinterpret_cast<uintptr_t>(t->data) + size_t(t->nbytes) + page_mask) &
+                   ~page_mask;
+    const uintptr_t mlo = reinterpret_cast<uintptr_t>(s.map);
+    const uintptr_t mhi = mlo + s.size;
+    if (lo < mlo) lo = mlo;
+    if (hi > mhi) hi = mhi;
+    if (hi <= lo) {
+        r.err = "prefetch: empty mapped range";
+        return r;
+    }
+    const size_t span = size_t(hi - lo);
+    const size_t npages = span / page;
+    r.bytes = size_t(t->nbytes);
+    if (skip_if_resident && npages > 0) {
+        std::vector<uint8_t> vec(npages);
+        if (::mincore(reinterpret_cast<void*>(lo), span, vec.data()) == 0) {
+            size_t res = 0;
+            for (size_t i = 0; i < npages; ++i) res += (vec[i] & 1u) ? 1u : 0u;
+            r.resident_bytes = res * page;
+            r.resident_frac = double(res) / double(npages);
+            if (res * size_t(1000) >= npages * size_t(999)) {
+                r.ok = true;
+                r.skipped_resident = true;
+                return r;
+            }
+        }
+    }
+    const size_t off = size_t(t->data - s.map);
+    const size_t len = size_t(t->nbytes);
+    int nthr = nthreads < 1 ? 1 : nthreads;
+    if (nthr > 16) nthr = 16;
+    const size_t chunk = chunk_bytes < (size_t(64) << 10) ? (size_t(64) << 10) : chunk_bytes;
+    std::atomic<bool> failed{false};
+    std::atomic<int> fail_errno{0};
+    auto work = [&](int tid) {
+        std::vector<uint8_t> buf(chunk);
+        const size_t lo_b = (len * size_t(tid)) / size_t(nthr);
+        const size_t hi_b = (len * size_t(tid + 1)) / size_t(nthr);
+        for (size_t p = lo_b; p < hi_b; p += chunk) {
+            if (failed.load(std::memory_order_relaxed)) break;
+            const size_t n = std::min(chunk, hi_b - p);
+            size_t got = 0;
+            while (got < n) {
+                const ssize_t rd = ::pread(s.fd, buf.data() + got, n - got,
+                                           off_t(off + p + got));
+                if (rd <= 0) {
+                    if (rd < 0) fail_errno.store(errno, std::memory_order_relaxed);
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                got += size_t(rd);
+            }
+        }
+    };
+    if (nthr == 1) {
+        work(0);
+    } else {
+        std::vector<std::thread> th;
+        th.reserve(size_t(nthr - 1));
+        for (int i = 1; i < nthr; ++i) th.emplace_back(work, i);
+        work(0);
+        for (auto& x : th) x.join();
+    }
+    if (failed.load()) {
+        const int en = fail_errno.load();
+        r.err = std::string("prefetch: pread failed") +
+                (en ? std::string(": ") + std::strerror(en) : std::string());
+        return r;
+    }
+    r.ok = true;
+    return r;
 }
 
 bool GgufFile::open(const std::string& path_in, std::string& err) {

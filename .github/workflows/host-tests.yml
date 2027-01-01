@@ -10,6 +10,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - name: Show toolchain versions
+        run: |
+          set -euo pipefail
+          python3 --version
+          g++ --version | head -n 1
+          cmake --version | head -n 1
       - name: Build and run host-only server tests
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -pthread -Isrc \
@@ -19,3 +25,37 @@ jobs:
             src/server/http_server.cpp \
             -o citrus_server_host_test
           ./citrus_server_host_test --tiktoken bench/tiktoken.model
+      - name: Build and run host-only M5 sampler tests
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -pthread -Isrc \
+            src/m5/m5_sampler.cpp \
+            bench/test_m5_sampler.cpp \
+            -o citrus_m5_sampler_test
+          ./citrus_m5_sampler_test
+      - name: Shell syntax check (scripts/*.sh)
+        run: |
+          set -euo pipefail
+          for f in scripts/*.sh; do
+            bash -n "$f"
+          done
+      - name: ShellCheck (scripts/*.sh)
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y shellcheck
+          fi
+          shellcheck scripts/*.sh
+      - name: Python compile check
+        run: |
+          set -euo pipefail
+          python3 -m py_compile \
+            tools/citrus_monitor.py \
+            scripts/check_public_hygiene.py \
+            scripts/make_social_preview.py
+      - name: Private-marker leak guard
+        run: python3 scripts/check_public_hygiene.py markers
+      - name: CMake source and include closure check
+        run: python3 scripts/check_public_hygiene.py cmake
+      - name: Markdown relative-link and anchor check
+        run: python3 scripts/check_public_hygiene.py links

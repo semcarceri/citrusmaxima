@@ -130,6 +130,10 @@ public:
     bool restore_state(const void* src, size_t bytes, const PrefixStateMeta& meta,
                        std::string& err) override {
         ++restore_calls;
+        if (fail_restore) {
+            err = "mock restore failure";
+            return false;
+        }
         last_restore_prefix = meta.prefix_tokens;
         const uint8_t* p = static_cast<const uint8_t*>(src);
         const size_t n = std::min(bytes, bytes_);
@@ -152,6 +156,7 @@ public:
     uint64_t last_restore_prefix = 0;
     std::string last_restored_bytes;
     bool fail_snapshot = false;
+    bool fail_restore = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -271,6 +276,16 @@ struct HttpResp {
         return {};
     }
 };
+
+void check_cors_headers_impl(const HttpResp& r, int line) {
+    check_impl(r.header("Access-Control-Allow-Origin") == "*", "CORS allow-origin", line);
+    check_impl(r.header("Access-Control-Allow-Methods") == "GET, POST, OPTIONS",
+               "CORS allow-methods", line);
+    check_impl(r.header("Access-Control-Allow-Headers") == "Authorization, Content-Type",
+               "CORS allow-headers", line);
+    check_impl(r.header("Access-Control-Max-Age") == "86400", "CORS max-age", line);
+}
+#define CHECK_CORS(r) check_cors_headers_impl((r), __LINE__)
 
 bool send_all(int fd, const char* data, size_t len) {
     size_t off = 0;
@@ -465,9 +480,87 @@ void test_sha_and_prefix_cache() {
         CHECK(p.empty());
         CHECK(kDefaultPrefixAnchorBytes == (63ull << 20));
         CHECK(kDefaultPrefixAnchorBytes == 66060288ull);
-        CHECK(kDefaultPrefixAnchors * kDefaultPrefixAnchorBytes == (252ull << 20));
+        CHECK(kDefaultPrefixAnchors == 8);
+        CHECK(kDefaultPrefixAnchors * kDefaultPrefixAnchorBytes == (504ull << 20));
         CHECK(kPrefixGdnRecBytes + kPrefixGdnConvBytes +
                   kPrefixQsaPleMetadataBytes == kDefaultPrefixAnchorBytes);
+    }
+
+    section("prefix anchor cache: multi-scale capture selection");
+    {
+        const auto s = PrefixAnchorCache::select_capture_positions(70000, 0, 2048, 1024, 8);
+        CHECK(s.size() == 8);
+        bool ascending = true, aligned = true;
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (i > 0 && s[i] <= s[i - 1]) ascending = false;
+            if (s[i] % 1024 != 0) aligned = false;
+        }
+        CHECK(ascending);
+        CHECK(aligned);
+        CHECK(s.front() == 2048);            // early base anchor
+        CHECK(s.back() == 69632);            // newest anchor near prompt end
+        bool early_mid = false, mid = false, late_mid = false;
+        for (size_t p : s) {
+            if (p > 8192 && p < 25000) early_mid = true;
+            if (p > 25000 && p < 45000) mid = true;
+            if (p > 45000 && p < 60000) late_mid = true;
+        }
+        CHECK(early_mid && mid && late_mid);
+
+        // Resume filter: only positions strictly after resume_len.
+        const auto r = PrefixAnchorCache::select_capture_positions(70000, 40000, 2048, 1024, 8);
+        CHECK(r.size() == 8);
+        bool all_after = true;
+        for (size_t p : r) {
+            if (p <= 40000 || p % 1024 != 0) all_after = false;
+        }
+        CHECK(all_after);
+
+        // Alignment filter: aligned prompt_len kept, unaligned prompt_len dropped.
+        const auto a = PrefixAnchorCache::select_capture_positions(16384, 0, 2048, 1024, 8);
+        CHECK(!a.empty() && a.back() == 16384);
+        const auto u = PrefixAnchorCache::select_capture_positions(16385, 0, 2048, 1024, 8);
+        CHECK(!u.empty() && u.back() < 16385 && (u.back() % 1024) == 0);
+
+        // Small capacities retain earliest + newest.
+        const auto k2 = PrefixAnchorCache::select_capture_positions(10000, 0, 2048, 1024, 2);
+        CHECK(k2.size() == 2 && k2.front() == 2048 && k2.back() == 8192);
+        const auto k3 = PrefixAnchorCache::select_capture_positions(10000, 0, 2048, 1024, 3);
+        CHECK(k3.size() == 3 && k3.front() == 2048 && k3.back() == 8192);
+        CHECK(PrefixAnchorCache::select_capture_positions(10000, 0, 2048, 1024, 0).empty());
+        CHECK(PrefixAnchorCache::select_capture_positions(0, 0, 2048, 1024, 8).empty());
+
+        // Cache-aware selection: existing resident milestones consume slots,
+        // so with 4 survivors only 4 well-spread new positions are requested
+        // (no eviction of resident anchors). A full cache requests a bounded
+        // batch (<= capacity/2) and still captures a lone new periodic stride.
+        const std::vector<size_t> survivors = {2048, 10240, 18432, 26624};
+        const auto cw = PrefixAnchorCache::select_capture_positions(70000, 26624, 2048, 1024, 8,
+                                                                    survivors);
+        CHECK(cw.size() == 4);
+        bool cw_asc = true, cw_after = true;
+        for (size_t i = 0; i < cw.size(); ++i) {
+            if (i > 0 && cw[i] <= cw[i - 1]) cw_asc = false;
+            if (cw[i] <= 26624 || cw[i] % 1024 != 0) cw_after = false;
+        }
+        CHECK(cw_asc && cw_after);
+        const std::vector<size_t> full_pool = {2048, 10240, 18432, 26624,
+                                               34816, 36864, 38912, 40960};
+        const auto fw = PrefixAnchorCache::select_capture_positions(70000, 40960, 2048, 1024, 8,
+                                                                    full_pool);
+        CHECK(!fw.empty() && fw.size() <= 4);
+        bool fw_asc = true, fw_after = true;
+        for (size_t i = 0; i < fw.size(); ++i) {
+            if (i > 0 && fw[i] <= fw[i - 1]) fw_asc = false;
+            if (fw[i] <= 40960 || fw[i] % 1024 != 0) fw_after = false;
+        }
+        CHECK(fw_asc && fw_after);
+        const auto lone = PrefixAnchorCache::select_capture_positions(43100, 40960, 2048, 1024, 8,
+                                                                      full_pool);
+        CHECK(lone == (std::vector<size_t>{43008}));
+        const auto none = PrefixAnchorCache::select_capture_positions(40960, 40960, 2048, 1024, 8,
+                                                                      full_pool);
+        CHECK(none.empty());
     }
 
     section("prefix anchor cache: longest prefix, LRU, bit-exact restore");
@@ -504,20 +597,38 @@ void test_sha_and_prefix_cache() {
 
         auto m = cache.match_longest(seq_a, 5);  // [10,11,12,13,14]
         CHECK(m.hit && m.prefix_len == 4 && m.anchor_id == id2);
+        // Lookup alone must not count a hit; only a successful restore does.
+        CHECK(cache.stats().hits == 0 && cache.stats().saved_prefill_tokens == 0);
         CHECK(cache.restore(state, m.anchor_id, err));
         CHECK(err.empty());
+        cache.record_hit(m.prefix_len);
         CHECK(state.restore_calls == 1 && state.last_restore_prefix == 4);
         CHECK(state.last_restored_bytes.size() == 64);
         CHECK(!state.last_restored_bytes.empty());
 
         m = cache.match_longest(seq_b, 3);  // [10,11,77] -> prefix 2
         CHECK(m.hit && m.prefix_len == 2 && m.anchor_id == id4);
+        cache.record_hit(m.prefix_len);
         m = cache.match_longest(seq_c, 2);  // [10,99] -> miss
         CHECK(!m.hit);
+        cache.record_miss();
         // Equal-length prefix must not match (needs >=1 token to prefill for logits).
         const uint32_t exact4[] = {10, 11, 12, 13};
         m = cache.match_longest(exact4, 4);
         CHECK(m.hit && m.prefix_len == 2);
+        cache.record_hit(m.prefix_len);
+        // Failed restore increments restore_failures ONLY: no hit/saved credit.
+        MockPrefixState fail_state(64);
+        fail_state.fail_restore = true;
+        const uint64_t hits_pre = cache.stats().hits;
+        const uint64_t saved_pre = cache.stats().saved_prefill_tokens;
+        const uint64_t rf_pre = cache.stats().restore_failures;
+        const auto fm = cache.peek_longest(seq_a, 5);
+        CHECK(fm.hit && fm.prefix_len == 4);
+        CHECK(!cache.restore(fail_state, fm.anchor_id, err));
+        CHECK(cache.stats().hits == hits_pre);
+        CHECK(cache.stats().saved_prefill_tokens == saved_pre);
+        CHECK(cache.stats().restore_failures == rf_pre + 1);
         auto st = cache.stats();
         CHECK(st.hits == 3 && st.misses == 1);
         CHECK(st.saved_prefill_tokens == 4 + 2 + 2);
@@ -544,6 +655,8 @@ void test_sha_and_prefix_cache() {
         const uint32_t qd[] = {13, 14, 15, 16, 99};
         auto ma = cache.match_longest(qa, 5);
         CHECK(ma.hit && ma.anchor_id == ida);
+        // Successful restore touches LRU (match_longest itself is pure).
+        CHECK(cache.restore(state, ma.anchor_id, err));
         CHECK(cache.capture(state, pd, 4, meta, &idd, err));
         CHECK(cache.stats().evictions == 1);
         CHECK(cache.stats().anchors_used == 3);
@@ -590,6 +703,159 @@ void test_sha_and_prefix_cache() {
         CHECK(pk.hit && pk.anchor_id == ida2);
         CHECK(cache.stats().hits == hits_before);
         CHECK(cache.stats().saved_prefill_tokens == saved_before);
+    }
+
+    section("prefix anchor cache: multi-scale eviction retains earliest + newest");
+    {
+        PrefixAnchorOptions o;
+        o.max_anchors = 8;
+        o.bytes_per_anchor = 64;
+        o.use_mlock = false;
+        o.alloc_pinned = [](size_t n) -> void* {
+            return std::aligned_alloc(64, (n + 63) & ~size_t(63));
+        };
+        o.free_pinned = [](void* p) { std::free(p); };
+        PrefixAnchorCache cache(o);
+        MockPrefixState state(64);
+        std::string err;
+        PrefixStateMeta meta;
+        std::vector<uint32_t> seq(900);
+        for (size_t i = 0; i < seq.size(); ++i) seq[i] = uint32_t(1000 + i * 7919);
+        const size_t lens[8] = {50, 100, 200, 290, 300, 310, 600, 700};
+        uint64_t id = 0;
+        for (size_t k = 0; k < 8; ++k)
+            CHECK(cache.capture(state, seq.data(), lens[k], meta, &id, err));
+        CHECK(cache.stats().anchors_used == 8);
+        // Insert 800: earliest (50) + two newest (600, 700) are protected;
+        // interior {100,200,290,300,310} loses 300 under merged-span eviction
+        // (merged span 310-290 = 20, smaller than 290's 300-200 = 100).
+        CHECK(cache.capture(state, seq.data(), 800, meta, &id, err));
+        CHECK(cache.stats().evictions == 1);
+        const uint64_t ev0 = cache.stats().evictions;
+        for (size_t len : {size_t(50), size_t(100), size_t(290), size_t(310), size_t(600),
+                           size_t(700), size_t(800)}) {
+            CHECK(cache.capture(state, seq.data(), len, meta, &id, err));
+            CHECK(cache.stats().evictions == ev0);  // in-place refresh, not evicted
+        }
+        // 300 was the victim: re-capturing it must trigger a new eviction.
+        CHECK(cache.capture(state, seq.data(), 300, meta, &id, err));
+        CHECK(cache.stats().evictions == ev0 + 1);
+        // Earliest anchor survives repeated tail insertions; newest anchors stay.
+        const uint64_t ev1 = cache.stats().evictions;
+        CHECK(cache.capture(state, seq.data(), 810, meta, &id, err));
+        CHECK(cache.capture(state, seq.data(), 820, meta, &id, err));
+        CHECK(cache.capture(state, seq.data(), 830, meta, &id, err));
+        CHECK(cache.stats().evictions == ev1 + 3);
+        const uint64_t ev2 = cache.stats().evictions;
+        for (size_t len : {size_t(50), size_t(810), size_t(820), size_t(830)}) {
+            CHECK(cache.capture(state, seq.data(), len, meta, &id, err));
+            CHECK(cache.stats().evictions == ev2);
+        }
+    }
+
+    section("prefix anchor cache: merged-span eviction 120-turn stratified replay");
+    {
+        // Deterministic replay of a monotonically growing 120-turn session from
+        // 8K -> 86K (stride 2048, EXL3 alignment 1024, capacity 8), mirroring
+        // the server request path: peek_longest -> restore -> invalidate_longer
+        // -> cache-aware select_capture_positions -> capture. Verifies the
+        // pool stays stratified instead of collapsing to {2048} + 7 tail
+        // anchors. Checked at the two R2 failure boundaries:
+        //   - ~36K before mid-Q5 image read (strip divergence at ~20.9K)
+        //   - ~41K before Q3 reasoning-stripped turn
+        PrefixAnchorOptions o;
+        o.max_anchors = 8;
+        o.bytes_per_anchor = 64;
+        o.use_mlock = false;
+        o.alloc_pinned = [](size_t n) -> void* {
+            return std::aligned_alloc(64, (n + 63) & ~size_t(63));
+        };
+        o.free_pinned = [](void* p) { std::free(p); };
+        PrefixAnchorCache cache(o);
+        MockPrefixState state(64);
+        std::string err;
+        PrefixStateMeta meta;
+        constexpr size_t kTurns = 120;
+        constexpr size_t kStart = 8192;
+        constexpr size_t kEnd = 86016;
+        constexpr size_t kStride = 2048;
+        constexpr size_t kAlign = 1024;
+        std::vector<uint32_t> stream(kEnd);
+        for (size_t i = 0; i < stream.size(); ++i) {
+            stream[i] = uint32_t(17u + i * 2654435761u);
+        }
+        bool checked_36k = false, checked_41k = false;
+        for (size_t turn = 0; turn < kTurns; ++turn) {
+            const size_t prompt_len = kStart + (turn * (kEnd - kStart)) / (kTurns - 1);
+            // Server restore step: longest cached prefix strictly shorter than
+            // the prompt; cold/miss clears the pool.
+            const PrefixAnchorCache::Match m =
+                cache.peek_longest(stream.data(), prompt_len);
+            size_t resume_len = 0;
+            if (m.hit) {
+                CHECK(cache.restore(state, m.anchor_id, err));
+                resume_len = m.prefix_len;
+                cache.invalidate_longer(resume_len);
+            } else {
+                cache.clear();
+            }
+            const std::vector<size_t> existing = cache.anchor_prefix_lens();
+            const auto positions = PrefixAnchorCache::select_capture_positions(
+                prompt_len, resume_len, kStride, kAlign, cache.capacity(), existing);
+            for (size_t pos : positions) {
+                uint64_t id = 0;
+                CHECK(cache.capture(state, stream.data(), pos, meta, &id, err));
+            }
+            if (!checked_36k && prompt_len >= 36000) {
+                checked_36k = true;
+                const auto pool = cache.anchor_prefix_lens();
+                CHECK(pool.size() == 8);
+                bool mid_anchor = false;
+                for (size_t p : pool) {
+                    if (p >= 12288 && p <= 20480) mid_anchor = true;
+                }
+                CHECK(mid_anchor);
+                // Mid-Q5 image-read reasoning-strip probe: new prompt 31,709
+                // shares prefix up to ~20,915 then diverges; it must restore a
+                // pre-divergence milestone in [12288, 20480], not fall back
+                // to 2048.
+                constexpr size_t kProbeLen = 31709;
+                constexpr size_t kDivergeAt = 20915;
+                std::vector<uint32_t> probe(kProbeLen);
+                for (size_t i = 0; i < kProbeLen; ++i) {
+                    probe[i] = (i < kDivergeAt) ? stream[i]
+                                                : uint32_t(0x9E3779B9u + i * 40503u);
+                }
+                const PrefixAnchorCache::Match pm =
+                    cache.peek_longest(probe.data(), probe.size());
+                CHECK(pm.hit);
+                CHECK(pm.prefix_len >= 12288 && pm.prefix_len <= 20480);
+            }
+            if (!checked_41k && prompt_len >= 41000) {
+                checked_41k = true;
+                const auto pool = cache.anchor_prefix_lens();
+                CHECK(pool.size() == 8);
+                CHECK(pool.front() == 2048);
+                CHECK(pool.back() == 40960);
+                size_t max_gap = 0;
+                for (size_t i = 1; i < pool.size(); ++i) {
+                    max_gap = std::max(max_gap, pool[i] - pool[i - 1]);
+                }
+                CHECK(max_gap <= 10240);
+            }
+        }
+        CHECK(checked_36k && checked_41k);
+        // Session continues to 86K; the pool remains stratified (no huge
+        // base-to-tail hole) with the earliest anchor retained.
+        const auto final_pool = cache.anchor_prefix_lens();
+        CHECK(final_pool.size() == 8);
+        CHECK(final_pool.front() == 2048);
+        CHECK(final_pool.back() >= 81920);
+        size_t final_max_gap = 0;
+        for (size_t i = 1; i < final_pool.size(); ++i) {
+            final_max_gap = std::max(final_max_gap, final_pool[i] - final_pool[i - 1]);
+        }
+        CHECK(final_max_gap <= 20480);
     }
 
     section("prefix anchor cache: shorter-branch restore invalidates longer anchors");
@@ -695,6 +961,72 @@ void test_tokenizer(const std::string& tik_path, const std::string& json_path) {
                            false),
         (std::vector<uint32_t>{760, 6038, 22188, 1440, 767, 364, 411, 2128, 369, 220, 16, 17, 18,
                                19, 20, 21, 22, 13, 19276, 220, 16, 17, 18, 19, 20, 21, 22, 13}));
+    // Unicode \p{N} (No/Nl fractions and numerals) must tokenize as numbers,
+    // matching the official Qwen4 tiktoken pretokenizer regex.
+    section("tokenizer Unicode \\p{N} classification");
+    CHECK_VEC(tok.encode_segment(" \xC2\xBD", false), (std::vector<uint32_t>{220, 25229}));
+    CHECK_VEC(tok.encode_segment(" died 4 \xC2\xBD", false),
+              (std::vector<uint32_t>{8209, 220, 19, 220, 25229}));
+    {
+        // Full ctx128K prompt regression versus the official .u32 reference.
+        const char* txt_candidates[] = {
+            "experiments/launch_bench_20261230/prompts/track1/ctx128K.txt",
+            "../experiments/launch_bench_20261230/prompts/track1/ctx128K.txt",
+        };
+        const char* u32_candidates[] = {
+            "experiments/launch_bench_20261230/prompts/track1/ctx128K.u32",
+            "../experiments/launch_bench_20261230/prompts/track1/ctx128K.u32",
+        };
+        for (size_t ci = 0; ci < 2; ++ci) {
+            std::ifstream tf(txt_candidates[ci], std::ios::binary);
+            std::ifstream uf(u32_candidates[ci], std::ios::binary | std::ios::ate);
+            if (!tf.good() || !uf.good()) continue;
+            std::string text((std::istreambuf_iterator<char>(tf)),
+                             std::istreambuf_iterator<char>());
+            const std::streamsize ubytes = uf.tellg();
+            uf.seekg(0, std::ios::beg);
+            std::vector<uint32_t> ref(size_t(ubytes) / sizeof(uint32_t));
+            uf.read(reinterpret_cast<char*>(ref.data()), ubytes);
+            // The benchmark .u32 is the official ChatML-rendered prompt:
+            // 16-token system+user prefix, raw ctx128K.txt content tokens, then
+            // a 7-token assistant-turn suffix.
+            static const uint32_t kPrefix[] = {
+                248045, 8678, 198, 24342, 286, 4879, 369, 716,
+                310, 974, 13, 248046, 198, 248045, 846, 198};
+            static const uint32_t kSuffix[] = {
+                248046, 198, 248045, 74455, 198, 248068, 248069};
+            constexpr size_t kPre = sizeof(kPrefix) / sizeof(kPrefix[0]);
+            constexpr size_t kSuf = sizeof(kSuffix) / sizeof(kSuffix[0]);
+            const auto got = tok.encode_segment(text, false);
+            bool same = ref.size() == got.size() + kPre + kSuf;
+            size_t first_bad = 0;
+            if (same) {
+                for (size_t i = 0; i < kPre; ++i)
+                    if (ref[i] != kPrefix[i]) { same = false; first_bad = i; break; }
+            }
+            if (same) {
+                for (size_t i = 0; i < got.size(); ++i)
+                    if (got[i] != ref[kPre + i]) { same = false; first_bad = kPre + i; break; }
+            }
+            if (same) {
+                for (size_t i = 0; i < kSuf; ++i)
+                    if (ref[kPre + got.size() + i] != kSuffix[i]) {
+                        same = false;
+                        first_bad = kPre + got.size() + i;
+                        break;
+                    }
+            }
+            CHECK(same);
+            if (!same) {
+                std::printf("  ctx128K mismatch: got=%zu ref=%zu first_bad=%zu\n", got.size(),
+                            ref.size(), first_bad);
+            } else {
+                std::printf("  ctx128K.txt matches official .u32 content (%zu tokens + %zu/%zu)\n",
+                            got.size(), kPre, kSuf);
+            }
+            break;
+        }
+    }
 
     section("tokenizer special handling");
     // allow_special=false keeps special-token text as ordinary data.
@@ -880,6 +1212,9 @@ void test_chat_template(Tokenizer& tok) {
         std::vector<Tokenizer::ChatMessage> hmsgs = {u1, a1, t1, u2};
         std::vector<uint32_t> hids;
         Tokenizer::ChatOptions o;
+        // This block checks canonical rendering/trimming with historical
+        // reasoning retained; the Qwen4 default (false) is tested below.
+        o.preserve_thinking = true;
         CHECK(tok.build_chat_prompt(hmsgs, {}, o, hids, err));
         const std::string text = tok.decode(hids);
         // reasoning_content was stripped ("why", not "  why  ").
@@ -903,6 +1238,49 @@ void test_chat_template(Tokenizer& tok) {
         const std::string text_np = tok.decode(hids_np);
         CHECK(text_np.find(tag_think_open() + "why") == std::string::npos);
         CHECK(text_np.find(tag_think_open() + tag_think_close()) != std::string::npos);
+
+        // Qwen4 chat_template.jinja default: preserve_thinking is opt-in
+        // (false by default). Historical reasoning before the last user turn is
+        // stripped, while active multi-step tool-loop reasoning on/after the
+        // last user message is preserved.
+        Tokenizer::ChatOptions odef;
+        CHECK(!odef.preserve_thinking);
+        std::vector<uint32_t> hids_def;
+        CHECK(tok.build_chat_prompt(hmsgs, {}, odef, hids_def, err));
+        const std::string text_def = tok.decode(hids_def);
+        CHECK(text_def.find(tag_think_open() + "why") == std::string::npos);
+        CHECK(text_def.find(tag_think_open() + tag_think_close()) != std::string::npos);
+
+        Tokenizer::ChatMessage a_post;
+        a_post.role = "assistant";
+        a_post.reasoning_content = "active loop thought";
+        a_post.content.push_back({"calling tool", false});
+        Tokenizer::ChatMessage::ToolCall tcl;
+        tcl.id = "call_loop";
+        tcl.name = "get_weather";
+        tcl.arguments_json = "{\"city\":\"Paris\"}";
+        a_post.tool_calls.push_back(tcl);
+        Tokenizer::ChatMessage t_post;
+        t_post.role = "tool";
+        t_post.tool_call_id = "call_loop";
+        t_post.content.push_back({"21C", false});
+        std::vector<Tokenizer::ChatMessage> loop_msgs = {u1, a1, t1, u2, a_post, t_post};
+        std::vector<uint32_t> loop_ids;
+        CHECK(tok.build_chat_prompt(loop_msgs, {}, odef, loop_ids, err));
+        const std::string loop_text = tok.decode(loop_ids);
+        CHECK(loop_text.find("why") == std::string::npos);
+        CHECK(loop_text.find(tag_think_open() + "active loop thought" +
+                             tag_think_close()) != std::string::npos);
+        // Explicit client opt-in preserves all historical reasoning.
+        Tokenizer::ChatOptions opts_keep;
+        opts_keep.preserve_thinking = true;
+        std::vector<uint32_t> keep_ids;
+        CHECK(tok.build_chat_prompt(loop_msgs, {}, opts_keep, keep_ids, err));
+        const std::string keep_text = tok.decode(keep_ids);
+        CHECK(keep_text.find(tag_think_open() + "why" + tag_think_close()) !=
+              std::string::npos);
+        CHECK(keep_text.find(tag_think_open() + "active loop thought" +
+                             tag_think_close()) != std::string::npos);
 
         // Tool-result reordering by assistant tool_calls order.
         Tokenizer::ChatMessage a2;
@@ -1105,6 +1483,55 @@ void test_response_parser(Tokenizer& tok) {
         auto full2 = AssistantResponseParser::parse_full(tok, off_ids, false);
         CHECK(full2.reasoning.empty());
         CHECK(full2.content == "Direct answer");
+    }
+
+    section("response parser: tool call emitted without closing think");
+    {
+        const std::string inner =
+            "\n<function=shell>\n"
+            "<parameter=command>\nls -la\n</parameter>\n"
+            "</function>\n";
+        const std::string body = "Still thinking about the edit." + tag_tool_open() + inner +
+                                 tag_tool_close();
+        // Byte-at-a-time streaming must recover the call cleanly (markers and
+        // UTF-8 split arbitrarily).
+        AssistantResponseParser p(true);
+        p.set_strict_tool_calls(true);
+        p.set_allowed_tool_names({"shell"});
+        std::vector<Tokenizer::StreamDelta> deltas;
+        for (char ch : body) {
+            std::string one(1, ch);
+            p.feed_text(one, deltas);
+        }
+        p.finish(deltas);
+        std::string reasoning, content;
+        std::vector<Tokenizer::ToolCallResult> calls;
+        for (const auto& d : deltas) {
+            reasoning += d.reasoning;
+            content += d.content;
+            for (const auto& c : d.tool_calls) calls.push_back(c);
+        }
+        CHECK(reasoning == "Still thinking about the edit.");
+        CHECK(content.empty());
+        CHECK(calls.size() == 1 && calls[0].name == "shell");
+        CHECK(calls[0].arguments.get_string("command") == "ls -la");
+        CHECK(!p.malformed_tool_call());
+        CHECK(!p.saw_think_close());
+        CHECK(p.saw_tool_call());
+        // With tools disabled the marker stays reasoning text (unchanged).
+        AssistantResponseParser dis(true);
+        dis.set_tool_calls_disabled(true);
+        std::vector<Tokenizer::StreamDelta> dd;
+        dis.feed_text(body, dd);
+        dis.finish(dd);
+        std::string droot;
+        size_t dcalls = 0;
+        for (const auto& d : dd) {
+            droot += d.reasoning;
+            dcalls += d.tool_calls.size();
+        }
+        CHECK(dcalls == 0);
+        CHECK(droot.find(tag_tool_open()) != std::string::npos);
     }
 
     section("response parser: tool call markup + OpenAI JSON args");
@@ -1339,12 +1766,62 @@ void test_http_framing() {
         CHECK(raw.find("Content-Type: text/event-stream; charset=utf-8\r\n") != std::string::npos);
         CHECK(raw.find("Transfer-Encoding: chunked\r\n") != std::string::npos);
         CHECK(raw.find("Cache-Control: no-cache\r\n") != std::string::npos);
+        CHECK(raw.find("Access-Control-Allow-Origin: *\r\n") != std::string::npos);
+        CHECK(raw.find("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n") !=
+              std::string::npos);
+        CHECK(raw.find("Access-Control-Allow-Headers: Authorization, Content-Type\r\n") !=
+              std::string::npos);
+        CHECK(raw.find("Access-Control-Max-Age: 86400\r\n") != std::string::npos);
         const size_t hpos = raw.find("\r\n\r\n");
         CHECK(hpos != std::string::npos);
         std::string body;
         size_t c2 = 0;
         CHECK(decode_chunked_body(std::string_view(raw).substr(hpos + 4), body, c2, err));
         CHECK(body == "data: {\"a\":1}\n\ndata: [DONE]\n\n");
+    }
+
+    section("CORS headers: JSON, text, error, 204 preflight");
+    {
+        auto has_cors = [](const std::string& raw, const std::string& head) {
+            return raw.rfind(head, 0) == 0 &&
+                   raw.find("Access-Control-Allow-Origin: *\r\n") != std::string::npos &&
+                   raw.find("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n") !=
+                       std::string::npos &&
+                   raw.find("Access-Control-Allow-Headers: Authorization, Content-Type\r\n") !=
+                       std::string::npos &&
+                   raw.find("Access-Control-Max-Age: 86400\r\n") != std::string::npos;
+        };
+        {
+            StringSink s;
+            HttpResponder r(s);
+            CHECK(r.send_no_content());
+            CHECK(r.responded() && !r.streaming());
+            const std::string& raw = s.str();
+            CHECK(has_cors(raw, "HTTP/1.1 204 No Content\r\n"));
+            CHECK(raw.find("Content-Length") == std::string::npos);
+            const size_t hpos = raw.find("\r\n\r\n");
+            CHECK(hpos != std::string::npos && hpos + 4 == raw.size());
+        }
+        {
+            StringSink s;
+            HttpResponder r(s);
+            Json j = Json::object();
+            j.set("ok", Json::boolean(true));
+            CHECK(r.send_json(200, j));
+            CHECK(has_cors(s.str(), "HTTP/1.1 200 OK\r\n"));
+        }
+        {
+            StringSink s;
+            HttpResponder r(s);
+            CHECK(r.send_text(200, "hello"));
+            CHECK(has_cors(s.str(), "HTTP/1.1 200 OK\r\n"));
+        }
+        {
+            StringSink s;
+            HttpResponder r(s);
+            CHECK(r.send_error(400, "bad"));
+            CHECK(has_cors(s.str(), "HTTP/1.1 400 Bad Request\r\n"));
+        }
     }
 
     section("HTTP request head/body parser");
@@ -1414,10 +1891,46 @@ void test_live_server(const std::string& tik_path) {
     CHECK(port > 0);
     std::thread srv_thread([&]() { server.serve_forever(); });
 
+    // ---- CORS preflight & response headers ----
+    {
+        HttpResp opt = http_exchange(
+            port,
+            "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+            "Origin: https://example.com\r\nAccess-Control-Request-Method: POST\r\n"
+            "Access-Control-Request-Headers: authorization, content-type\r\n"
+            "Connection: close\r\n\r\n");
+        CHECK(opt.status == 204);
+        CHECK_CORS(opt);
+        CHECK(opt.raw_body.empty());
+        CHECK(opt.header("Content-Length").empty());
+        // Preflight works for any path, before route/method checks.
+        HttpResp opt_any = http_exchange(
+            port, "OPTIONS /does-not-exist HTTP/1.1\r\nHost: localhost\r\n"
+                  "Connection: close\r\n\r\n");
+        CHECK(opt_any.status == 204);
+        CHECK_CORS(opt_any);
+        CHECK(opt_any.raw_body.empty());
+        // Regular JSON, error, and SSE responses all carry the CORS headers.
+        HttpResp h = http_get(port, "/health");
+        CHECK(h.status == 200);
+        CHECK_CORS(h);
+        HttpResp nf = http_get(port, "/nope");
+        CHECK(nf.status == 404);
+        CHECK_CORS(nf);
+        HttpResp bad = http_post(port, "/v1/chat/completions", "{not json");
+        CHECK(bad.status == 400);
+        CHECK_CORS(bad);
+        // Transport-level malformed-request errors also carry CORS headers.
+        HttpResp malformed =
+            http_exchange(port, "GET /health\r\n\r\n");
+        CHECK(malformed.status == 400);
+        CHECK_CORS(malformed);
+    }
     // ---- GET /health ----
     {
         HttpResp r = http_get(port, "/health");
         CHECK(r.status == 200);
+        CHECK_CORS(r);
         Json j;
         CHECK(parse_json(r.body, j, err));
         CHECK(j.get_string("status") == "ok");
@@ -1445,9 +1958,12 @@ void test_live_server(const std::string& tik_path) {
         CHECK(r.status == 200);
         Json j;
         CHECK(parse_json(r.body, j, err));
+        CHECK(j.get_string("engine") == "qwen4");
+        CHECK(j.get_string("state") == "idle");
         CHECK(j.get_string("model") == "Qwen4-35B-A3B");
         CHECK(j.find("gpu") && j.find("gpu")->is_object());
         CHECK(j.find("system") && j.find("system")->is_object());
+        CHECK(j.find("recent_requests") && j.find("recent_requests")->is_array());
         const Json* live = j.find("live");
         CHECK(live && live->is_object());
         CHECK(live->find("prefill_tok_s") && live->find("decode_tok_s"));
@@ -1462,6 +1978,7 @@ void test_live_server(const std::string& tik_path) {
         CHECK(pc->get_int("anchors_max") == 2);
         CHECK(pc->get_int("anchors_used") == 0);
         CHECK(pc->has("hits") && pc->has("misses") && pc->has("saved_prefill_tokens"));
+        CHECK(pc->has("restores") && pc->has("restore_failures"));
         // /v1/stats alias
         HttpResp r2 = http_get(port, "/v1/stats");
         CHECK(r2.status == 200);
@@ -1475,6 +1992,9 @@ void test_live_server(const std::string& tik_path) {
         CHECK(r.header("Content-Type").find("text/plain") != std::string::npos);
         CHECK(r.body.find("citrusmaxima_decode_tok_s") != std::string::npos);
         CHECK(r.body.find("citrusmaxima_prefix_cache_hits_total") != std::string::npos);
+        CHECK(r.body.find("citrusmaxima_prefix_cache_restores_total") != std::string::npos);
+        CHECK(r.body.find("citrusmaxima_prefix_cache_restore_failures_total") !=
+              std::string::npos);
         CHECK(r.body.find("citrusmaxima_experts_hot 256") != std::string::npos);
     }
     // ---- Error routes ----
@@ -1633,6 +2153,7 @@ void test_live_server(const std::string& tik_path) {
         CHECK(r.status == 200);
         CHECK(r.chunked);
         CHECK(r.header("Content-Type").find("text/event-stream") != std::string::npos);
+        CHECK_CORS(r);
         bool saw_done = false;
         const auto payloads = sse_json_payloads(r.body, &saw_done);
         CHECK(saw_done);
@@ -1725,6 +2246,9 @@ void test_live_server(const std::string& tik_path) {
         CHECK(sj.find("live")->find("tps_history")->arr.size() >= 1);
         CHECK(sj.find("last_request") && sj.find("last_request")->get_string("finish_reason") ==
                                              "tool_calls");
+        CHECK(sj.find("last_request")->get_string("status") == "ok");
+        CHECK(sj.find("recent_requests") && sj.find("recent_requests")->is_array() &&
+              sj.find("recent_requests")->arr.size() >= 1);
         backend.spec_active = false;
     }
 
@@ -1794,6 +2318,8 @@ void test_live_server(const std::string& tik_path) {
         CHECK(parse_json(sr.body, sj, err));
         const Json* pc = sj.find("prefix_cache");
         CHECK(pc->get_int("hits") == 1);
+        CHECK(pc->get_int("restores") == 1);
+        CHECK(pc->get_int("restore_failures") == 0);
         CHECK(pc->get_int("saved_prefill_tokens") >= int(p_ids.size()));
         CHECK(sj.find("live")->find("prefix_hit_pct")->as_double() > 0.0);
     }

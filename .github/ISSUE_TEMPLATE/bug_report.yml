@@ -1,0 +1,98 @@
+name: Bug report
+description: Report a reproducible bug or regression in CitrusMaxima
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please fill in as much reproducible detail as possible.
+        **Do not paste API keys, private prompts, or personal data.** Replace home-directory
+        paths and LAN addresses with placeholders such as `<home>` and `<server-ip>`.
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Preflight
+      options:
+        - label: I searched existing issues and did not find a duplicate.
+          required: true
+        - label: I removed secrets and private paths from the logs below.
+          required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Qwen4 server (citrus_server)
+        - Qwen4 CLI (citrus_cli) / kernels
+        - Mistral 5 Nano server (citrus_m5_server)
+        - Mistral 5 CLI (citrus_m5) / kernels
+        - Mistral 5 host-down sidecar
+        - Vision / multimodal
+        - Model downloader / launcher scripts
+        - Terminal Cockpit Dashboard v2
+        - Build / CMake / CI
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: checkpoint
+    attributes:
+      label: Checkpoint / model
+      description: Served model id and quant/checkpoint (e.g. qwen4-35b-a3b Q3_K, qwen4-35b-a3b-exl3, nemochonk IQ3_S / IQ3_XXS).
+      placeholder: e.g. qwen4-35b-a3b (GSQ-RCO Q3_K)
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: GPU, VRAM, driver, CUDA runtime, CPU, RAM, OS, and binary source (release tag or commit).
+      placeholder: |
+        GPU: RTX A5000 Laptop 16 GB (sm_86)
+        Driver / CUDA: ...
+        CPU / RAM / OS: ...
+        Binary: release tag or commit
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact command and flags
+      description: Include the launcher or binary command, environment overrides, and request body (redacted).
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: "Minimal, deterministic steps. Note whether `temperature: 0` reproduces it."
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs actual behavior
+      description: What did you expect, and what happened instead? Include full error text or status code.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs / health / stats
+      description: Paste redacted excerpts from `logs/`, `/health`, `/stats` or the terminal. Avoid entire logs if possible.
+      render: text
+  - type: checkboxes
+    id: determinism
+    attributes:
+      label: Determinism / context
+      options:
+        - label: "The issue also occurs with `temperature: 0` (greedy) and `reasoning_effort: \"off\"` / `\"low\"` where applicable."
+        - label: The issue occurs with speculative decoding disabled (`--drafter none`).
+        - label: The issue is specific to long context, multimodal input, or concurrency.
