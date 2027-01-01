@@ -31,12 +31,12 @@
 
 ## Four flagship checkpoints & memory requirements
 
-| Family | Checkpoint | Served model id | Max ctx (16 GB) | Disk | Vision & Drafters |
-|---|---|---|---:|---:|---|
-| Qwen4-35B-A3B | GSQ-RCO `Q3_K` (GGUF) | `qwen4-35b-a3b` | 262,144 | ~40 GB | BF16 `mmproj` · DFlash2+suffix |
-| Qwen4-35B-A3B | EXL3 `4.17bpw_h5_ng8` | `qwen4-35b-a3b-exl3` | 131,072 | ~42 GB | Native 6-bit vision · DFlash2+suffix |
-| Mistral 5 Nano | GSQ-RCO `IQ3_S` (GGUF) | `nemochonk` | 204,800 | ~70 GB | Pixtral Q8_0 `mmproj` · MXFP4 MTP-3+suffix |
-| Mistral 5 Nano | GSQ-RCO `IQ3_XXS` (GGUF) | `nemochonk` | 204,800 | ~67 GB | Shared Pixtral `mmproj` · MXFP4 MTP-3+suffix |
+| Family | Checkpoint | Served model id | Max ctx (16 GB) | Upstream retention (publisher card) | Disk | Vision & Drafters |
+|---|---|---|---:|---|---:|---|
+| Qwen4-35B-A3B | GSQ-RCO `Q3_K` (`3.70 bpw`) | `qwen4-35b-a3b` | 262,144 | **99.8%** 4-bench avg vs BF16 ([ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)) | ~40 GB | BF16 `mmproj` · DFlash2+suffix |
+| Qwen4-35B-A3B | EXL3 `4.17bpw_h5_ng8` | `qwen4-35b-a3b-exl3` | 131,072 | **KLD 0.0471**, PPL `1.4637` vs BF16 `1.43985` ([turboderp](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3)) | ~42 GB | Native 6-bit vision · DFlash2+suffix |
+| Mistral 5 Nano | GSQ-RCO `IQ3_S` (`3.36 bpw`) | `nemochonk` | 204,800 | **99.9%** 5-bench avg vs official MXFP4 ([ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF)) | ~70 GB | Pixtral Q8_0 `mmproj` · MXFP4 MTP-3+suffix |
+| Mistral 5 Nano | GSQ-RCO `IQ3_XXS` (`3.11 bpw`) | `nemochonk` | 204,800 | **99.8%** 5-bench avg vs official MXFP4 ([ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF)) | ~67 GB | Shared Pixtral `mmproj` · MXFP4 MTP-3+suffix |
 
 **Minimum VRAM + Host RAM by context window (`64K / 128K / 200K / 256K`):**
 

@@ -292,6 +292,17 @@ Options: `--models-dir DIR` (default `$CITRUS_MODELS_DIR` or `<repo>/models`),
 | **Qwen4-35B-A3B `EXL3 4.17bpw`** | **16 GB** *(15.95 GiB)* / **48 GB** min *(32 GB `Q4_PLE_MLOCK=0` · 64 GB rec)* | **16 GB** *(15.95 GiB)* / **48 GB** min *(32 GB `Q4_PLE_MLOCK=0` · 64 GB rec)* | **24 GB+** *(16 GB caps @ 128K; untested)* | **24 GB+** *(16 GB caps @ 128K; untested)* | `19.4 GiB` mlocked PLE table + `6.3 GiB` INT8 cold experts + runtime |
 | **Mistral 5 Nano `IQ3_S`** | **16 GB** *(15.27 GiB)* / **64 GB** min *(48 GB `--no-sidecar` · 96 GB rec)* | **16 GB** *(15.48 GiB)* / **64 GB** min *(48 GB `--no-sidecar` · 96–128 GB rec)* | **16 GB** *(15.80 GiB)* / **64 GB** min *(48 GB `--no-sidecar` · 128 GB rec)* | — *(204.8K max configured)* | `37.2 GiB` GGUF mmap + `22.6 GiB` prewarmed sidecar + snapshots (`0.8 / 1.3 / ≤10 GiB`) |
 | **Mistral 5 Nano `IQ3_XXS`** | **16 GB** *(15.26 GiB)* / **64 GB** min *(48 GB `--no-sidecar` · 96 GB rec)* | **16 GB** *(15.48 GiB)* / **64 GB** min *(48 GB `--no-sidecar` · 96–128 GB rec)* | **16 GB** *(15.79 GiB)* / **64 GB** min *(48 GB `--no-sidecar` · 128 GB rec)* | — *(204.8K max configured)* | `34.5 GiB` GGUF mmap + `22.6 GiB` prewarmed sidecar + snapshots (`0.8 / 1.3 / ≤10 GiB`) |
+
+### Upstream quality retention vs original (as reported by each publisher)
+
+*Verbatim numbers published by each upstream quantizer (fetched 2027-01-01), kept strictly separate from CitrusMaxima's own measured quality gates in [QUALITY.md](QUALITY.md).*
+
+| Checkpoint (`bpw`) | Publisher | Published metric vs original | Verbatim published value |
+|---|---|---|---|
+| **Qwen4 `GSQ-RCO Q3_K`** (`3.700` payload / `3.50` upstream bpw) | [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | 4-bench task-avg recovery vs BF16 (`xhigh`: AIME25, GPQA-D, LCB v6, DeepSWE 1.1) | **99.8%** (`79.26` vs `79.44`) |
+| **Qwen4 `EXL3 4.17bpw_h5_ng8`** (`4.17` nominal bpw) | [turboderp](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) | In-domain trace mean KLD & PPL (`HF BF16: 1.43985`, noise floor `0.02378`) | **KLD 0.0471** · **PPL 1.4637** *(% retention not published)* |
+| **Mistral 5 `GSQ-RCO IQ3_S`** (`3.357` payload / `3.25` upstream bpw) | [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) | 5-bench task-avg recovery vs official MXFP4 (`high`: AIME25, GPQA-D, LCB v6, TB 2.1, DeepSWE 1.1) | **99.9%** (`85.76` vs `85.88`) |
+| **Mistral 5 `GSQ-RCO IQ3_XXS`** (`3.109` payload / `3.00` upstream bpw) | [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) | 5-bench task-avg recovery vs official MXFP4 (`high`) | **99.8%** (`85.69` vs `85.88`) |
 | Served model id | `qwen4-35b-a3b` | `qwen4-35b-a3b-exl3` | `nemochonk` | `nemochonk` |
 | Final PPL gate | 2.90975489 (≤ 2.9112) | 2.91097674 (≤ 2.9196) | 6.0463524317 (≤ 6.050) | 6.0805354221 (≤ 6.0806) |
 

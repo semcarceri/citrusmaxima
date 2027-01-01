@@ -127,12 +127,12 @@ Notes: the default build targets `sm_86`; pass `CITRUS_CUDA_ARCHS="80;86;89;90;1
 
 ### Headline results on 16 GB
 
-| Checkpoint | Context | Prefill tok/s | Decode tok/s | Quality (final gate) |
-|---|---:|---|---|---|
-| **Qwen4 `Q3_K`** | 262,144 | **2,779.3** @4K · **2,791.5** @64K · **2,736.2** @128K · **2,494.9** @256K | **155.3** @4K · **167.0** @16K · **166.2** @128K · **120.0** @256K · **239.2** `code512` | PPL **2.909755** (≤ 2.9112) · `det_2x=True` · 0 spills |
-| **Qwen4 `EXL3`** | 131,072 | **2,203.1** @4K · **2,085.4** @64K · **1,956.0** @128K | **138.3** @4K · **104.0** @64K · **120.7** @128K · **221.7** `code512` | PPL **2.910977** (≤ 2.9196) · `det_2x=True` · 0 spills |
-| **Mistral 5 `IQ3_S`** | 204,800 | **2,368.0** @64K · **2,248.0** @128K · **2,046.5** @200K | **76.8** @4K · **72.2** @64K · **70.4** @128K · **67.8** @200K · **107.2** `essay128` | PPL **6.046352** (≤ 6.050) · eval7 **2.832519** · NIAH **9/9** · 0 spills |
-| **Mistral 5 `IQ3_XXS`** | 204,800 | **2,372.4** @64K · **2,256.6** @128K · **2,062.1** @200K | **91.1** @1K · **73.6** @64K · **67.1** @128K · **63.2** @200K · **107.2** `essay128` | PPL **6.080535** (≤ 6.0806) · 0 spills |
+| Checkpoint | Context | Prefill tok/s | Decode tok/s | Upstream retention (publisher card) | CitrusMaxima measured gate |
+|---|---:|---|---|---|---|
+| **Qwen4 `Q3_K`** (`3.70 bpw`) | 262,144 | **2,779.3** @4K · **2,791.5** @64K · **2,736.2** @128K · **2,494.9** @256K | **155.3** @4K · **167.0** @16K · **166.2** @128K · **120.0** @256K · **239.2** `code512` | **99.8%** 4-bench avg vs BF16 ([ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)) | PPL **2.909755** (≤ 2.9112) · `det_2x=True` · 0 spills |
+| **Qwen4 `EXL3`** (`4.17 bpw`) | 131,072 | **2,203.1** @4K · **2,085.4** @64K · **1,956.0** @128K | **138.3** @4K · **104.0** @64K · **120.7** @128K · **221.7** `code512` | **KLD 0.0471** · PPL `1.4637` vs BF16 `1.43985` ([turboderp](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3)) | PPL **2.910977** (≤ 2.9196) · `det_2x=True` · 0 spills |
+| **Mistral 5 `IQ3_S`** (`3.36 bpw`) | 204,800 | **2,368.0** @64K · **2,248.0** @128K · **2,046.5** @200K | **76.8** @4K · **72.2** @64K · **70.4** @128K · **67.8** @200K · **107.2** `essay128` | **99.9%** 5-bench avg vs original MXFP4 ([ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF)) | PPL **6.046352** (≤ 6.050) · eval7 **2.832519** · NIAH **9/9** · 0 spills |
+| **Mistral 5 `IQ3_XXS`** (`3.11 bpw`) | 204,800 | **2,372.4** @64K · **2,256.6** @128K · **2,062.1** @200K | **91.1** @1K · **73.6** @64K · **67.1** @128K · **63.2** @200K · **107.2** `essay128` | **99.8%** 5-bench avg vs original MXFP4 ([ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF)) | PPL **6.080535** (≤ 6.0806) · 0 spills |
 
 ### Context-window advantage
 
@@ -219,12 +219,26 @@ Notes: the default build targets `sm_86`; pass `CITRUS_CUDA_ARCHS="80;86;89;90;1
 | Stock llama.cpp b13735 | 62.6 | 62.4 | 105.2 | 112.4 |
 | Basalt-Ampere v0.12.0 · `.basalt` | 84.4 | 144.7 | 228.4 | 227.8 |
 
-**Quality gates (final locked builds)**
+**Quality gates (final locked builds) & upstream publisher retention**
 
 | Checkpoint | WikiText-2 matched-slice PPL (8×2048, stride 1024) | Gate | Determinism | ptxas spills |
 |---|---:|---|---|---|
 | **Qwen4 `Q3_K`** | **2.909755** (mean NLL 1.06806885) | ≤ 2.9112 · PASS | `det_2x=True` (essay128, code256, 64K) | 0 B |
 | **Qwen4 `EXL3`** | **2.910977** (mean NLL 1.06848867) | ≤ 2.9196 · PASS | `det_2x=True` (essay128, 32K, 64K) | 0 B |
+
+<details>
+<summary><strong>Track 1 upstream quantization retention vs BF16 (as published by each checkpoint's original author)</strong></summary>
+
+*Verbatim figures from each upstream publisher's card/docs (fetched 2027-01-01). Evaluation corpora, metrics and reasoning efforts differ across publishers, so these are reported per publisher rather than ranked directly against one another.*
+
+| Checkpoint (`bpw`) | Original publisher | Reported metric vs BF16 | Exact published value |
+|---|---|---|---|
+| **GSQ-RCO `Q3_K`** (`3.700 bpw` payload / `3.50 bpw` upstream) *(CitrusMaxima, Seppia, llama.cpp; Basalt source)* | [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | 4-benchmark task-avg recovery at `xhigh` (AIME25, GPQA-D, LCB v6, DeepSWE 1.1) | **99.8%** (`79.26` vs BF16 `79.44`: `94.33 / 87.37 / 71.62 / 63.7`) |
+| **EXL3 `4.17bpw_h5_ng8`** (`4.17 bpw`) *(CitrusMaxima)* | [turboderp](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) | In-domain trace mean KLD & PPL (23.3K in + 60.9K out tokens; `HF BF16: 1.43985`, noise floor `0.02378`) | **KLD 0.0471** · **PPL 1.4637** *(% retention not published)* |
+| **QEngine `A-KF`** (`4.125 bpw` routed / `6.363 bpw` all) | [bpx03](https://huggingface.co/bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine) | Next-token KL vs BF16 & top-1 agreement | **KL 0.072** (`0.0717` orig / `0.0771` loop-fix rev) · **top-1 90.0%** *(% retention not published)* |
+| **Unsloth `UD-Q4_K_XL`** (`5.507 bpw` shard 1) *(Strata)* | [Unsloth docs](https://unsloth.ai/docs/models/qwen4.md) | 11-set mean KLD, top-1, PPL vs BF16, 4-bench accuracy (GSM8K/MATH-500/CRUXEval-O/MMLU-Pro) | **Mean KLD 0.0375** · **top-1 93.20%** · **PPL +3.49%** · **95.0% vs BF16 95.3%** |
+
+</details>
 
 <details>
 <summary><strong>Track 1 caveats & engine notes</strong></summary>
@@ -328,6 +342,20 @@ Notes: the default build targets `sm_86`; pass `CITRUS_CUDA_ARCHS="80;86;89;90;1
 | `m5_prefill_bench --selftest` | 15 checks, 0 failures | PASS | PASS |
 | `citrus_m5_sampler_test` | failures = 0 | PASS | PASS |
 | ptxas spills (Wave 6B builds) | 0 spill stores / 0 spill loads | 0 B | PASS |
+
+<details>
+<summary><strong>Track 2 upstream quantization retention vs original (as published by each checkpoint's original author)</strong></summary>
+
+*Verbatim figures from each upstream publisher's card (fetched 2027-01-01). Mistral's official `NemoChonk-Nano-95B-A7B-Preview` release is natively MXFP4.*
+
+| Checkpoint (`bpw`) | Original publisher | Reported metric vs official release | Exact published value |
+|---|---|---|---|
+| **GSQ-RCO `IQ3_S`** (`3.357 bpw` payload / `3.25 bpw` upstream) *(CitrusMaxima, Seppia, llama.cpp; Basalt source)* | [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) | 5-benchmark task-avg recovery at `high` (AIME25, GPQA-D, LCB v6, TB 2.1, DeepSWE 1.1) | **99.9%** (`85.76` vs base `85.88`: `92.71 / 89.39 / 89.14 / 87.64 / 69.91`) |
+| **GSQ-RCO `IQ3_XXS`** (`3.109 bpw` payload / `3.00 bpw` upstream) *(CitrusMaxima)* | [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) | 5-benchmark task-avg recovery at `high` | **99.8%** (`85.69` vs base `85.88`: `92.08 / 90.91 / 89.90 / 86.52 / 69.03`) |
+| **Official `MXFP4`** (`4.25 bpw` routed / `5.056 bpw` overall) *(QEngine)* | [Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | Native release precision (no BF16 comparison published) | **Baseline release (100% reference)** |
+| **NInfer-all `MXFP4`** (`4.25 bpw` effective) | [WaveCut / NInfer-all](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all) | Bit-preserving repack of official MXFP4 routed experts (no separate quality table published) | **Preserves original MXFP4 codes & E8M0 scales** |
+
+</details>
 
 <details>
 <summary><strong>Track 2 caveats & engine notes</strong></summary>
