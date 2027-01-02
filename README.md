@@ -113,7 +113,7 @@ Locked paired profile: RTX A5000 Laptop 16 GB (`sm_86`), GPU 1,335 MHz / 115 W, 
 | CitrusMaxima v1.0 · EXL3 | 138.3 | 137.7 | 120.1 | 104.0 | 120.7 | — |
 | Stock Seppia v0.8.5 · DFlash2 | 153.4 | 137.3 | 149.0 | **158.5** | 138.3 | — |
 | Basalt-Ampere v0.12.0 · `.basalt` | 91.6 | 99.3 | 101.1 | 88.1 | 83.4 | 99.3 |
-| QEngine 2.7.3 · A-KF plain | 61.7 | 73.9 | 66.9 | 58.8 | 51.2 | — |
+| QEngine 2.7.3 · A-KF best (MTP/DFlash2) | 77.8 | 93.6 | 73.2 | 78.3 | 62.9 | — |
 | Stock llama.cpp b13735 | 58.9 | 57.0 | 57.5 | 55.5 | 52.5 | — |
 
 **Prefill vs context (tok/s, same request as decode)**
