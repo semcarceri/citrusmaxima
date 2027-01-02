@@ -2,6 +2,7 @@
 // Actions: --ppl (exact matched-span PPL), --gen N (greedy decode + 2x
 // determinism), --bench-t8 (T=8 40-layer verification forward timing/profile).
 
+#include "common/runtime_options.h"
 #include "runtime/citrus_engine.h"
 #include "server/tokenizer.h"
 #include "vision/image_io.h"
@@ -221,9 +222,8 @@ bool load_tokenizer_cli(const std::string& arg, const std::string& model_dir,
     };
     if (try_path(arg)) return true;
     if (try_path(model_dir)) return true;
-    if (const char* env = std::getenv("Q4_TOKENIZER")) {
-        if (try_path(env)) return true;
-    }
+    const std::string env_tok = q4::get_env_string("tokenizer_path");
+    if (!env_tok.empty() && try_path(env_tok)) return true;
     for (const char* cand : {"models/qwen4-exl3-4.17bpw",
                              "models/qwen4-exl3-4.17bpw",
                              "models/gsq-rco-q3-k"}) {
@@ -252,9 +252,8 @@ void print_family_table(const char* title, const FamilyTimes& t) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string model_dir;
-    if (const char* env = std::getenv("Q4_MODEL_DIR")) model_dir = env;
-    else model_dir = "models/qwen4-exl3-4.17bpw";
+    std::string model_dir =
+        q4::get_env_string("model_dir", "models/qwen4-exl3-4.17bpw");
     std::string tokens_file, ids_str, out_ids, json_path, expert_profile_in, expert_profile_path;
     std::string kld_ref_path, batch_gen_path, batch_out_path;
     std::string hybrid_mode = "int8";

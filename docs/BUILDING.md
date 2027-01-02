@@ -10,9 +10,9 @@
   already keeps 256/256 hot experts resident on 16 GB. Smaller 8–12 GB cards
   can run with reduced context and resident-expert budgets but are not
   primary targets. Blackwell and Hopper are untested.
-- CUDA Toolkit **12.8+ / 13.x** (`nvcc`; set `CUDA_HOME` if it is not on `PATH`)
+- CUDA Toolkit **12.8+ / 13.x** (`nvcc`; set `CUDA_HOME` if it is not on `PATH`) — **only required for GPU targets**. CUDA-free host builds/tests work with just a C++20 compiler (`-DCITRUS_ENABLE_CUDA=OFF`).
 - CMake **3.24+**, Ninja (recommended) or Make, and a C++20-capable GCC/Clang
-- Python **3.10+** (model downloader + `tools/citrus_monitor.py` dashboard; dashboard and helper scripts are stdlib-only; `tools/make_brand_assets.py` optionally requires Pillow + NumPy for asset regeneration)
+- Python **3.10+** (model downloader + `tools/citrus_monitor.py` dashboard; CTest also runs `scripts/check_ptxas_spills.py --self-test`; dashboard and helper scripts are stdlib-only; `tools/make_brand_assets.py` optionally requires Pillow + NumPy for asset regeneration)
 - Host RAM: **32 GB+ for Qwen4 Q3_K**; **64 GB+ recommended for EXL3 and Mistral 5** (PLE table + host-mapped weights/host-down sidecar); **128 GB recommended for Mistral 5 at 200K context** (default session snapshot ring is 8 slots / 10 GiB); **16 GB+ recommended (8 GB minimum) for Muse Glimmer 1.5 30B** (host-mmap embedding/selector tables + optional 2.06 GB vision projector; 118 MiB prompt-end prefix anchor)
 - Disk space (see [MODELS.md](MODELS.md)):
   - Qwen4 Q3_K: ~40 GB (incl. BF16 mmproj + DFlash2)
@@ -45,12 +45,41 @@ cmake -S . -B build -G Ninja \
 cmake --build build -j "$(nproc)"
 ```
 
+### CMake presets and CUDA-free host builds
+
+`CMakePresets.json` provides three ready-to-use presets (Ninja generator):
+
+```bash
+# CUDA-free host static libraries + all host tests (no nvcc / cudart needed)
+cmake --preset host-only
+cmake --build --preset host-only
+ctest --test-dir build/host-only -L cpu --output-on-failure
+
+# CUDA-free host build with ASan + UBSan + LSan (hard-fail on any finding)
+cmake --preset host-asan
+cmake --build --preset host-asan
+ctest --test-dir build/host-asan -L cpu --output-on-failure
+
+# Full CUDA sm_86 Release build (equivalent to ./scripts/build.sh)
+cmake --preset cuda-sm86
+cmake --build --preset cuda-sm86 -j "$(nproc)"
+```
+
+`ctest -L cpu` runs all seven host tests: `citrus_server_host_test`,
+`citrus_m5_sampler_test`, `citrus_mg_suffix_test`,
+`citrus_runtime_options_test`, `citrus_chat_dialect_test`, `citrus_serve_test`,
+and `citrus_ptxas_spill_tool_test` (the Python spill-checker self-test).
+CUDA-free host builds also expose the static host libraries `citrus_http_host`,
+`citrus_m5_sampler_host`, and the header-only `citrus_mg_suffix_host`, reused
+by both host tests and the GPU server/CLI binaries.
+
 ### Build outputs
 
 | Target | Description |
 |---|---|
+| `build/citrus` | Unified `citrus serve <model>` front door (family auto-detection + argv/env dispatch; `--dry-run-dispatch`, `--vram-cap-mib`, `--vram-budget-mib`) |
 | `build/citrus_cli` | Qwen4-35B-A3B CLI: generation, PPL, batch generation, microbenchmarks |
-| `build/citrus_server` | Qwen4-35B-A3B OpenAI-compatible HTTP server |
+| `build/citrus_server` | Qwen4-35B-A3B OpenAI-compatible HTTP server (shared `q4::HttpServer` host) |
 | `build/citrus_m5` | Mistral 5 Nano / NemoChonk CLI (prefill/decode, MTP, vision, NLL) |
 | `build/citrus_m5_server` | Mistral 5 Nano OpenAI-compatible HTTP server |
 | `build/m5_host_down_sidecar` | Host-only CPU generator for the Mistral 5 `*.down_sidecar.bin` |
@@ -64,6 +93,9 @@ cmake --build build -j "$(nproc)"
 | `build/citrus_mg_s8_test` | Muse Glimmer W8A8 coarse-group prefill and verify-GEMM self-test / benchmark |
 | `build/citrus_mg_dflash_test` | Muse Glimmer DFlash-2 drafter parity, latency and commit benchmark |
 | `build/citrus_mg_suffix_test` | Host-only Muse Glimmer suffix drafter / exact rejection-sampling test |
+| `build/citrus_runtime_options_test` | Host-only typed runtime options registry / strict validation / secret-redaction test |
+| `build/citrus_chat_dialect_test` | Host-only `ChatDialect` / tokenizer contract / `/metrics` host test |
+| `build/citrus_serve_test` | Host-only `citrus serve` family detection / argv+env translation test |
 | `build/citrus_mg_vision_test` | Muse Glimmer dynamic vision parity / 0-MiB-idle gate |
 | `build/citrus_elastic_kv_test` | Elastic KV VMM allocator tests (GPU) |
 | `build/citrus_portability_test` | CPU dispatch / digest parity checks |
@@ -78,8 +110,21 @@ cmake --build build -j "$(nproc)"
 For a minimal build of the primary deliverables only:
 
 ```bash
-cmake --build build --target citrus_server citrus_m5_server citrus_mg_server -j "$(nproc)"
+cmake --build build --target citrus citrus_server citrus_m5_server citrus_mg_server -j "$(nproc)"
 ```
+
+Launch any checkpoint through the unified front door (`--dry-run-dispatch`
+prints the detected family and resolved argv/env without touching the GPU):
+
+```bash
+./build/citrus serve models/gsq-rco-q3-k/Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf \
+  --host 127.0.0.1 --port 8088 --vram-cap-mib 12288 --dry-run-dispatch
+./build/citrus serve models/nemochonk-iq3s/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
+  --host 127.0.0.1 --port 8080 -- --mmproj <mmproj.gguf> --drafter mtp
+```
+`--vram-cap-mib N` forwards a committed `cudaMalloc`+`cudaMemset` VRAM pad
+(`CITRUS_VRAM_CAP_MIB`); `--vram-budget-mib N` forwards the planner budget
+(`CITRUS_VRAM_BUDGET_MIB`).
 
 > Building the full target set compiles Qwen4, Mistral 5 and Muse Glimmer 1.5
 > binaries plus all self-test tools. A fresh clone configures with no
@@ -89,6 +134,7 @@ cmake --build build --target citrus_server citrus_m5_server citrus_mg_server -j 
 
 | Option / environment | Default | Meaning |
 |---|---|---|
+| `-DCITRUS_ENABLE_CUDA=ON\|OFF` | `ON` | Build CUDA GPU targets. Set `OFF` for CUDA-free host libraries and CPU/CTest tests (no CUDA Toolkit or `nvcc` dependency). |
 | `-DCITRUS_CUDA_ARCHS="..."` | `86` | CUDA architectures embedded in the fatbin. Multi-arch builds take longer. |
 | `-DCITRUS_ENABLE_TEST_HOOKS=ON` | `OFF` | Compiles the Mistral 5 deterministic test hook (`M5_SERVER_ENABLE_TEST_HOOK=1`) into `citrus_m5_server` for regression tests only. Never enable release builds. |
 | `CITRUS_BUILD_DIR` | `<repo>/build` | Build directory used by `scripts/build.sh` and the launchers. |
@@ -122,6 +168,27 @@ M7/M8 Muse Glimmer builds report **1,542 ptxas records with 0 B stack frame /
 0 B spill stores / 0 B spill loads across all 7 MG targets** (details in
 [QUALITY.md](QUALITY.md)).
 
+The automated spill/resource ratchet parses `ptxas -v` build logs (stdlib-only
+Python 3.10+):
+
+```bash
+# Hard fail on any non-zero spill store/load; require at least one ptxas record
+python3 scripts/check_ptxas_spills.py build.log --require-records
+
+# Optional per-kernel register / shared-memory / stack-frame ratchet
+python3 scripts/check_ptxas_spills.py build.log --write-baseline ptxas_baseline.json
+python3 scripts/check_ptxas_spills.py build.log \
+  --baseline ptxas_baseline.json --require-records \
+  --max-reg-delta 0 --max-smem-delta 0
+
+# Synthetic self-test (also run by ctest -L cpu)
+python3 scripts/check_ptxas_spills.py --self-test
+```
+
+Spills always hard-fail. With `--baseline`, any newly introduced or increased
+stack frame and any register/shared-memory regression above the configured
+deltas also fail until the baseline is deliberately refreshed.
+
 ## Tests
 
 Run tests from the repository root so relative paths (`bench/tiktoken.model`,
@@ -138,8 +205,12 @@ From any directory on a fresh checkout:
 
 This runs `bash -n scripts/*.sh`, Python compile checks, launcher/downloader
 dry-runs, optional `shellcheck` on public scripts, CMake source/include-closure
-checking, the private-marker and Markdown-link guards, and both host tests
-below. The individual hygiene checks can also be run directly:
+checking, the private-marker and Markdown-link guards,
+`scripts/check_ptxas_spills.py --self-test`, and the host test suite
+(`citrus_server_host_test`, `citrus_m5_sampler_test`, `citrus_mg_suffix_test`,
+`citrus_runtime_options_test`, `citrus_chat_dialect_test`, `citrus_serve_test`).
+The individual hygiene checks can also be run
+directly:
 
 ```bash
 python3 scripts/check_public_hygiene.py            # markers + cmake-closure + markdown-links
@@ -149,6 +220,16 @@ python3 tools/make_brand_assets.py --check         # Pomelo brand asset sync che
 
 ### Host-only tests (no GPU required)
 
+Fastest path (CMake preset, no CUDA dependency):
+
+```bash
+cmake --preset host-only
+cmake --build --preset host-only
+ctest --test-dir build/host-only -L cpu --output-on-failure
+```
+
+Or run the binaries directly after a CUDA build/preset:
+
 ```bash
 # Qwen4 server/HTTP/tokenizer self-test
 ./build/citrus_server_host_test --tiktoken bench/tiktoken.model
@@ -157,10 +238,30 @@ python3 tools/make_brand_assets.py --check         # Pomelo brand asset sync che
 # Mistral 5 sampler/rejection self-test
 ./build/citrus_m5_sampler_test
 # expected: all checks passed, failures=0
+
+# Muse Glimmer suffix drafter/selector/rejection self-test
+./build/citrus_mg_suffix_test
+# expected: TEST_MG_SUFFIX: PASS
+
+# Typed runtime options registry self-test
+./build/citrus_runtime_options_test
+# expected: RUNTIME_OPTIONS_TEST: PASS
+
+# ChatDialect / tokenizer contract / host HTTP metrics self-test
+./build/citrus_chat_dialect_test --tiktoken bench/tiktoken.model
+# expected: CHAT_DIALECT_TEST: PASS
+
+# Unified citrus serve detection + argv/env dispatch self-test
+./build/citrus_serve_test --citrus ./build/citrus
+# expected: CITRUS_SERVE_TEST: PASS
 ```
 
-CI (`.github/workflows/host-tests.yml`) compiles and runs both with
-`g++ -std=c++20`.
+CI (`.github/workflows/host-tests.yml`) runs all seven `ctest -L cpu` tests in
+a CUDA-free job and repeats them in an ASan + UBSan + LSan job via
+`cmake --preset host-asan`. `.github/workflows/cuda-sm86-check.yml` is a
+manual (`workflow_dispatch`) CUDA sm_86 compile + zero-spill check because
+free GitHub runners have tight disk/time budgets for a full CUDA toolkit
+image; activate it manually or attach a self-hosted CUDA runner.
 
 ### Mistral 5 GPU self-checks
 
@@ -253,13 +354,15 @@ deterministic unit checks; full PPL gates need the full eval token stream
 
 ### Building the host-only tests manually
 
-If you do not have CUDA available on a development machine, both host tests
-can be built with a normal C++20 compiler:
+If you do not have CUDA available on a development machine, use
+`cmake --preset host-only` as above, or compile the host tests with a normal
+C++20 compiler:
 
 ```bash
 g++ -std=c++20 -O2 -Wall -Wextra -pthread -Isrc \
   src/server/test_server_host.cpp src/server/tokenizer.cpp \
   src/server/prefix_anchor_cache.cpp src/server/http_server.cpp \
+  src/vision/image_io.cpp src/common/runtime_options.cpp \
   -o /tmp/citrus_server_host_test
 /tmp/citrus_server_host_test --tiktoken bench/tiktoken.model
 
@@ -267,6 +370,15 @@ g++ -std=c++20 -O2 -Wall -Wextra -pthread -Isrc \
   src/m5/m5_sampler.cpp bench/test_m5_sampler.cpp \
   -o /tmp/citrus_m5_sampler_test
 /tmp/citrus_m5_sampler_test
+
+g++ -std=c++20 -O2 -Wall -Wextra -pthread -Isrc \
+  bench/test_mg_suffix.cpp -o /tmp/citrus_mg_suffix_test
+/tmp/citrus_mg_suffix_test
+
+g++ -std=c++20 -O2 -Wall -Wextra -pthread -Isrc \
+  src/common/runtime_options.cpp bench/test_runtime_options.cpp \
+  -o /tmp/citrus_runtime_options_test
+/tmp/citrus_runtime_options_test
 ```
 
 ## Troubleshooting

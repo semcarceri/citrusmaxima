@@ -1,11 +1,11 @@
 # Servers
 
-CitrusMaxima ships three dependency-free, OpenAI-compatible HTTP servers:
+CitrusMaxima ships one shared OpenAI-compatible serving host (`q4::HttpServer` + `q4::CitrusServer` over `IGenerationBackend` and per-family `ChatDialect`) exposed through three thin family binaries:
 
 | | Qwen4 server | Mistral 5 Nano server | Muse Glimmer 1.5 server |
 |---|---|---|---|
 | Binary | `build/citrus_server` | `build/citrus_m5_server` | `build/citrus_mg_server` |
-| Launcher | `scripts/start_citrus_server.sh [q3k\|exl3]` | `scripts/start_m5_server.sh` | `scripts/start_mg_server.sh` |
+| Launcher | `build/citrus serve <model>` or `scripts/start_citrus_server.sh [q3k\|exl3]` | `build/citrus serve <model>` or `scripts/start_m5_server.sh` | `build/citrus serve <model>` or `scripts/start_mg_server.sh` |
 | Default endpoint | `http://127.0.0.1:8088` | `http://127.0.0.1:8080` | `http://127.0.0.1:8090` |
 | Served model id(s) | `qwen4-35b-a3b`, `qwen4-35b-a3b-exl3` | `nemochonk` | `muse-glimmer-1.5-30b` |
 | Default context | 262,144 (Q3_K) / 131,072 (EXL3) | 204,800 | 65,536 (measured to 256K) |
@@ -13,13 +13,40 @@ CitrusMaxima ships three dependency-free, OpenAI-compatible HTTP servers:
 | Stops with | `kill "$(cat logs/citrus_server_live.pid)"` | `scripts/stop_m5_server.sh` | `kill "$(cat logs/mg_server.pid)"` |
 
 All three expose `/health`, `/v1/models`, `/v1/chat/completions`,
-`/v1/completions`, `/stats` and `/v1/stats`; Qwen4 and Muse Glimmer also serve
-Prometheus `/metrics` (Muse Glimmer exposes request/token/stop/queue counters
-plus spec-accept-rate, decode-tok/s and KV gauges).
+`/v1/completions`, `/stats`, `/v1/stats` and Prometheus `/metrics` (unified
+`citrusmaxima_*` exposition across every family).
 See [API.md](API.md) for the full HTTP contract and [SETUP.md](SETUP.md) for
 client configurations and the agent setup contract.
 
 ## Starting servers
+
+### Unified front door (`build/citrus serve <model>`)
+
+`citrus serve <model>` is the single entry point. It detects the family from
+the GGUF header (`general.architecture`: `qwen4*` → `qwen4`;
+`nemochonk`/`mistral*`/`ministral*` → `mistral5`; `muse*`/`gemma*` →
+`muse_glimmer`), from a safetensors/EXL3 `config.json`, or by scanning a model
+directory's `.gguf` files (preferring non-mmproj/mtp/dflash weights), then
+execs the matching family server with translated argv/env:
+
+```bash
+./build/citrus serve models/gsq-rco-q3-k/Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf \
+  --host 127.0.0.1 --port 8088 --vram-cap-mib 12288
+./build/citrus serve models/nemochonk-iq3s/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
+  --host 127.0.0.1 --port 8080 --api-key <key> -- --mmproj <mmproj.gguf> --drafter mtp
+./build/citrus serve models/muse-glimmer-1.5-30b-gsq-rco-iq3-xxs/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf \
+  --host 127.0.0.1 --port 8090 -- --dflash --dflash-model <dflash.gguf> --mmproj <mmproj.gguf>
+```
+
+Options: `--host`, `--port`, `--max-seq-len N`, `--vram-cap-mib N` (forwarded
+committed `cudaMalloc`+`cudaMemset` pad, `CITRUS_VRAM_CAP_MIB`), `--vram-budget-mib N`
+(planning VRAM budget in MiB, `CITRUS_VRAM_BUDGET_MIB`), `--api-key KEY`,
+`--image-root DIR`, `--cors-origin ORIGIN`, `--allow-host HOST` (repeatable),
+`--family qwen4|mistral5|muse_glimmer` (override detection),
+`--dry-run-dispatch` (print detected family + resolved command JSON and exit
+0 without launching), and `-- <extra-family-args>...` passed verbatim to the
+family server. Every family server also accepts `--vram-cap-mib` /
+`--vram-budget-mib` directly (`0` = disabled / automatic).
 
 ### Qwen4 (`scripts/start_citrus_server.sh`)
 
@@ -276,6 +303,8 @@ Without the sidecar the M5 server runs `--no-sidecar` (slower host offload).
 --default-top-k N           default top_k (default 20)
 --default-presence-penalty F / --default-frequency-penalty F / --default-repetition-penalty F
 --reasoning-effort off|low|high|xhigh   default reasoning effort (default high)
+--vram-cap-mib N            committed VRAM cap pad in MiB (0 = disabled; env CITRUS_VRAM_CAP_MIB)
+--vram-budget-mib N         planning VRAM budget in MiB (0 = automatic; env CITRUS_VRAM_BUDGET_MIB)
 --stats-poll-ms N           GPU/system telemetry poll interval (default 500)
 --no-system-stats           disable nvidia-smi and /proc polling
 --api-key KEY               require Authorization: Bearer KEY for /v1/* and /stats
@@ -314,7 +343,9 @@ only for debugging.
 --anchor-stride N           periodic anchor stride in tokens (default 1024)
 --no-prefix-cache           disable prefix anchors/snapshots
 --hot-pin-slots N           hot-expert pin slots override
---api-key KEY               Bearer token for /v1/* (env fallback: M5_API_KEY)
+--vram-cap-mib N            committed VRAM cap pad in MiB (0 = disabled; env CITRUS_VRAM_CAP_MIB)
+--vram-budget-mib N         planning VRAM budget in MiB (0 = automatic; env CITRUS_VRAM_BUDGET_MIB)
+--api-key KEY               Bearer token for /v1/* and /metrics (env fallback: M5_API_KEY)
 --image-root DIR            allow local image paths strictly inside DIR (default: off)
 --cors-origin ORIGIN        opt-in CORS origin, or '*' wildcard (env: CITRUS_CORS_ORIGIN)
 --allow-host HOST           extra allowed HTTP Host header (repeatable)
@@ -340,6 +371,8 @@ only for debugging.
 --s8-magic / --no-s8-magic  magic-I2F (approx) / exact int2float (default)
 --adaptive-t                confidence-gated adaptive verify T (default)
 --no-adaptive-t             fixed T=16 speculative verify (M5 behaviour)
+--vram-cap-mib N            committed VRAM cap pad in MiB (0 = disabled; env CITRUS_VRAM_CAP_MIB)
+--vram-budget-mib N         planning VRAM budget in MiB (0 = automatic; env CITRUS_VRAM_BUDGET_MIB)
 --api-key KEY               require Authorization: Bearer KEY for /v1/* (env fallback: MG_API_KEY)
 --image-root DIR            allow local image paths strictly inside DIR (default: off)
 --cors-origin ORIGIN        opt-in CORS origin, or '*' wildcard (env: CITRUS_CORS_ORIGIN)
@@ -391,6 +424,10 @@ only for debugging.
   (`"stream": true`), `stream_options.include_usage`, tools, `reasoning_content`
   deltas/message field, and `stop` strings.
 - Qwen4 is a thinking model: `reasoning_effort` is `off|low|high|xhigh`.
+  `preserve_thinking` defaults to `true` matching the GGUF `chat_template`, so
+  historical assistant `reasoning_content` is retained across user turns;
+  explicit `preserve_thinking: false` (top-level or `chat_template_kwargs`)
+  strips reasoning before the last user turn.
 - Mistral 5 accepts `reasoning_effort` `low|high|max` (aliases:
   `reasoningEffort`, `reasoning`, `chat_template_kwargs.reasoning_effort`).
 - Muse Glimmer 1.5 accepts `reasoning_effort` `low|medium|high|xhigh` (default
@@ -516,8 +553,10 @@ reports `finish_reason: "cancelled"` for a cancelled turn; Qwen4 records
 - `GET /stats` and `GET /v1/stats` — telemetry JSON powering the dashboard:
   full schema for Qwen4 (`engine: "qwen4"`) and Mistral 5 (`engine: "m5"`),
   and a `citrusmaxima.stats` subset for Muse Glimmer (`engine: "mg"`).
-- `GET /metrics` — Prometheus text exposition (Qwen4 full set; Muse Glimmer
-  request/token/stop/queue counters + spec/kv gauges; Mistral 5 returns 404).
+- `GET /metrics` — Prometheus text exposition (`text/plain; version=0.0.4`)
+  served by all three families from the unified `CitrusServer` host
+  (`citrusmaxima_*` gauges/counters for throughput, prefix/vision cache, KV,
+  experts, GPU/system and request totals).
 
 See [API.md](API.md) for the full `/stats` schema and every endpoint.
 
@@ -573,9 +612,10 @@ Full dashboard options are in [SETUP.md](SETUP.md#4-terminal-cockpit-dashboard-v
   default; M8 adds a single prompt-end host-RAM anchor snapshot
   (`warm`/`partial_swa`/`cold`, 118 MiB host, 0 MiB VRAM) and a persistent
   order-16 suffix ring, but no multi-anchor/disk/session snapshot ring;
-  `/stats` was extended with truthful cache/sampling fields but remains a
-  `citrusmaxima.stats` subset (no
-  `prefix_cache`/`experts`/`counters`/`throughput_tokens_per_second` blocks);
+  `/stats` is the unified `citrusmaxima.stats` schema (`engine: "mg"`,
+  `server_version: "0.1.0-m8"`, `experts.total: 0`, `prefix_cache`
+  prompt-end fields and `counters` populated; `tokens` and
+  `throughput_tokens_per_second` remain Mistral 5 extras);
   256K context is measured (plain decode + M=16 verify + DFlash-2+Suffix);
   M=16 verify vs M=1 decode logits differ by FP accumulation order
   (documented in QUALITY.md), and adaptive verify-T can flip a near-tie at

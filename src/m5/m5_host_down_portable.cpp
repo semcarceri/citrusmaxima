@@ -8,6 +8,7 @@
 // CPUID dispatch.
 #include "m5/m5_host_avx512.h"
 
+#include "common/env_helpers.h"
 #include "m5/m5_quant.h"
 
 #include <fcntl.h>
@@ -310,15 +311,8 @@ HostDownSidecar* host_down_sidecar_open(const char* path, int verify_manifest, c
         return nullptr;
     }
     const size_t fsize = size_t(st.st_size);
-    const bool hp_on = []() {
-        const char* e = std::getenv("M5_HUGEPAGE");
-        if (e && (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0)) return false;
-        return true;
-    }();
-    const bool anon_huge = []() {
-        const char* e = std::getenv("M5_SIDECAR_ANON_HUGE");
-        return e && !(std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0);
-    }();
+    const bool hp_on = q4::get_env_bool("m5_hugepage", true);
+    const bool anon_huge = q4::get_env_bool("m5_sidecar_anon_huge", false);
     void* map = ::mmap(nullptr, fsize, PROT_READ, MAP_SHARED, fd, 0);
     if (map == MAP_FAILED) {
         sidecar_error(err, errlen, "mmap failed");

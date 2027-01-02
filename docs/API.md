@@ -1,6 +1,6 @@
 # HTTP API Reference
 
-CitrusMaxima ships three dependency-free OpenAI-compatible HTTP servers:
+CitrusMaxima ships one dependency-free OpenAI-compatible HTTP serving layer (`q4::HttpServer` + `q4::CitrusServer` over `IGenerationBackend` + per-family `ChatDialect`, configured through the typed `RuntimeOptions` registry) exposed by three thin family server binaries. Launch any checkpoint through `build/citrus serve <model>` (optionally with `--host`, `--port`, `--api-key`, `--vram-cap-mib N`, `--vram-budget-mib N`, `--max-seq-len N`, `--image-root`, `--cors-origin`, `--allow-host`, or `-- <extra-family-args>`; see [SERVER.md](SERVER.md)).
 
 | | Qwen4 server | Mistral 5 Nano server | Muse Glimmer 1.5 |
 |---|---|---|---|
@@ -30,7 +30,7 @@ the surface has no Anthropic `/v1/messages` endpoint.
 | `POST` | `/v1/chat/completions` | yes | yes | yes | JSON or SSE streaming |
 | `POST` | `/v1/completions` | yes | yes | yes | Raw prompt / token ids |
 | `GET` | `/stats`, `/v1/stats` | yes | yes | yes | Telemetry JSON (dashboard source) |
-| `GET` | `/metrics` | yes | no (404) | yes (subset) | Prometheus text (Qwen4 full set; Muse Glimmer request/token/stop/queue counters + spec/kv gauges) |
+| `GET` | `/metrics` | yes | yes | yes | Unified Prometheus text exposition (`text/plain; version=0.0.4`; `citrusmaxima_*` metrics) |
 | `OPTIONS` | any path | yes | yes | yes | Preflight (`204 No Content`, no auth; CORS headers only when `--cors-origin` is set) |
 
 ### Authentication & network exposure
@@ -46,11 +46,11 @@ the surface has no Anthropic `/v1/messages` endpoint.
   remain unauthenticated. Loopback with no key remains the default so local
   scripts/benchmarks stay compatible.
 - **Mistral 5 (`citrus_m5_server`):** `--api-key <key>` or `M5_API_KEY`.
-  When set, `/v1/*` requests require `Authorization: Bearer <key>`; `/health`,
-  `/stats` and `/v1/stats` remain unauthenticated so local monitoring can poll
-  them. The launcher refuses a non-loopback `--host` unless `M5_API_KEY` is
-  set; starting the binary directly on a non-loopback address without
-  `--api-key` prints a warning.
+  When set, `/v1/*` requests and `/metrics` require `Authorization: Bearer
+  <key>`; `/health`, `/stats` and `/v1/stats` remain unauthenticated so local
+  monitoring can poll them. The launcher refuses a non-loopback `--host`
+  unless `M5_API_KEY` is set; starting the binary directly on a non-loopback
+  address without `--api-key` prints a warning.
 - **Muse Glimmer 1.5 (`citrus_mg_server`):** `--api-key <key>` or
   `MG_API_KEY`; `/health`, `/stats`, `/v1/stats`, `/metrics` and `/v1/models`
   remain unauthenticated. The launcher refuses a non-loopback `--host` without
@@ -194,6 +194,7 @@ OpenAI Chat Completions-compatible. Streaming use
 | `tools` | array | OpenAI function tools (`{"type":"function","function":{...}}`). |
 | `tool_choice` | string/object | `"auto"`, `"none"`, `"required"`, or `{"type":"function","function":{"name":"..."}}` (Qwen4); Mistral 5 supports `auto`, `none`, `required` (other string/object values behave like `auto`); Muse Glimmer 1.5 does not interpret `tool_choice` (tool definitions are rendered into the template). |
 | `reasoning_effort` | string | Qwen4: `off\|low\|high\|xhigh` (default from server `--reasoning-effort`, default `high`). Mistral 5: `low\|high\|max` (default `high`; other values are HTTP 400). Muse Glimmer 1.5: `low\|medium\|high\|xhigh` (default `xhigh`; other values are HTTP 400; also accepts `reasoningEffort` and `reasoning.effort`; no `chat_template_kwargs`). Mistral 5 also accepts `chat_template_kwargs.reasoning_effort`. |
+| `preserve_thinking` | boolean | Qwen4 only; defaults to `true` matching the GGUF `chat_template` (`preserve_thinking | default(true)`), keeping historical assistant `reasoning_content` across user turns. Set `false` (top-level or inside `chat_template_kwargs`) to strip reasoning before the last user turn. |
 | `temperature` | number | Qwen4 default `0.6`; Mistral 5 default `0.0` (greedy); Muse Glimmer 1.5 default `1.0`. `0` forces exact greedy decoding on all three. |
 | `top_p` | number | Qwen4 default `0.95`; Mistral 5 default `1.0`; Muse Glimmer 1.5 default `0.95`. |
 | `top_k` | integer | Qwen4 default `20` (`0` disables); Mistral 5 default `0` (disabled); Muse Glimmer 1.5 default `64`. |
@@ -223,7 +224,12 @@ All three servers return model reasoning separately from visible content:
 - Streaming: `choices[0].delta.reasoning_content` deltas before/alongside
   `delta.content`.
 - `usage.completion_tokens_details.reasoning_tokens` reports the reasoning
-  token count (Muse Glimmer 1.5 currently reports a space-count proxy).
+  token count (Mistral 5 keeps legacy per-delta growth accounting; Muse
+  Glimmer 1.5 reports a space-count proxy).
+- **Qwen4 `preserve_thinking`** defaults to `true` (matching the GGUF
+  `chat_template`), so multi-turn requests that include historical
+  `assistant.reasoning_content` preserve it by default; explicit
+  `preserve_thinking: false` restores the stripped-history behavior.
 - **Muse Glimmer 1.5** renders reasoning as the GGUF template's
   `assistant to=self` block and parses it back out; `reasoning_effort`
   selects the reasoning-strength instruction (`low=8, medium=32, high=256,
@@ -537,34 +543,31 @@ and the hot-expert domain fields (`domain`, `domain_id`, `hit_rate`,
 - `tokens`: `committed_decode`, `computed_prefill`.
 - `throughput_tokens_per_second`: `decode`, `prefill`, `effective_prefill`.
 
-### Muse Glimmer 1.5 (`engine: "mg"`) subset
+### Muse Glimmer 1.5 (`engine: "mg"`) unified stats
 
-`citrus_mg_server` returns a `citrusmaxima.stats` subset: `object`, `status`,
-`engine: "mg"`, `model`, `served_model`, `model_path`, `prefill`, `uptime_s`,
-`state`, `live_gen_tokens`, `live_prompt_tokens`, `live` (`prefill_tok_s`,
-`effective_prefill_tok_s`, `decode_tok_s`, `spec_accept_rate`,
-`prefix_hit_pct`, `tps_history`), `recent_requests` (incl. `cached`,
-`prefix_hit_pct`, `prefill_mode`), `last_request` (`prefill_mode` =
-`warm|partial_swa|cold`, `cached_tokens`, `prefix_hit_pct`, `prefill_s`,
-`prefill_tok_s`, `effective_prefill_tok_s`, `decode_s`, `decode_tok_s`,
-`ttft_s`, `duration_s`, `temperature`, `top_p`, `top_k`, `reasoning_tokens`,
-`prefix_hit`, `prefix_hit_tokens`, `spec_active`, `spec_accept_rate`,
-`spec_rounds`, `spec_proposed`, `spec_accepted`, `spec_mean_accepted_len`,
-`spec_draft_ms`, `spec_verify_ms`, `spec_commit_ms`, `vision_ms`,
-`vision_cache_hit`, `vision_tokens`), `spec`
+`citrus_mg_server` serves the unified `citrusmaxima.stats` document with
+`family_id: "muse_glimmer"`, `server_version: "0.1.0-m8"`, `config_hash`,
+`capabilities` (`is_moe: false`), `experts` (`hot: 0`, `total: 0`), and
+`prefix_cache` (`prompt_ends_used`/`prompt_ends_max`, `hits`, `misses`,
+`snapshots_used`), plus MG-specific fields: `model_path`, `prefill`, `spec`
 (`active`, `adaptive_t`, `configured_dflash`, `configured_suffix`,
-round/proposal/acceptance counters, `verify_tokens` and `*_total`), `gpu`
-(name, VRAM used/total, util/temp/power),
-`system` (CPU model/cores/threads, RAM), `kv` (`used_tokens`, `max_tokens`),
-`queue`, `drafter` (`label` in `dflash2+suffix` / `dflash2` / `suffix` /
-`none`), `vision`, `vision_mode` (`dynamic` / `disabled`), `vision_cache`
-(`hits`, `misses`, `evictions`, `entries`, `bytes`, `max_entries`, `max_bytes`),
-and the flat counters `requests_total`, `errors_total`, `prompt_tokens_total`,
-`completion_tokens_total`, `reasoning_tokens_total`, `stop_hits_total`,
-`cancellations_total`. `prefix_cache`, `experts`, `counters`, `tokens` and
-`throughput_tokens_per_second` are not populated (the dashboard renders missing
-fields as `—`; its badge shows `Muse Glimmer 30B · IQ3_XXS`).
-`/metrics` exposes request/token/stop/cancel/queue counters plus
+round/proposal/acceptance counters, `verify_tokens` and `*_total`), `drafter`
+(`label` in `dflash2+suffix` / `dflash2` / `suffix` / `none`), `vision`,
+`vision_mode` (`dynamic` / `disabled`), `vision_cache`, `gpu`, `system`, `kv`,
+`queue`, `live` (`prefill_tok_s`, `effective_prefill_tok_s`, `decode_tok_s`,
+`spec_accept_rate`, `prefix_hit_pct`, `tps_history`), `recent_requests`,
+`last_request`, `counters` and the flat counters (`requests_total`,
+`errors_total`, `prompt_tokens_total`, `completion_tokens_total`,
+`reasoning_tokens_total`, `stop_hits_total`, `cancellations_total`).
+`last_request` carries M8 fields `prefill_mode` (`warm` / `partial_swa` /
+`cold`), `cached_tokens`, `prefix_hit_pct`, `prefill_s`, `prefill_tok_s`,
+`effective_prefill_tok_s`, `decode_s`, `decode_tok_s`, `ttft_s`,
+`duration_s`, sampling parameters, `reasoning_tokens`, `prefix_hit`,
+`prefix_hit_tokens`, `spec_*`, `vision_ms`, `vision_cache_hit`,
+`vision_tokens`. `tokens` and `throughput_tokens_per_second` remain Mistral 5
+extras (the dashboard renders missing fields as `—`; its badge shows
+`Muse Glimmer 30B · IQ3_XXS`). `/metrics` exposes the unified Prometheus set
+including request/token/stop/cancel/queue counters plus
 `citrusmaxima_spec_accept_rate`, `citrusmaxima_decode_tok_s`,
 `citrusmaxima_prefix_hit_pct`, `citrusmaxima_kv_used_tokens` and
 `citrusmaxima_kv_max_tokens` gauges. M8 adds incremental prefix reuse
@@ -662,39 +665,47 @@ and detach/disable behavior.
 
 ---
 
-## 7. `GET /metrics` (Qwen4 full; Muse Glimmer 1.5 subset)
+## 7. `GET /metrics` (all three families)
 
-Prometheus text exposition (`text/plain; version=0.0.4`).
+Unified Prometheus text exposition (`text/plain; version=0.0.4; charset=utf-8`)
+served by Qwen4, Mistral 5 and Muse Glimmer 1.5 from the shared
+`q4::CitrusServer` host (43 `citrusmaxima_*` metrics per family, each with
+`# HELP` / `# TYPE` lines and numeric samples).
 
-**Qwen4** derived from `/stats`:
+Groups exposed across all families (conditional blocks are omitted when not
+applicable, e.g. GPU metrics when CUDA telemetry is unavailable):
 
-- `citrusmaxima_decode_tok_s`, `citrusmaxima_prefill_tok_s`,
-  `citrusmaxima_spec_accept_rate`, `citrusmaxima_prefix_hit_pct`
-- `citrusmaxima_kv_used_tokens`, `citrusmaxima_kv_max_tokens`
-- `citrusmaxima_experts_hot`, `citrusmaxima_experts_total`
-- `citrusmaxima_prefix_anchors_used`, `citrusmaxima_prefix_anchors_max`
-- `citrusmaxima_prefix_cache_hits_total`,
+- Throughput/live: `citrusmaxima_uptime_seconds`, `citrusmaxima_decode_tok_s`,
+  `citrusmaxima_prefill_tok_s`, `citrusmaxima_effective_prefill_tok_s`,
+  `citrusmaxima_spec_accept_rate`, `citrusmaxima_prefix_hit_pct`,
+  `citrusmaxima_queue_depth`
+- KV/experts: `citrusmaxima_kv_used_tokens`, `citrusmaxima_kv_max_tokens`,
+  `citrusmaxima_experts_hot`, `citrusmaxima_experts_total`
+- Prefix/vision caches: `citrusmaxima_prefix_anchors_used`,
+  `citrusmaxima_prefix_anchors_max`, `citrusmaxima_prefix_cache_hits_total`,
   `citrusmaxima_prefix_cache_misses_total`,
   `citrusmaxima_prefix_cache_restores_total`,
   `citrusmaxima_prefix_cache_restore_failures_total`,
-  `citrusmaxima_saved_prefill_tokens_total`
-- `citrusmaxima_vision_cache_hits_total`,
+  `citrusmaxima_saved_prefill_tokens_total`,
+  `citrusmaxima_vision_cache_hits_total`,
   `citrusmaxima_vision_cache_misses_total`,
   `citrusmaxima_vision_cache_entries`, `citrusmaxima_vision_cache_bytes`
-- `citrusmaxima_gpu_vram_used_bytes`,
+- Hardware/host: `citrusmaxima_gpu_vram_used_bytes`,
   `citrusmaxima_gpu_vram_total_bytes`, `citrusmaxima_gpu_util_pct`,
-  `citrusmaxima_gpu_temp_c`, `citrusmaxima_gpu_power_w`
-- `citrusmaxima_cpu_pct`
-- `citrusmaxima_requests_total`, `citrusmaxima_request_errors_total`,
-  `citrusmaxima_requests_cancelled_total`
+  `citrusmaxima_gpu_temp_c`, `citrusmaxima_gpu_power_w`,
+  `citrusmaxima_cpu_pct`, `citrusmaxima_ram_used_bytes`,
+  `citrusmaxima_ram_total_bytes`
+- Request/token counters: `citrusmaxima_requests_total`,
+  `citrusmaxima_request_errors_total`,
+  `citrusmaxima_requests_cancelled_total`,
+  `citrusmaxima_prompt_tokens_total`,
+  `citrusmaxima_completion_tokens_total`,
+  `citrusmaxima_decode_tokens_total`,
+  `citrusmaxima_reasoning_tokens_total`, `citrusmaxima_stop_hits_total`
 
-**Muse Glimmer 1.5** serves a subset:
-`citrusmaxima_requests_total`, `citrusmaxima_errors_total`,
-`citrusmaxima_prompt_tokens_total`, `citrusmaxima_completion_tokens_total`,
-`citrusmaxima_stop_hits_total`, `citrusmaxima_cancellations_total`,
-`citrusmaxima_queue_depth`.
-
-Mistral 5 does not serve `/metrics` (use `/stats`).
+Authentication follows each family's route policy: `/metrics` is public on
+Qwen4 and Muse Glimmer 1.5, while Mistral 5 requires the Bearer key when
+`--api-key` / `M5_API_KEY` is configured.
 
 ---
 
@@ -707,7 +718,7 @@ Non-streaming errors use OpenAI-style JSON:
 ```
 
 Common HTTP statuses: `400` (malformed JSON/fields, unsupported content,
-context too large, invalid `reasoning_effort`), `401` (Mistral 5 / Muse
-Glimmer invalid API key), `404` (unknown path), `405` (wrong method on Qwen4
-routes), `500` (generation failure). Streaming errors are sent as an SSE
+context too large, invalid `reasoning_effort`), `401` (invalid/missing API key
+when configured on any family), `404` (unknown path), `405` (wrong method),
+`500` (generation failure). Streaming errors are sent as an SSE
 `data:` event followed by `data: [DONE]`.

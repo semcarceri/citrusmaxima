@@ -8,6 +8,7 @@
 // by the GEMM kernel over PCIe with L2 reuse across token tiles.  All device
 // allocations are still freed before vision_encode() returns (0 B VRAM leak).
 #include "vision/vision_encoder.h"
+#include "common/env_helpers.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -976,7 +977,7 @@ bool gemm_mat(const HostMatrix& W, int Ntok, const float* X, float* Y, int ystri
         }
     };
     if (wbf16) {
-        if (std::getenv("Q4_VISION_DBG")) {
+        if (q4::get_env_bool("vision_dbg", false)) {
             std::printf("DBGGEMM bf16 epi=%d M=%d K=%d Ntok=%d ptr%%64=%d\n", epi, M, K,
                         Ntok, int(reinterpret_cast<uintptr_t>(W.bf16) & 63));
             std::fflush(stdout);
@@ -1773,10 +1774,7 @@ constexpr size_t kV5tcSmemBytes = 49152;
 
 constexpr size_t kWtcSbO = 12ull << 20;  // per transient staging buffer
 
-inline bool vision_tc_enabled() {
-    const char* e = std::getenv("Q4_VISION_TC");
-    return !(e && e[0] == '0' && e[1] == '\0');
-}
+inline bool vision_tc_enabled() { return q4::get_env_bool("vision_tc", true); }
 
 bool gemm_tc_staged(const HostMatrix& W, int row_off, int rows, int Ntok,
                     const float* X, float* Y, int ystride, int f_col_base, int epi,
@@ -1849,8 +1847,7 @@ bool gemm_tc_staged(const HostMatrix& W, int row_off, int rows, int Ntok,
         }
         const float* bptr = bias ? (bias + r0) : nullptr;
         const int col_base = f_col_base + r0;
-        const char* old_tc = std::getenv("Q4_VISION_WTC_OLD");
-        const bool use_old = old_tc && old_tc[0] == '1';
+        const bool use_old = q4::get_env_bool("vision_wtc_old", false);
         if (!use_old) {
             // M5 f16_gemm_v5-style path (128 features x 64 tokens x 32 K).
             const dim3 grid((Ntok + 63) / 64, (rn + 127) / 128);
@@ -2355,8 +2352,8 @@ bool vision_encode(const VisionWeights& weights, const prepared_image& img,
             cf(wtc_hi);
             cf(wtc_lo);
         };
-        const bool prof = std::getenv("Q4_VISION_PROF") != nullptr;
-        const bool dbg = std::getenv("Q4_VISION_DBG") != nullptr;
+        const bool prof = q4::get_env_bool("vision_prof", false);
+        const bool dbg = q4::get_env_bool("vision_dbg", false);
         struct StageEv { const char* name; cudaEvent_t ev; };
         std::vector<StageEv> sevs;
         auto mark = [&](const char* name) {
@@ -2719,13 +2716,12 @@ bool vision_encode(const VisionWeights& weights, const prepared_image& img,
         out.peak_alloc_bytes = peak_alloc;
         cleanup();
         if (!ok) return false;
-        if (const char* dump_path = std::getenv("Q4_VISION_DUMP_OUT")) {
-            if (dump_path[0] != '\0') {
-                FILE* fp = std::fopen(dump_path, "wb");
-                if (fp) {
-                    std::fwrite(out.embd.data(), sizeof(float), out.embd.size(), fp);
-                    std::fclose(fp);
-                }
+        const std::string dump_path = q4::get_env_string("vision_dump_out");
+        if (!dump_path.empty()) {
+            FILE* fp = std::fopen(dump_path.c_str(), "wb");
+            if (fp) {
+                std::fwrite(out.embd.data(), sizeof(float), out.embd.size(), fp);
+                std::fclose(fp);
             }
         }
         out.encode_ms = secs_since(t_wall0) * 1000.0;

@@ -13,6 +13,7 @@
 // (explicit wire-format smoke, never a substitute for real inference).
 
 #include "common/http_security.h"
+#include "common/runtime_options.h"
 #include "server/http_server.h"
 #include "server/tokenizer.h"
 
@@ -128,8 +129,8 @@ bool resolve_tokenizer(const std::string& cli_tokenizer, const std::string& mode
             }
         }
     }
-    const char* env = std::getenv("Q4_TIKTOKEN_MODEL");
-    if (env && *env) {
+    const std::string env = q4::get_env_string("tokenizer_path");
+    if (!env.empty()) {
         chosen = env;
         return load_tokenizer_from_path(env, tok, err);
     }
@@ -150,6 +151,7 @@ bool resolve_tokenizer(const std::string& cli_tokenizer, const std::string& mode
 // ---------------------------------------------------------------------------
 class DemoEchoBackend final : public IGenerationBackend {
 public:
+    std::string config_hash;
     explicit DemoEchoBackend(const Tokenizer& tok) : tok_(tok) {
         const std::string reply = "CitrusMaxima server demo reply.";
         reply_ids_ = tok_.encode_segment(reply, false);
@@ -161,6 +163,17 @@ public:
     int hot_experts() const override { return 256; }
     int total_experts() const override { return 256; }
     std::string drafter_label() const override { return "demo"; }
+    BackendCapabilities capabilities() const override {
+        BackendCapabilities caps;
+        caps.family_id = "qwen4";
+        caps.is_moe = true;
+        caps.supports_prefix_cache = false;
+        caps.supports_session_snapshots = false;
+        caps.supports_vision = false;
+        caps.drafter_label = "demo";
+        caps.config_hash = config_hash;
+        return caps;
+    }
     bool generate(const GenRequest& req, const GenCallbacks& cb, GenerationMetrics& out,
                   std::string& err) override {
         const auto t0 = std::chrono::steady_clock::now();
@@ -203,6 +216,7 @@ public:
 
     // Optional local-image root (empty = local image paths refused).
     std::string image_root;
+    std::string config_hash;
 
     bool init(const q4::EngineOptions& opts, const std::string& mmproj, std::string& err) {
         opts_ = opts;
@@ -238,6 +252,17 @@ public:
         if (opts_.drafter == "dflash2") return "DFlash2";
         if (opts_.drafter == "dflash2+suffix") return "Tree-DFlash2 + suffix";
         return opts_.drafter;
+    }
+    BackendCapabilities capabilities() const override {
+        BackendCapabilities caps;
+        caps.family_id = "qwen4";
+        caps.is_moe = true;
+        caps.supports_prefix_cache = true;
+        caps.supports_session_snapshots = false;
+        caps.supports_vision = !mmproj_path_.empty();
+        caps.drafter_label = drafter_label();
+        caps.config_hash = config_hash;
+        return caps;
     }
 
 #if defined(CITRUS_ENGINE_HAS_PREFIX_SNAPSHOT)
@@ -735,11 +760,15 @@ void print_usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string host = "127.0.0.1";
-    int port = 8088;
-    std::string model_dir;
-    if (const char* env = std::getenv("Q4_MODEL_DIR")) model_dir = env;
-    else model_dir = "models/qwen4-exl3-4.17bpw";
+    q4::RuntimeOptions runtime_options = q4::make_core_server_options();
+    std::string env_err;
+    if (!runtime_options.parse_env(env_err)) {
+        std::fprintf(stderr, "invalid environment option: %s\n", env_err.c_str());
+        return 2;
+    }
+    std::string host = runtime_options.get_string("host");
+    int port = static_cast<int>(runtime_options.get_int("port"));
+    std::string model_dir = runtime_options.get_string("model_dir");
     std::string tokenizer_arg;
     std::string served_model_name = "qwen4-35b-a3b";
     std::string drafter = "none";
@@ -749,7 +778,8 @@ int main(int argc, char** argv) {
     int tap_mode = 2;
     int suffix_min_match = 8;
     int spec_tree = -1, spec_tokens = 0, spec_adaptive = -1;
-    int max_seq_len = 8192;
+    const int64_t opt_max_ctx = runtime_options.get_int("max_ctx");
+    int max_seq_len = opt_max_ctx > 0 ? static_cast<int>(opt_max_ctx) : 8192;
     std::string kv_mode = "k6v4rot";
     std::string hybrid_mode = "int8";
     std::string expert_profile;
@@ -771,12 +801,22 @@ int main(int argc, char** argv) {
     int stats_poll_ms = 500;
     bool enable_system_stats = true;
     bool demo_echo = false;
-    std::string api_key;
-    if (const char* env = std::getenv("Q4_API_KEY")) api_key = env;
-    std::string image_root;
-    std::string cors_origin;
-    if (const char* env = std::getenv("CITRUS_CORS_ORIGIN")) cors_origin = env;
+    std::string api_key = runtime_options.get_string("api_key");
+    std::string image_root = runtime_options.get_string("image_root");
+    std::string cors_origin = runtime_options.get_string("cors_origin");
     std::vector<std::string> allowed_hosts;
+    {
+        const std::string ah = runtime_options.get_string("allow_host");
+        size_t start = 0;
+        while (start <= ah.size() && !ah.empty()) {
+            const size_t comma = ah.find(',', start);
+            const std::string item = ah.substr(
+                start, comma == std::string::npos ? std::string::npos : comma - start);
+            if (!item.empty()) allowed_hosts.push_back(item);
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+    }
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -838,6 +878,14 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    {
+        std::string cli_err;
+        if (!runtime_options.parse_cli_override(argc, argv, cli_err, true)) {
+            std::fprintf(stderr, "invalid CLI option: %s\n", cli_err.c_str());
+            return 2;
+        }
+    }
+    const std::string config_hash = runtime_options.resolved_hash();
     if (port < 0 || port > 65535) {
         std::fprintf(stderr, "--port must be 0..65535\n");
         return 2;
@@ -846,10 +894,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "--prefix-anchors must be 0..64\n");
         return 2;
     }
-    if (default_reasoning_effort != "off" && default_reasoning_effort != "low" &&
-        default_reasoning_effort != "high" && default_reasoning_effort != "xhigh") {
-        std::fprintf(stderr, "--reasoning-effort must be off|low|high|xhigh\n");
-        return 2;
+    {
+        std::string normalized_effort;
+        std::string effort_err;
+        if (!q4::server::qwen4_chat_dialect().validate_reasoning_effort(
+                default_reasoning_effort, normalized_effort, effort_err)) {
+            std::fprintf(stderr, "--reasoning-effort: %s\n", effort_err.c_str());
+            return 2;
+        }
+        default_reasoning_effort = normalized_effort;
     }
     if (!cors_origin.empty() && !q4::http_security::header_value_safe(cors_origin)) {
         std::fprintf(stderr, "--cors-origin must be a safe non-empty header value\n");
@@ -891,7 +944,9 @@ int main(int argc, char** argv) {
     std::string drafter_label = drafter;
 
     if (demo_echo) {
-        backend = std::make_unique<DemoEchoBackend>(tokenizer);
+        auto demo = std::make_unique<DemoEchoBackend>(tokenizer);
+        demo->config_hash = config_hash;
+        backend = std::move(demo);
         drafter_label = "demo";
         std::fprintf(stderr,
                      "[citrus_server] DEMO ECHO BACKEND ENABLED — wire-format smoke only, "
@@ -920,10 +975,11 @@ int main(int argc, char** argv) {
         // L1: default server startup applies MADV_RANDOM + background
         // sequential prefault to the GGUF PLE n-gram shard (Q4_PLE_PREFETCH
         // overrides: off|random|willneed|read).
-        eopts.ple_ngram_prefetch = "read";
-        if (const char* pv = std::getenv("Q4_PLE_PREFETCH")) eopts.ple_ngram_prefetch = pv;
+        eopts.ple_ngram_prefetch =
+            runtime_options.get_string("ple_ngram_prefetch", "read");
         auto eng = std::make_unique<CitrusEngineBackend>();
         eng->image_root = image_root;
+        eng->config_hash = config_hash;
         if (!eng->init(eopts, mmproj_path, err)) {
             std::fprintf(stderr, "engine init failed: %s\n", err.c_str());
             return 1;
@@ -992,6 +1048,7 @@ int main(int argc, char** argv) {
     }
 
     CitrusServerOptions sopts;
+    sopts.config_hash = config_hash;
     sopts.served_model_name = served_model_name;
     sopts.display_model = "Qwen4-35B-A3B";
     sopts.model_dir = model_dir;

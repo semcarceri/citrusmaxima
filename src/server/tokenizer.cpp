@@ -1301,10 +1301,12 @@ bool Tokenizer::parse_chat_messages(const Json& messages_json,
 bool Tokenizer::parse_chat_request_controls(const Json& body, ChatOptions& opts,
                                             std::string& err) {
     opts.add_generation_prompt = true;
-    // Matches Qwen4 chat_template.jinja: preserve_thinking is opt-in (client
-    // must pass preserve_thinking=true to keep historical reasoning across
-    // user turns). Reasoning on/after the last user turn is always kept.
-    opts.preserve_thinking = false;
+    // Matches the official Qwen4 GGUF tokenizer.chat_template:
+    //   {%- set preserve_thinking = preserve_thinking | default(true) -%}
+    // Historical assistant reasoning is preserved across user turns by
+    // default; an explicit preserve_thinking=false (top-level or inside
+    // chat_template_kwargs) strips it before the last user turn.
+    opts.preserve_thinking = true;
     auto find_control = [&](std::string_view name) -> const Json* {
         const Json* v = body.find(name);
         if (v) return v;
@@ -1399,11 +1401,12 @@ bool Tokenizer::build_chat_prompt(const std::vector<ChatMessage>& messages,
             return false;
         }
     }
-    // Qwen4 chat_template.jinja semantics: with preserve_thinking=false
-    // (default), reasoning survives only on and after the last user turn
-    // (active multi-step tool loop); stale reasoning from earlier assistant
-    // turns before the last user message is stripped. Clients can opt in to
-    // retaining all historical reasoning with preserve_thinking=true.
+    // Qwen4 GGUF chat_template semantics (default(true)): historical
+    // reasoning survives across user turns, preserving multi-turn thinking
+    // and prefix-cache continuity. With an explicit preserve_thinking=false,
+    // reasoning survives only on and after the last user turn (active
+    // multi-step tool loop); stale reasoning from earlier assistant turns
+    // before the last user message is stripped.
     if (!opts.preserve_thinking) {
         int last_user = -1;
         for (int i = int(msgs.size()) - 1; i >= 0; --i) {

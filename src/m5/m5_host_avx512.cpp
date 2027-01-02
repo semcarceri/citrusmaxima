@@ -11,6 +11,7 @@
 //    host_avx512_available(); non-VBMI / unsupported types fall back to matvec_ref.
 #include "m5/m5_host_avx512.h"
 
+#include "common/env_helpers.h"
 #include "m5/m5_quant.h"
 
 #include <immintrin.h>
@@ -2927,8 +2928,7 @@ HostUpSidecar* host_up_sidecar_open(const char* path, int verify_manifest) {
         ::close(fd);
         return nullptr;
     }
-    const char* hpe = std::getenv("M5_HUGEPAGE");
-    const bool hp_on = !(hpe && (std::strcmp(hpe, "0") == 0 || std::strcmp(hpe, "off") == 0));
+    const bool hp_on = q4::get_env_bool("m5_hugepage", true);
     if (hp_on) (void)::madvise(map, fsize, MADV_HUGEPAGE);
     const uint8_t* base = reinterpret_cast<const uint8_t*>(map);
     HostUpSidecarHeader hdr{};

@@ -128,6 +128,43 @@ void append_json_escaped(std::string& out, std::string_view s) {
     }
 }
 
+// Deep-merge additive backend telemetry into a JSON object: nested objects merge
+// recursively; scalar/array values from `extra` replace existing values.
+void merge_json_extra(Json& dst, const Json& extra) {
+    if (!extra.is_object()) return;
+    if (!dst.is_object()) dst = Json::object();
+    for (const auto& kv : extra.obj) {
+        Json* existing = dst.find(kv.first);
+        if (existing && existing->is_object() && kv.second.is_object()) {
+            merge_json_extra(*existing, kv.second);
+        } else {
+            dst.set(kv.first, kv.second);
+        }
+    }
+}
+
+std::string qwen4_compatible_effort(std::string_view family_id, std::string_view effort) {
+    if (family_id == "qwen4") return std::string(effort);
+    if (effort == "off") return "off";
+    if (effort == "low") return "low";
+    if (effort == "medium" || effort == "high") return "high";
+    if (effort == "max" || effort == "xhigh") return "xhigh";
+    return "high";
+}
+
+std::string reasoning_effort_error(const ChatDialect& dialect, std::string_view raw,
+                                   std::string dialect_err) {
+    if (dialect.family_id == "muse_glimmer") {
+        return "Unsupported reasoning_effort: " + std::string(raw) +
+               ". Expected one of: low, medium, high, xhigh.";
+    }
+    if (dialect.family_id == "mistral5") {
+        return "reasoning_effort must be low, high or max";
+    }
+    if (!dialect_err.empty()) return dialect_err;
+    return "unsupported reasoning_effort value: '" + std::string(raw) + "'";
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -1397,12 +1434,15 @@ struct CitrusServer::Impl {
         bool include_usage = false;
         std::string model;
         std::vector<std::string> stop_strings;
+        std::vector<uint32_t> stop_token_ids;
         bool thinking_on = true;
         std::vector<std::string> image_refs;  // Phase 8V (one per image pad)
         bool validate_tools = false;          // request supplied a tools array
         std::vector<std::string> tool_names;  // declared function names
         bool tool_choice_none = false;        // omit tools + suppress tool calls
         bool tool_choice_required = false;    // require >=1 valid tool call
+        ChatToolPolicy tool_policy;           // IChatProtocol tool context
+        const Json* raw_body = nullptr;       // optional parsed request body
     };
 
     struct RecentRequestInfo {
@@ -1418,6 +1458,10 @@ struct CitrusServer::Impl {
         int domain_id = -1;
         double hit_rate = 0.0;
         long long promote_swaps = 0;
+        double prefix_hit_pct = 0.0;
+        std::string prefill_mode = "cold";
+        bool spec_active = false;
+        double spec_accept_rate = 0.0;
     };
 
     struct LastRequestInfo {
@@ -1443,6 +1487,28 @@ struct CitrusServer::Impl {
         bool vision_cache_hit = false;
         int vision_tokens = 0;
         std::string finish_reason;
+        // M8 sampling / prefix-reuse / spec telemetry.
+        double temperature = 0.0;
+        double top_p = 1.0;
+        int top_k = 0;
+        double prefix_hit_pct = 0.0;
+        std::string prefill_mode = "cold";
+        double queue_s = 0.0;
+        uint64_t spec_rounds = 0;
+        uint64_t spec_dflash_rounds = 0;
+        uint64_t spec_suffix_rounds = 0;
+        uint64_t spec_hybrid_rounds = 0;
+        uint64_t spec_proposed = 0;
+        uint64_t spec_accepted = 0;
+        uint64_t spec_verify_tokens = 0;
+        double spec_mean_accepted_len = 0.0;
+        double spec_draft_ms = 0.0;
+        double spec_verify_ms = 0.0;
+        double spec_commit_ms = 0.0;
+        std::string domain = "none";
+        int domain_id = -1;
+        double hit_rate = 0.0;
+        long long promote_swaps = 0;
     };
 
     IGenerationBackend& backend;
@@ -1459,10 +1525,14 @@ struct CitrusServer::Impl {
     bool busy = false;
     int live_state = 0;  // 0 idle, 1 prefilling, 2 decoding
     double live_prefill_tok_s = 0;
+    double live_effective_prefill_tok_s = 0;
     double live_decode_tok_s = 0;
     double live_spec_accept_rate = 0;
+    double live_prefix_hit_pct = 0;
     int live_prompt_tokens = 0;
     int live_gen_tokens = 0;
+    int live_prefill_done = 0;
+    int live_phase = 0;  // 0 idle, 1 prefill, 2 thinking/decode, 3 content
     std::vector<double> tps_history;
     std::vector<RecentRequestInfo> recent_requests;
     LastRequestInfo last;
@@ -1470,6 +1540,13 @@ struct CitrusServer::Impl {
     uint64_t requests_total = 0;
     uint64_t errors_total = 0;
     uint64_t cancellations_total = 0;
+    uint64_t prompt_tokens_total = 0;
+    uint64_t completion_tokens_total = 0;
+    uint64_t reasoning_tokens_total = 0;
+    uint64_t stop_hits_total = 0;
+    uint64_t spec_rounds_total = 0;
+    uint64_t spec_proposed_total = 0;
+    uint64_t spec_accepted_total = 0;
 
     Impl(IGenerationBackend& b, Tokenizer& t, PrefixAnchorCache& a, CitrusServerOptions o)
         : backend(b),
@@ -1494,10 +1571,14 @@ struct CitrusServer::Impl {
                 self->busy = true;
                 self->live_state = 1;
                 self->live_prefill_tok_s = 0;
+                self->live_effective_prefill_tok_s = 0;
                 self->live_decode_tok_s = 0;
                 self->live_spec_accept_rate = 0;
+                self->live_prefix_hit_pct = 0;
                 self->live_prompt_tokens = 0;
                 self->live_gen_tokens = 0;
+                self->live_prefill_done = 0;
+                self->live_phase = 1;
             }
         }
         ~SlotGuard() {
@@ -1508,6 +1589,7 @@ struct CitrusServer::Impl {
                     self->running = 0;
                     self->busy = false;
                     self->live_state = 0;
+                    self->live_phase = 0;
                 }
             }
             self->gen_mu.unlock();
@@ -1517,6 +1599,15 @@ struct CitrusServer::Impl {
     void record_request_error() {
         std::lock_guard<std::mutex> lk(state_mu);
         ++errors_total;
+    }
+
+    std::string backend_version() const {
+        std::string v = backend.server_version();
+        if (!v.empty()) return v;
+        const BackendCapabilities caps = backend.capabilities();
+        if (!caps.server_version.empty()) return caps.server_version;
+        if (caps.family_id == "muse_glimmer") return "0.1.0-m8";
+        return std::string();
     }
 
     void handle_health(HttpResponder& resp) {
@@ -1532,13 +1623,31 @@ struct CitrusServer::Impl {
         out.set("status", Json::str(ready ? "ok" : "loading"));
         out.set("ok", Json::boolean(ready));
         out.set("ready", Json::boolean(ready));
+        out.set("engine", Json::str(backend.engine_label()));
         out.set("model", Json::str(opts.served_model_name));
         out.set("display_model", Json::str(opts.display_model));
         out.set("max_seq_len", Json::integer(backend.max_seq_len()));
+        const std::string ver = backend_version();
+        if (!ver.empty()) {
+            out.set("version", Json::str(ver));
+            out.set("server_version", Json::str(ver));
+        }
         out.set("waiting", Json::integer(w));
         out.set("running", Json::integer(r));
         out.set("max_queue", Json::integer(1));
+        {
+            const VisionCacheStats vc = backend.vision_cache_stats();
+            Json vcj = Json::object();
+            vcj.set("hits", Json::integer(int64_t(vc.hits)));
+            vcj.set("misses", Json::integer(int64_t(vc.misses)));
+            vcj.set("evictions", Json::integer(int64_t(vc.evictions)));
+            vcj.set("entries", Json::integer(int64_t(vc.entries)));
+            vcj.set("bytes", Json::integer(int64_t(vc.bytes)));
+            out.set("vision_cache", std::move(vcj));
+        }
         if (!ready && !berr.empty()) out.set("error", Json::str(berr));
+        const Json extra = backend.health_extra();
+        if (extra.is_object()) merge_json_extra(out, extra);
         resp.send_json(200, out);
     }
 
@@ -1550,6 +1659,7 @@ struct CitrusServer::Impl {
         m.set("object", Json::str("model"));
         m.set("created", Json::integer(int64_t(started.time_since_epoch().count() / 1000000000ll)));
         m.set("owned_by", Json::str("citrusmaxima"));
+        m.set("context_length", Json::integer(backend.max_seq_len()));
         m.set("max_model_len", Json::integer(backend.max_seq_len()));
         data.push_back(std::move(m));
         Json root = Json::object();
@@ -1563,32 +1673,53 @@ struct CitrusServer::Impl {
         SysInfo s;
         stats_collector.snapshot(g, s);
         const PrefixAnchorCache::Stats cs = anchors.stats();
+        const BackendCapabilities caps = backend.capabilities();
+        const BackendStatsSnapshot bstats = backend.stats_snapshot();
+        const std::string config_hash =
+            !caps.config_hash.empty() ? caps.config_hash : opts.config_hash;
         Json root = Json::object();
         const double uptime_s = secs_since(started);
+        const std::string version = backend_version();
         root.set("object", Json::str("citrusmaxima.stats"));
         root.set("status", Json::str("ok"));
-        root.set("engine", Json::str("qwen4"));
+        root.set("engine", Json::str(backend.engine_label()));
+        root.set("family_id", Json::str(caps.family_id));
         root.set("model", Json::str(opts.display_model));
         root.set("served_model", Json::str(opts.served_model_name));
         if (!opts.model_dir.empty()) root.set("model_dir", Json::str(opts.model_dir));
         root.set("uptime_s", Json::number(uptime_s));
+        root.set("server_version", Json::str(version));
+        root.set("version", Json::str(version));
+        root.set("config_hash", Json::str(config_hash));
+        {
+            Json capj = Json::object();
+            capj.set("family_id", Json::str(caps.family_id));
+            capj.set("is_moe", Json::boolean(caps.is_moe));
+            capj.set("supports_prefix_cache", Json::boolean(caps.supports_prefix_cache));
+            capj.set("supports_session_snapshots",
+                     Json::boolean(caps.supports_session_snapshots));
+            capj.set("supports_vision", Json::boolean(caps.supports_vision));
+            capj.set("drafter_label",
+                     Json::str(caps.drafter_label.empty() ? backend.drafter_label()
+                                                         : caps.drafter_label));
+            if (!caps.server_version.empty()) capj.set("server_version", Json::str(caps.server_version));
+            root.set("capabilities", std::move(capj));
+        }
 
         Json gpu = Json::object();
-        if (g.available) {
-            gpu.set("name", Json::str(g.name));
-            gpu.set("vram_used_bytes", Json::integer(int64_t(g.vram_used_bytes)));
-            gpu.set("vram_total_bytes", Json::integer(int64_t(g.vram_total_bytes)));
-            if (g.has_util) gpu.set("util_pct", Json::number(g.util_pct));
-            if (g.has_temp) gpu.set("temp_c", Json::number(g.temp_c));
-            if (g.has_power) gpu.set("power_w", Json::number(g.power_w));
-            if (g.has_power_limit) gpu.set("power_limit_w", Json::number(g.power_limit_w));
-            gpu.set("pcie_gen", Json::integer(int64_t(g.pcie_gen)));
-            gpu.set("pcie_width", Json::integer(int64_t(g.pcie_width)));
-        }
+        gpu.set("name", Json::str(g.name));
+        gpu.set("vram_used_bytes", Json::integer(int64_t(g.vram_used_bytes)));
+        gpu.set("vram_total_bytes", Json::integer(int64_t(g.vram_total_bytes)));
+        gpu.set("util_pct", Json::number(g.util_pct));
+        gpu.set("temp_c", Json::number(g.temp_c));
+        gpu.set("power_w", Json::number(g.power_w));
+        gpu.set("power_limit_w", Json::number(g.power_limit_w));
+        gpu.set("pcie_gen", Json::integer(int64_t(g.pcie_gen)));
+        gpu.set("pcie_width", Json::integer(int64_t(g.pcie_width)));
         root.set("gpu", std::move(gpu));
 
         Json sysj = Json::object();
-        if (s.has_cpu_pct) sysj.set("cpu_pct", Json::number(s.cpu_pct));
+        sysj.set("cpu_pct", Json::number(s.cpu_pct));
         sysj.set("cpu_name", Json::str(s.cpu_name));
         sysj.set("cpu_cores", Json::integer(int64_t(s.cpu_cores)));
         sysj.set("cpu_threads", Json::integer(int64_t(s.cpu_threads)));
@@ -1600,19 +1731,26 @@ struct CitrusServer::Impl {
 
         Json live = Json::object();
         double dec = 0.0, pre = 0.0, spec = 0.0;
+        double pre_eff = 0.0, live_prefix_pct_val = 0.0;
         int used_tokens = 0;
         std::vector<double> hist;
         LastRequestInfo lr;
         std::vector<RecentRequestInfo> recent_copy;
         int state_i = 0;
-        int live_gen = 0, live_prompt = 0;
+        int live_gen = 0, live_prompt = 0, pre_done = 0, phase_i = 0;
         uint64_t req_total = 0, req_cancelled = 0, req_errors = 0;
+        uint64_t prompt_tokens_total_c = 0, completion_tokens_total_c = 0;
+        uint64_t reasoning_tokens_total_c = 0, stop_hits_total_c = 0;
+        uint64_t spec_rounds_c = 0, spec_proposed_c = 0, spec_accepted_c = 0;
         {
             std::lock_guard<std::mutex> lk(state_mu);
             const bool b = busy || running > 0;
             dec = b ? live_decode_tok_s : 0.0;
             pre = b ? live_prefill_tok_s : (last.valid ? last.prefill_tok_s : 0.0);
             spec = b ? live_spec_accept_rate : (last.valid ? last.spec_accept_rate : 0.0);
+            pre_eff = b ? live_effective_prefill_tok_s
+                        : (last.valid ? last.effective_prefill_tok_s : pre);
+            live_prefix_pct_val = live_prefix_hit_pct;
             used_tokens = b ? (live_prompt_tokens + live_gen_tokens)
                             : (last.valid ? last.prompt_tokens + last.generated_tokens : 0);
             hist = tps_history;
@@ -1621,23 +1759,52 @@ struct CitrusServer::Impl {
             state_i = live_state;
             live_gen = live_gen_tokens;
             live_prompt = live_prompt_tokens;
+            pre_done = live_prefill_done;
+            phase_i = live_phase;
             req_total = requests_total;
             req_cancelled = cancellations_total;
             req_errors = errors_total;
+            prompt_tokens_total_c = prompt_tokens_total;
+            completion_tokens_total_c = completion_tokens_total;
+            reasoning_tokens_total_c = reasoning_tokens_total;
+            stop_hits_total_c = stop_hits_total;
+            spec_rounds_c = spec_rounds_total;
+            spec_proposed_c = spec_proposed_total;
+            spec_accepted_c = spec_accepted_total;
         }
-        root.set("state", Json::str(state_i == 2 ? "decoding"
-                                                  : (state_i == 1 ? "prefilling" : "idle")));
+        const char* state_s = state_i == 2 ? "decoding"
+                                           : (state_i == 1 ? "prefilling" : "idle");
+        const char* phase_s = phase_i == 1 ? "prefill"
+                                           : (phase_i == 2 ? "thinking"
+                                                           : (phase_i == 3 ? "content" : "idle"));
+        root.set("state", Json::str(state_s));
+        root.set("phase", Json::str(phase_s));
         root.set("live_gen_tokens", Json::integer(live_gen));
         root.set("live_prompt_tokens", Json::integer(live_prompt));
+        root.set("live_prefill_done", Json::integer(pre_done));
         live.set("prefill_tok_s", Json::number(pre));
-        live.set("effective_prefill_tok_s",
-                 Json::number(lr.valid ? lr.effective_prefill_tok_s : pre));
+        live.set("effective_prefill_tok_s", Json::number(pre_eff));
+        live.set("prefill_done_tokens", Json::integer(pre_done));
+        live.set("prefill_pct", Json::number(
+            live_prompt > 0 ? 100.0 * double(pre_done) / double(live_prompt) : 0.0));
         live.set("decode_tok_s", Json::number(dec));
         live.set("spec_accept_rate", Json::number(spec));
-        const uint64_t total_lookups = cs.hits + cs.misses;
-        const double prefix_hit_pct =
-            total_lookups > 0 ? 100.0 * double(cs.hits) / double(total_lookups) : 0.0;
+        const bool use_backend_pc = caps.reports_prefix_stats;
+        const uint64_t pc_hits_base = use_backend_pc ? bstats.prefix_hits : cs.hits;
+        const uint64_t pc_misses_base = use_backend_pc ? bstats.prefix_misses : cs.misses;
+        const uint64_t total_lookups = pc_hits_base + pc_misses_base;
+        double prefix_hit_pct =
+            total_lookups > 0
+                ? 100.0 * double(pc_hits_base) / double(total_lookups)
+                : 0.0;
+        const bool busy_now = (state_i != 0);
+        if (busy_now) {
+            prefix_hit_pct = live_prefix_pct_val;
+        } else if (!use_backend_pc && lr.valid && lr.prefix_hit_pct > prefix_hit_pct) {
+            prefix_hit_pct = lr.prefix_hit_pct;
+        }
         live.set("prefix_hit_pct", Json::number(prefix_hit_pct));
+        live.set("phase", Json::str(phase_s));
         Json histj = Json::array();
         for (double v : hist) histj.push_back(Json::number(v));
         live.set("tps_history", std::move(histj));
@@ -1649,25 +1816,52 @@ struct CitrusServer::Impl {
         root.set("kv", std::move(kv));
 
         Json experts = Json::object();
-        experts.set("hot", Json::integer(backend.hot_experts()));
-        experts.set("total", Json::integer(backend.total_experts()));
-        experts.set("hit_rate", Json::number(0.0));
-        experts.set("cache_bytes", Json::integer(0));
+        const int hot_experts = caps.is_moe ? bstats.hot_experts : 0;
+        const int total_experts = caps.is_moe ? bstats.total_experts : 0;
+        experts.set("hot", Json::integer(hot_experts));
+        experts.set("total", Json::integer(total_experts));
+        experts.set("is_moe", Json::boolean(caps.is_moe));
+        experts.set("hit_rate", Json::number(bstats.expert_hit_rate));
+        experts.set("cache_bytes", Json::integer(int64_t(bstats.expert_cache_bytes)));
         root.set("experts", std::move(experts));
 
+        const bool use_backend_prefix_stats = caps.reports_prefix_stats;
+        int prompt_ends_used = bstats.prompt_ends_used;
+        int prompt_ends_max = bstats.prompt_ends_max;
+        if (prompt_ends_max == 0 && backend.chat_dialect().supports_prompt_end_cache) {
+            prompt_ends_max = 1;
+            prompt_ends_used = lr.valid ? 1 : 0;
+        }
+        const uint64_t pc_hits = use_backend_prefix_stats ? bstats.prefix_hits : cs.hits;
+        const uint64_t pc_misses = use_backend_prefix_stats ? bstats.prefix_misses : cs.misses;
+        const int pc_anchors_used =
+            use_backend_prefix_stats ? bstats.anchors_used : int(cs.anchors_used);
+        const int pc_anchors_max =
+            use_backend_prefix_stats ? bstats.anchors_max : int(cs.anchors_max);
+        const uint64_t pc_snapshots_used =
+            use_backend_prefix_stats ? bstats.snapshots_used : 0;
+        const uint64_t pc_snapshots_max =
+            use_backend_prefix_stats ? bstats.snapshots_max : 0;
+        const uint64_t pc_snapshot_bytes =
+            use_backend_prefix_stats ? bstats.snapshot_bytes : 0;
+        const uint64_t pc_saved_prefill =
+            use_backend_prefix_stats ? bstats.saved_prefill_tokens
+                                     : cs.saved_prefill_tokens;
         Json pc = Json::object();
-        pc.set("anchors_used", Json::integer(int64_t(cs.anchors_used)));
-        pc.set("anchors_max", Json::integer(int64_t(cs.anchors_max)));
-        pc.set("prompt_ends_used", Json::integer(0));
-        pc.set("prompt_ends_max", Json::integer(0));
-        pc.set("snapshots_used", Json::integer(0));
-        pc.set("snapshots_max", Json::integer(0));
-        pc.set("snapshot_bytes", Json::integer(0));
-        pc.set("hits", Json::integer(int64_t(cs.hits)));
-        pc.set("misses", Json::integer(int64_t(cs.misses)));
+        pc.set("anchors_used", Json::integer(int64_t(pc_anchors_used)));
+        pc.set("anchors_max", Json::integer(int64_t(pc_anchors_max)));
+        pc.set("prompt_ends_used", Json::integer(prompt_ends_used));
+        pc.set("prompt_ends_max", Json::integer(prompt_ends_max));
+        pc.set("snapshots_used", Json::integer(int64_t(pc_snapshots_used)));
+        pc.set("snapshots_max", Json::integer(int64_t(pc_snapshots_max)));
+        pc.set("snapshot_bytes", Json::integer(int64_t(pc_snapshot_bytes)));
+        pc.set("hits", Json::integer(int64_t(pc_hits)));
+        pc.set("misses", Json::integer(int64_t(pc_misses)));
         pc.set("restores", Json::integer(int64_t(cs.restores)));
         pc.set("restore_failures", Json::integer(int64_t(cs.restore_failures)));
-        pc.set("saved_prefill_tokens", Json::integer(int64_t(cs.saved_prefill_tokens)));
+        pc.set("saved_prefill_tokens", Json::integer(int64_t(pc_saved_prefill)));
+        if (use_backend_prefix_stats)
+            pc.set("backend_hits", Json::integer(int64_t(pc_hits)));
         root.set("prefix_cache", std::move(pc));
 
         const VisionCacheStats vc = backend.vision_cache_stats();
@@ -1695,7 +1889,8 @@ struct CitrusServer::Impl {
         root.set("queue", std::move(queue));
 
         Json drafter = Json::object();
-        drafter.set("label", Json::str(backend.drafter_label()));
+        drafter.set("label", Json::str(caps.drafter_label.empty() ? backend.drafter_label()
+                                                                  : caps.drafter_label));
         root.set("drafter", std::move(drafter));
 
         Json recent_arr = Json::array();
@@ -1713,6 +1908,10 @@ struct CitrusServer::Impl {
             o.set("domain_id", Json::integer(rec.domain_id));
             o.set("hit_rate", Json::number(rec.hit_rate));
             o.set("promote_swaps", Json::integer(rec.promote_swaps));
+            o.set("prefix_hit_pct", Json::number(rec.prefix_hit_pct));
+            o.set("prefill_mode", Json::str(rec.prefill_mode));
+            o.set("spec_active", Json::boolean(rec.spec_active));
+            o.set("spec_accept_rate", Json::number(rec.spec_accept_rate));
             recent_arr.push_back(std::move(o));
         }
         root.set("recent_requests", std::move(recent_arr));
@@ -1725,32 +1924,90 @@ struct CitrusServer::Impl {
             l.set("generated_tokens", Json::integer(lr.generated_tokens));
             l.set("reasoning_tokens", Json::integer(lr.reasoning_tokens));
             l.set("cached_tokens", Json::integer(lr.cached_tokens));
+            l.set("prefix_hit_pct", Json::number(lr.prefix_hit_pct));
+            l.set("prefill_mode", Json::str(lr.prefill_mode));
+            l.set("temperature", Json::number(lr.temperature));
+            l.set("top_p", Json::number(lr.top_p));
+            l.set("top_k", Json::integer(lr.top_k));
             l.set("prefill_s", Json::number(lr.prefill_s));
             l.set("prefill_tok_s", Json::number(lr.prefill_tok_s));
             l.set("effective_prefill_tok_s", Json::number(lr.effective_prefill_tok_s));
             l.set("decode_s", Json::number(lr.decode_s));
             l.set("decode_tok_s", Json::number(lr.decode_tok_s));
             l.set("ttft_s", Json::number(lr.ttft_s));
+            l.set("queue_s", Json::number(lr.queue_s));
             l.set("duration_s", Json::number(lr.duration_s));
             l.set("spec_active", Json::boolean(lr.spec_active));
             l.set("spec_accept_rate", Json::number(lr.spec_accept_rate));
+            l.set("spec_rounds", Json::integer(int64_t(lr.spec_rounds)));
+            l.set("spec_proposed", Json::integer(int64_t(lr.spec_proposed)));
+            l.set("spec_accepted", Json::integer(int64_t(lr.spec_accepted)));
+            l.set("spec_mean_accepted_len", Json::number(lr.spec_mean_accepted_len));
+            l.set("spec_draft_ms", Json::number(lr.spec_draft_ms));
+            l.set("spec_verify_ms", Json::number(lr.spec_verify_ms));
+            l.set("spec_commit_ms", Json::number(lr.spec_commit_ms));
             l.set("prefix_hit", Json::boolean(lr.prefix_hit));
             l.set("prefix_hit_tokens", Json::integer(lr.prefix_hit_tokens));
             l.set("vision_ms", Json::number(lr.vision_s * 1000.0));
             l.set("vision_cache_hit", Json::boolean(lr.vision_cache_hit));
             l.set("vision_tokens", Json::integer(lr.vision_tokens));
             l.set("finish_reason", Json::str(lr.finish_reason));
+            l.set("domain", Json::str(lr.domain));
+            l.set("domain_id", Json::integer(lr.domain_id));
+            l.set("hit_rate", Json::number(lr.hit_rate));
+            l.set("promote_swaps", Json::integer(lr.promote_swaps));
             root.set("last_request", std::move(l));
         }
+        const std::string drafter_label =
+            caps.drafter_label.empty() ? backend.drafter_label() : caps.drafter_label;
+        if (caps.family_id == "muse_glimmer" || lr.spec_active || lr.spec_rounds > 0 ||
+            drafter_label.find("DFlash") != std::string::npos ||
+            drafter_label.find("dflash") != std::string::npos) {
+            Json sp = Json::object();
+            sp.set("active", Json::boolean(lr.spec_active));
+            sp.set("configured_dflash",
+                   Json::boolean(drafter_label.find("dflash") != std::string::npos ||
+                                 drafter_label.find("DFlash") != std::string::npos));
+            sp.set("configured_suffix",
+                   Json::boolean(drafter_label.find("suffix") != std::string::npos));
+            sp.set("rounds", Json::integer(int64_t(lr.spec_rounds)));
+            sp.set("dflash_rounds", Json::integer(int64_t(lr.spec_dflash_rounds)));
+            sp.set("suffix_rounds", Json::integer(int64_t(lr.spec_suffix_rounds)));
+            sp.set("hybrid_rounds", Json::integer(int64_t(lr.spec_hybrid_rounds)));
+            sp.set("proposed_drafts", Json::integer(int64_t(lr.spec_proposed)));
+            sp.set("accepted_drafts", Json::integer(int64_t(lr.spec_accepted)));
+            sp.set("verify_tokens", Json::integer(int64_t(lr.spec_verify_tokens)));
+            sp.set("adaptive_t", Json::boolean(true));
+            sp.set("acceptance_rate", Json::number(lr.spec_accept_rate));
+            sp.set("acceptance_pct", Json::number(lr.spec_accept_rate * 100.0));
+            sp.set("mean_accepted_len", Json::number(lr.spec_mean_accepted_len));
+            sp.set("draft_ms_per_round", Json::number(lr.spec_draft_ms));
+            sp.set("verify_ms_per_round", Json::number(lr.spec_verify_ms));
+            sp.set("commit_ms_per_round", Json::number(lr.spec_commit_ms));
+            sp.set("rounds_total", Json::integer(int64_t(spec_rounds_c)));
+            sp.set("proposed_drafts_total", Json::integer(int64_t(spec_proposed_c)));
+            sp.set("accepted_drafts_total", Json::integer(int64_t(spec_accepted_c)));
+            root.set("spec", std::move(sp));
+        }
         Json ctr = Json::object();
-        ctr.set("committed_decode_tokens", Json::integer(0));
-        ctr.set("computed_prefill_tokens", Json::integer(0));
-        ctr.set("decode_rounds", Json::integer(0));
+        ctr.set("committed_decode_tokens", Json::integer(int64_t(completion_tokens_total_c)));
+        ctr.set("computed_prefill_tokens", Json::integer(int64_t(prompt_tokens_total_c)));
+        ctr.set("decode_rounds", Json::integer(int64_t(spec_rounds_c)));
         ctr.set("requests_total", Json::integer(int64_t(req_total)));
         ctr.set("cancelled_total", Json::integer(int64_t(req_cancelled)));
         ctr.set("errors_total", Json::integer(int64_t(req_errors)));
         root.set("counters", std::move(ctr));
+        // Flat counters (Muse Glimmer legacy /stats schema and MG metrics).
+        root.set("requests_total", Json::integer(int64_t(req_total)));
+        root.set("errors_total", Json::integer(int64_t(req_errors)));
+        root.set("prompt_tokens_total", Json::integer(int64_t(prompt_tokens_total_c)));
+        root.set("completion_tokens_total", Json::integer(int64_t(completion_tokens_total_c)));
+        root.set("reasoning_tokens_total", Json::integer(int64_t(reasoning_tokens_total_c)));
+        root.set("stop_hits_total", Json::integer(int64_t(stop_hits_total_c)));
+        root.set("cancellations_total", Json::integer(int64_t(req_cancelled)));
         root.set("uptime_seconds", Json::number(uptime_s));
+        const Json extra = backend.stats_extra();
+        if (extra.is_object()) merge_json_extra(root, extra);
         return root;
     }
 
@@ -1758,7 +2015,6 @@ struct CitrusServer::Impl {
         GpuInfo g;
         SysInfo s;
         stats_collector.snapshot(g, s);
-        const PrefixAnchorCache::Stats cs = anchors.stats();
         const Json st = build_stats_json();
         auto num_of = [&](const char* k1, const char* k2) -> double {
             const Json* a = st.find(k1);
@@ -1766,9 +2022,14 @@ struct CitrusServer::Impl {
             const Json* b = a->find(k2);
             return (b && b->is_number()) ? b->as_double() : 0.0;
         };
+        auto root_num = [&](const char* key) -> double {
+            const Json* v = st.find(key);
+            return (v && v->is_number()) ? v->as_double() : 0.0;
+        };
         std::string out;
         char line[256];
         auto metric = [&](const char* name, const char* help, const char* type, double v) {
+            if (!std::isfinite(v)) v = 0.0;
             out += "# HELP ";
             out += name;
             out += " ";
@@ -1781,14 +2042,21 @@ struct CitrusServer::Impl {
             std::snprintf(line, sizeof(line), "%s %.6g\n", name, v);
             out += line;
         };
+        metric("citrusmaxima_uptime_seconds", "Server uptime in seconds", "gauge",
+               root_num("uptime_s"));
         metric("citrusmaxima_decode_tok_s", "Live/last decode tokens per second", "gauge",
                num_of("live", "decode_tok_s"));
         metric("citrusmaxima_prefill_tok_s", "Live/last prefill tokens per second", "gauge",
                num_of("live", "prefill_tok_s"));
+        metric("citrusmaxima_effective_prefill_tok_s",
+               "Live/last effective prefill tokens per second", "gauge",
+               num_of("live", "effective_prefill_tok_s"));
         metric("citrusmaxima_spec_accept_rate", "Speculative acceptance rate (0..1)", "gauge",
                num_of("live", "spec_accept_rate"));
         metric("citrusmaxima_prefix_hit_pct", "Prefix anchor hit percentage", "gauge",
                num_of("live", "prefix_hit_pct"));
+        metric("citrusmaxima_queue_depth", "Active queue depth", "gauge",
+               num_of("queue", "depth"));
         metric("citrusmaxima_kv_used_tokens", "KV context tokens in use", "gauge",
                num_of("kv", "used_tokens"));
         metric("citrusmaxima_kv_max_tokens", "KV context capacity tokens", "gauge",
@@ -1801,16 +2069,44 @@ struct CitrusServer::Impl {
                num_of("prefix_cache", "anchors_used"));
         metric("citrusmaxima_prefix_anchors_max", "Prefix anchor capacity", "gauge",
                num_of("prefix_cache", "anchors_max"));
-        metric("citrusmaxima_prefix_cache_hits_total", "Prefix anchor hits", "counter",
-               double(cs.hits));
-        metric("citrusmaxima_prefix_cache_misses_total", "Prefix anchor misses", "counter",
-               double(cs.misses));
+        metric("citrusmaxima_prefix_prompt_ends_used", "Prompt-end prefix cache slots used",
+               "gauge", num_of("prefix_cache", "prompt_ends_used"));
+        metric("citrusmaxima_prefix_prompt_ends_max", "Prompt-end prefix cache capacity", "gauge",
+               num_of("prefix_cache", "prompt_ends_max"));
+        metric("citrusmaxima_prefix_cache_hits_total", "Prefix cache hits", "counter",
+               num_of("prefix_cache", "hits"));
+        metric("citrusmaxima_prefix_cache_misses_total", "Prefix cache misses", "counter",
+               num_of("prefix_cache", "misses"));
         metric("citrusmaxima_prefix_cache_restores_total", "Successful prefix anchor restores",
-               "counter", double(cs.restores));
+               "counter", num_of("prefix_cache", "restores"));
         metric("citrusmaxima_prefix_cache_restore_failures_total",
-               "Failed prefix anchor restores", "counter", double(cs.restore_failures));
-        metric("citrusmaxima_saved_prefill_tokens_total", "Prefill tokens skipped by anchors",
-               "counter", double(cs.saved_prefill_tokens));
+               "Failed prefix anchor restores", "counter",
+               num_of("prefix_cache", "restore_failures"));
+        metric("citrusmaxima_saved_prefill_tokens_total", "Prefill tokens skipped by prefix reuse",
+               "counter", num_of("prefix_cache", "saved_prefill_tokens"));
+        metric("citrusmaxima_requests_total", "Completed requests", "counter",
+               root_num("requests_total"));
+        metric("citrusmaxima_request_errors_total", "Failed requests", "counter",
+               root_num("errors_total"));
+        metric("citrusmaxima_errors_total", "Failed requests (legacy alias)", "counter",
+               root_num("errors_total"));
+        metric("citrusmaxima_requests_cancelled_total",
+               "Requests aborted by client disconnect", "counter",
+               root_num("cancellations_total"));
+        metric("citrusmaxima_cancellations_total", "Cancelled requests (legacy alias)",
+               "counter", root_num("cancellations_total"));
+        metric("citrusmaxima_prompt_tokens_total", "Total prompt tokens processed", "counter",
+               root_num("prompt_tokens_total"));
+        metric("citrusmaxima_prefill_tokens_total", "Total prefill tokens processed (alias)",
+               "counter", root_num("prompt_tokens_total"));
+        metric("citrusmaxima_completion_tokens_total", "Total completion tokens generated",
+               "counter", root_num("completion_tokens_total"));
+        metric("citrusmaxima_decode_tokens_total", "Total decode tokens generated (alias)",
+               "counter", root_num("completion_tokens_total"));
+        metric("citrusmaxima_reasoning_tokens_total", "Total reasoning tokens generated",
+               "counter", root_num("reasoning_tokens_total"));
+        metric("citrusmaxima_stop_hits_total", "Normal stop completions", "counter",
+               root_num("stop_hits_total"));
         {
             const VisionCacheStats vc = backend.vision_cache_stats();
             metric("citrusmaxima_vision_cache_hits_total", "Vision embedding cache hits",
@@ -1832,14 +2128,8 @@ struct CitrusServer::Impl {
             if (g.has_power) metric("citrusmaxima_gpu_power_w", "GPU power draw watts", "gauge", g.power_w);
         }
         if (s.has_cpu_pct) metric("citrusmaxima_cpu_pct", "Host CPU utilization percent", "gauge", s.cpu_pct);
-        {
-            std::lock_guard<std::mutex> lk(state_mu);
-            metric("citrusmaxima_requests_total", "Completed requests", "counter", double(requests_total));
-            metric("citrusmaxima_request_errors_total", "Failed requests", "counter", double(errors_total));
-            metric("citrusmaxima_requests_cancelled_total",
-                   "Requests aborted by client disconnect", "counter",
-                   double(cancellations_total));
-        }
+        metric("citrusmaxima_ram_used_bytes", "Host RAM used bytes", "gauge", double(s.ram_used_bytes));
+        metric("citrusmaxima_ram_total_bytes", "Host RAM total bytes", "gauge", double(s.ram_total_bytes));
         return out;
     }
 
@@ -1861,6 +2151,68 @@ struct CitrusServer::Impl {
         if (!msgs_j || !msgs_j->is_array()) {
             record_request_error();
             resp.send_error(400, "messages must be an array");
+            return;
+        }
+        const ChatDialect& dialect = backend.chat_dialect();
+        const std::string configured_default =
+            opts.default_reasoning_effort.empty()
+                ? std::string(dialect.default_reasoning_effort)
+                : opts.default_reasoning_effort;
+        std::string normalized_default;
+        if (!dialect.validate_reasoning_effort(configured_default, normalized_default, err)) {
+            record_request_error();
+            resp.send_error(400, err);
+            return;
+        }
+        // Family chat protocol adapter (Muse Glimmer / future Mistral 5)
+        // handles its own raw template rendering + tokenizer. Validation of
+        // reasoning_effort still runs through the shared ChatDialect above.
+        if (const IChatProtocol* proto = backend.chat_protocol()) {
+            std::string raw_effort;
+            bool has_explicit = false;
+            if (!proto->extract_reasoning_effort(body, raw_effort, has_explicit, err)) {
+                record_request_error();
+                resp.send_error(400, err);
+                return;
+            }
+            std::string effective_effort;
+            if (has_explicit) {
+                std::string verr;
+                if (raw_effort.empty() ||
+                    !dialect.validate_reasoning_effort(raw_effort, effective_effort, verr)) {
+                    record_request_error();
+                    resp.send_error(400, reasoning_effort_error(dialect, raw_effort, verr));
+                    return;
+                }
+            } else {
+                effective_effort = normalized_default;
+            }
+            ChatToolPolicy tool_policy;
+            if (!proto->extract_tool_policy(body, tool_policy, err)) {
+                record_request_error();
+                resp.send_error(400, err);
+                return;
+            }
+            std::vector<uint32_t> prompt_ids;
+            std::vector<std::string> image_refs;
+            bool thinking_on = true;
+            if (!proto->build_chat_prompt(body, *msgs_j, effective_effort, prompt_ids,
+                                          image_refs, thinking_on, err)) {
+                record_request_error();
+                resp.send_error(400, err);
+                return;
+            }
+            RequestParams p;
+            p.is_chat = true;
+            p.prompt_ids = std::move(prompt_ids);
+            p.image_refs = std::move(image_refs);
+            p.thinking_on = thinking_on;
+            p.tool_policy = tool_policy;
+            p.tool_choice_required = tool_policy.tool_choice_required;
+            p.tool_names = tool_policy.tool_names;
+            p.raw_body = &body;
+            if (!fill_common_params(body, p, resp, err)) return;
+            run_generation(p, resp);
             return;
         }
         std::vector<Tokenizer::ChatMessage> messages;
@@ -1968,17 +2320,59 @@ struct CitrusServer::Impl {
             resp.send_error(400, err);
             return;
         }
-        if (!copts.has_enable_thinking && !copts.has_reasoning_effort &&
-            !opts.default_reasoning_effort.empty()) {
-            copts.has_reasoning_effort = true;
-            copts.reasoning_effort = opts.default_reasoning_effort;
+        if (!copts.has_reasoning_effort && dialect.family_id != "qwen4") {
+            const Json* re = body.find("reasoningEffort");
+            if (!re) {
+                const Json* rj = body.find("reasoning");
+                if (rj && rj->is_object()) re = rj->find("effort");
+            }
+            if (re && !re->is_null()) {
+                if (!re->is_string()) {
+                    record_request_error();
+                    resp.send_error(400, "reasoning_effort must be a string");
+                    return;
+                }
+                copts.has_reasoning_effort = true;
+                copts.reasoning_effort = re->s;
+            }
         }
+        const bool explicit_effort = copts.has_reasoning_effort;
         std::string effective_effort;
-        if (!Tokenizer::resolve_reasoning_effort(copts, effective_effort, err)) {
-            record_request_error();
-            resp.send_error(400, err);
-            return;
+        if (explicit_effort) {
+            std::string verr;
+            if (copts.reasoning_effort.empty() ||
+                !dialect.validate_reasoning_effort(copts.reasoning_effort, effective_effort,
+                                                   verr)) {
+                record_request_error();
+                resp.send_error(
+                    400, reasoning_effort_error(dialect, copts.reasoning_effort, verr));
+                return;
+            }
+        } else if (dialect.supports_enable_thinking && copts.has_enable_thinking) {
+            effective_effort = copts.enable_thinking ? "high" : "off";
+        } else {
+            effective_effort = normalized_default;
         }
+        if (dialect.supports_enable_thinking && copts.has_enable_thinking && explicit_effort) {
+            if (!copts.enable_thinking && effective_effort != "off") {
+                record_request_error();
+                resp.send_error(400,
+                                "conflict thinking settings: enable_thinking=False with "
+                                "reasoning_effort=" + effective_effort);
+                return;
+            }
+            if (copts.enable_thinking && effective_effort == "off") {
+                record_request_error();
+                resp.send_error(400,
+                                "conflict thinking settings: enable_thinking=True with "
+                                "reasoning_effort=off");
+                return;
+            }
+        }
+        copts.has_enable_thinking = false;
+        copts.has_reasoning_effort = true;
+        copts.reasoning_effort =
+            qwen4_compatible_effort(dialect.family_id, effective_effort);
         std::vector<uint32_t> prompt_ids;
         if (!tok.build_chat_prompt(messages, tools, copts, prompt_ids, err)) {
             record_request_error();
@@ -2003,6 +2397,7 @@ struct CitrusServer::Impl {
             p.validate_tools = true;
             p.tool_names = declared_names;
         }
+        p.raw_body = &body;
         if (!fill_common_params(body, p, resp, err)) return;
         run_generation(p, resp);
     }
@@ -2028,7 +2423,19 @@ struct CitrusServer::Impl {
             resp.send_error(400, "prompt is required");
             return;
         }
-        if (prompt->is_string()) {
+        const IChatProtocol* proto = backend.chat_protocol();
+        if (proto) {
+            if (!proto->encode_completion_prompt(*prompt, p.prompt_ids, err)) {
+                record_request_error();
+                resp.send_error(400, err.empty() ? "invalid prompt" : err);
+                return;
+            }
+            if (p.prompt_ids.empty()) {
+                record_request_error();
+                resp.send_error(400, "prompt tokenized to empty sequence");
+                return;
+            }
+        } else if (prompt->is_string()) {
             p.prompt_ids = tok.encode_segment(prompt->s, false);
         } else if (prompt->is_array()) {
             if (prompt->arr.empty()) {
@@ -2042,9 +2449,11 @@ struct CitrusServer::Impl {
                 if (!item.is_string()) all_str = false;
             }
             if (all_int) {
+                const int vocab = backend.vocab_size() > 0 ? backend.vocab_size()
+                                                            : tok.vocab_size();
                 for (const Json& item : prompt->arr) {
                     const int64_t id = item.as_int(-1);
-                    if (id < 0 || id >= tok.vocab_size()) {
+                    if (id < 0 || id >= vocab) {
                         record_request_error();
                         resp.send_error(400, "prompt token id out of range");
                         return;
@@ -2063,6 +2472,7 @@ struct CitrusServer::Impl {
             resp.send_error(400, "prompt must be a string or array");
             return;
         }
+        p.raw_body = &body;
         if (!fill_common_params(body, p, resp, err)) return;
         run_generation(p, resp);
     }
@@ -2081,8 +2491,14 @@ struct CitrusServer::Impl {
             }
             p.stream = stream_j->b;
         }
-        if (const Json* so = body.find("stream_options"); so && so->is_object()) {
-            p.include_usage = so->get_bool("include_usage", false);
+        {
+            const IChatProtocol* usage_proto = backend.chat_protocol();
+            const bool default_usage =
+                usage_proto && usage_proto->default_stream_include_usage();
+            p.include_usage = default_usage;
+            if (const Json* so = body.find("stream_options"); so && so->is_object()) {
+                p.include_usage = so->get_bool("include_usage", default_usage);
+            }
         }
         // Sampling parameters: omitted fields take the configured Qwen4
         // coding/agent defaults (server CLI --default-temperature etc.).
@@ -2162,6 +2578,11 @@ struct CitrusServer::Impl {
                 record_request_error();
                 resp.send_error(400, "stop must be a string or array of strings");
                 return false;
+            }
+        }
+        if (const Json* sti = body.find("stop_token_ids"); sti && sti->is_array()) {
+            for (const Json& e : sti->arr) {
+                if (e.is_number()) p.stop_token_ids.push_back(uint32_t(e.as_int()));
             }
         }
         const int max_seq = backend.max_seq_len();
@@ -2279,6 +2700,7 @@ struct CitrusServer::Impl {
         }
 
         const bool use_parser = p.is_chat;
+        const IChatProtocol* proto = backend.chat_protocol();
         std::string full_reasoning;
         std::string full_content;
         std::vector<Tokenizer::ToolCallResult> all_tool_calls;
@@ -2449,21 +2871,49 @@ struct CitrusServer::Impl {
         };
 
         auto run_attempt = [&](int attempt, bool live, bool strict, AttemptState& A) {
-            AssistantResponseParser parser(
-                p.thinking_on, tok.id_endoftext(), tok.id_im_end(), tok.id_think_open(),
-                tok.id_think_close(), tok.id_tool_call(), tok.id_tool_call_end());
+            std::unique_ptr<IChatStreamParser> cparser;
+            std::unique_ptr<AssistantResponseParser> qparser;
             if (use_parser) {
-                // Never leak raw tool-call markup into HTTP responses: strict
-                // suppression is always on for chat (the strict flag only
-                // controls whether malformed markup triggers a resample).
-                parser.set_strict_tool_calls(true);
-                (void)strict;
-                const bool tools_enabled =
-                    !p.tool_choice_none && p.validate_tools && !p.tool_names.empty();
-                // No tools / tool_choice="none": marker text is ordinary prose.
-                if (!tools_enabled) parser.set_tool_calls_disabled(true);
-                if (p.validate_tools) parser.set_allowed_tool_names(p.tool_names);
+                if (proto) {
+                    cparser = proto->make_stream_parser_for(p.thinking_on, p.tool_policy);
+                } else {
+                    qparser = std::make_unique<AssistantResponseParser>(
+                        p.thinking_on, tok.id_endoftext(), tok.id_im_end(),
+                        tok.id_think_open(), tok.id_think_close(), tok.id_tool_call(),
+                        tok.id_tool_call_end());
+                    // Never leak raw tool-call markup into HTTP responses: strict
+                    // suppression is always on for chat (the strict flag only
+                    // controls whether malformed markup triggers a resample).
+                    qparser->set_strict_tool_calls(true);
+                    (void)strict;
+                    const bool tools_enabled =
+                        !p.tool_choice_none && p.validate_tools && !p.tool_names.empty();
+                    // No tools / tool_choice="none": marker text is ordinary prose.
+                    if (!tools_enabled) qparser->set_tool_calls_disabled(true);
+                    if (p.validate_tools) qparser->set_allowed_tool_names(p.tool_names);
+                }
             }
+            auto parser_in_reasoning = [&]() -> bool {
+                if (cparser) return cparser->in_reasoning();
+                return qparser ? qparser->in_reasoning() : false;
+            };
+            auto parser_malformed = [&]() -> bool {
+                if (cparser) return cparser->malformed_tool_call();
+                return qparser ? qparser->malformed_tool_call() : false;
+            };
+            auto parser_incomplete = [&]() -> bool {
+                if (cparser) return cparser->incomplete_tool_call();
+                return qparser ? qparser->incomplete_tool_call() : false;
+            };
+            auto parser_feed = [&](const std::string& text,
+                                   std::vector<Tokenizer::StreamDelta>& out) {
+                if (cparser) cparser->feed_text(text, out);
+                else if (qparser) qparser->feed_text(text, out);
+            };
+            auto parser_finish = [&](std::vector<Tokenizer::StreamDelta>& out) {
+                if (cparser) cparser->finish(out);
+                else if (qparser) qparser->finish(out);
+            };
             StopStringFilter stop_filter(p.stop_strings);
             Tokenizer::IncrementalDecoder raw_dec;
             std::vector<Tokenizer::StreamDelta> token_deltas;
@@ -2499,8 +2949,14 @@ struct CitrusServer::Impl {
                         }
                     }
                     for (auto tc : d.tool_calls) {
-                        tc.id = "call_" + rid.substr(rid.size() > 8 ? rid.size() - 8 : 0) + "_" +
-                                std::to_string(A.tool_counter++);
+                        const bool keep_id =
+                            proto && proto->preserve_tool_call_ids() && !tc.id.empty();
+                        if (!keep_id) {
+                            tc.id = "call_" +
+                                    rid.substr(rid.size() > 8 ? rid.size() - 8 : 0) + "_" +
+                                    std::to_string(A.tool_counter);
+                        }
+                        ++A.tool_counter;
                         A.tool_calls.push_back(tc);
                         if (!client_closed) {
                             if (live) {
@@ -2518,7 +2974,7 @@ struct CitrusServer::Impl {
                 if (text.empty()) return;
                 if (use_parser) {
                     token_deltas.clear();
-                    parser.feed_text(text, token_deltas);
+                    parser_feed(text, token_deltas);
                     emit_deltas_att(token_deltas);
                 } else {
                     A.content += text;
@@ -2541,19 +2997,33 @@ struct CitrusServer::Impl {
                 const std::string em = stop_filter.feed(text);
                 if (!em.empty()) emit_text(em);
             };
+            const ChatDialect& req_dialect = backend.chat_dialect();
             auto handle_generated_token = [&](uint32_t id) -> bool {
                 if (client_closed) return false;
                 const int iid = int(id);
+                const bool legacy_stop_tok =
+                    proto == nullptr &&
+                    (iid == tok.id_endoftext() || iid == tok.id_im_end());
                 if (!p.ignore_eos &&
-                    (iid == tok.id_endoftext() || iid == tok.id_im_end())) {
+                    (req_dialect.is_eos_token_id(iid) || legacy_stop_tok)) {
                     A.stop_hit = true;
                     return false;
                 }
                 ++A.emitted_tokens;
-                if (use_parser && parser.in_reasoning() && iid != tok.id_think_close()) {
+                // Protocol-parser backends (Mistral 5, Muse Glimmer) keep the
+                // legacy per-token growth accounting: a token counts as
+                // reasoning only when it grows reasoning text without also
+                // emitting content/tool calls. Qwen4 keeps its parser-state
+                // pre-feed rule below.
+                const bool growth_reasoning_count = use_parser && cparser != nullptr;
+                const size_t r_before = A.reasoning.size();
+                const size_t c_before = A.content.size();
+                const size_t t_before = A.tool_calls.size();
+                if (use_parser && !growth_reasoning_count && parser_in_reasoning() &&
+                    (!qparser || iid != tok.id_think_close())) {
                     ++A.reasoning_tokens;
                 }
-                if (use_parser) {
+                if (use_parser && qparser) {
                     const bool is_marker = iid == tok.id_think_open() ||
                                            iid == tok.id_think_close() ||
                                            iid == tok.id_tool_call() ||
@@ -2561,12 +3031,20 @@ struct CitrusServer::Impl {
                     if (is_marker) {
                         const std::string rem = raw_dec.flush();
                         if (!rem.empty()) feed_filtered(rem);
-                        const char* m = "";
-                        if (iid == tok.id_think_open()) m = "<" "think" ">";
-                        else if (iid == tok.id_think_close()) m = "</" "think>";
-                        else if (iid == tok.id_tool_call()) m = "<tool_call>";
-                        else m = "</tool_call>";
-                        feed_filtered(m);
+                        std::string_view m;
+                        if (req_dialect.family_id == "qwen4") {
+                            if (iid == tok.id_think_open()) m = req_dialect.reasoning_open_marker;
+                            else if (iid == tok.id_think_close()) m = req_dialect.reasoning_close_marker;
+                            else if (iid == tok.id_tool_call()) m = req_dialect.tool_call_open_marker;
+                            else m = req_dialect.tool_call_close_marker;
+                        }
+                        if (m.empty()) {
+                            if (iid == tok.id_tool_call_end()) m = "</tool_call>";
+                            else if (iid == tok.id_think_open()) m = "<" "think" ">";
+                            else if (iid == tok.id_think_close()) m = "</" "think>";
+                            else if (iid == tok.id_tool_call()) m = "<tool_call>";
+                        }
+                        feed_filtered(std::string(m));
                     } else {
                         raw_tok.clear();
                         tok.append_token_bytes(id, raw_tok);
@@ -2575,11 +3053,22 @@ struct CitrusServer::Impl {
                     }
                 } else {
                     raw_tok.clear();
-                    tok.append_token_bytes(id, raw_tok);
+                    if (proto) {
+                        raw_tok = use_parser ? proto->token_bytes(id)
+                                             : proto->completion_token_bytes(id);
+                    } else {
+                        tok.append_token_bytes(id, raw_tok);
+                    }
                     const std::string chunk = raw_dec.push_bytes(raw_tok, false);
                     if (!chunk.empty()) feed_filtered(chunk);
                 }
-                if (use_parser && parser.malformed_tool_call()) {
+                if (growth_reasoning_count &&
+                    A.reasoning.size() > r_before &&
+                    A.content.size() == c_before &&
+                    A.tool_calls.size() == t_before) {
+                    ++A.reasoning_tokens;
+                }
+                if (use_parser && parser_malformed()) {
                     A.malformed = true;
                     return false;
                 }
@@ -2616,13 +3105,21 @@ struct CitrusServer::Impl {
             greq.seed = p.seed >= 0 ? p.seed + attempt : p.seed;
             greq.ignore_eos = p.ignore_eos;
             greq.stop_strings = p.stop_strings;
-            greq.stop_token_ids = {uint32_t(tok.id_endoftext()), uint32_t(tok.id_im_end())};
+            if (!req_dialect.eos_token_ids.empty()) {
+                for (int32_t eid : req_dialect.eos_token_ids)
+                    greq.stop_token_ids.push_back(uint32_t(eid));
+            } else {
+                greq.stop_token_ids = {uint32_t(tok.id_endoftext()),
+                                       uint32_t(tok.id_im_end())};
+            }
+            for (uint32_t sid : p.stop_token_ids) greq.stop_token_ids.push_back(sid);
             greq.resume_prefix_len = att_resume;
             greq.prefix_cache = ps ? &anchors : nullptr;
             greq.capture_positions = capture_positions;
             greq.request_seq = request_seq.fetch_add(1);
             greq.image_refs = p.image_refs;
             greq.multimodal = (is_mm && prep_ok) ? &mm_prep : nullptr;
+            greq.raw_request_body = p.raw_body;
 
             GenCallbacks gcb;
             gcb.on_token = [&](uint32_t id, int) -> bool {
@@ -2630,6 +3127,32 @@ struct CitrusServer::Impl {
             };
             gcb.is_cancelled = [&]() -> bool {
                 return client_gone();
+            };
+            gcb.on_progress = [&](const GenLiveProgress& lp) {
+                if (!live) return;
+                std::lock_guard<std::mutex> lk(state_mu);
+                if (lp.prompt_total > 0) {
+                    live_prompt_tokens = lp.prompt_total;
+                    live_prefill_done = lp.prompt_done;
+                    if (lp.prefill_elapsed_s > 1e-9 && lp.prompt_done > 0) {
+                        live_prefill_tok_s =
+                            double(std::max(0, lp.prompt_done - lp.cached_tokens)) /
+                            lp.prefill_elapsed_s;
+                        live_effective_prefill_tok_s =
+                            double(lp.prompt_done) / lp.prefill_elapsed_s;
+                        live_prefix_hit_pct =
+                            100.0 * double(lp.cached_tokens) / double(lp.prompt_total);
+                    }
+                }
+                if (lp.prefill_complete) {
+                    live_state = 2;
+                    live_phase = 2;
+                }
+                if (lp.emitted > live_gen_tokens) live_gen_tokens = lp.emitted;
+                if (lp.spec_proposed > 0) {
+                    live_spec_accept_rate =
+                        double(lp.spec_accepted) / double(lp.spec_proposed);
+                }
             };
             gcb.on_round_flush = [&]() {
                 if (!live) return;
@@ -2670,6 +3193,10 @@ struct CitrusServer::Impl {
             };
 
             A.ok = backend.generate(greq, gcb, A.gm, A.gerr);
+            if (A.ok && A.gm.cancelled) {
+                A.ok = false;
+                A.gerr = "cancelled";
+            }
             if (!A.ok) return;
             // Flush the decoder / stop filter / parser pipelines.
             const std::string tail_dec = raw_dec.flush();
@@ -2682,10 +3209,10 @@ struct CitrusServer::Impl {
             }
             if (use_parser && !client_closed) {
                 std::vector<Tokenizer::StreamDelta> fin;
-                parser.finish(fin);
+                parser_finish(fin);
                 emit_deltas_att(fin);
-                if (parser.malformed_tool_call()) A.malformed = true;
-                A.incomplete_tool_call = parser.incomplete_tool_call();
+                if (parser_malformed()) A.malformed = true;
+                A.incomplete_tool_call = parser_incomplete();
             }
         };
 
@@ -2798,6 +3325,9 @@ struct CitrusServer::Impl {
         const auto t_end = SteadyClock::now();
         const bool cancelled = gen_cancelled || client_closed;
         if (!ok && !cancelled && ps && anchors.capacity() > 0) anchors.clear();
+        if (proto && ok) {
+            reasoning_tokens = proto->count_reasoning_tokens(full_reasoning, reasoning_tokens);
+        }
 
         if (cancelled) {
             // Client disconnected/aborted: unwind cleanly. Keep valid prefix
@@ -2819,7 +3349,21 @@ struct CitrusServer::Impl {
                          ts.c_str(), rid.c_str(), fallback_prompt_n, cached_n,
                          std::max(0, fallback_prompt_n - cached_n), elapsed_s * 1000.0);
             std::fflush(stdout);
-            if (p.stream) (void)resp.end_stream();
+            if (p.stream) {
+                if (!client_closed) {
+                    Json chunk = make_chunk();
+                    Json choices = Json::array();
+                    Json ch = Json::object();
+                    ch.set("index", Json::integer(0));
+                    ch.set("delta", Json::object());
+                    ch.set("finish_reason", Json::str("cancelled"));
+                    choices.push_back(std::move(ch));
+                    chunk.set("choices", std::move(choices));
+                    resp.write_sse_json(chunk);
+                    resp.write_sse_done();
+                }
+                (void)resp.end_stream();
+            }
             return;
         }
 
@@ -2827,7 +3371,8 @@ struct CitrusServer::Impl {
             record_request_error();
             const std::string emsg = gerr.empty() ? "generation failed" : gerr;
             const bool client_err = backend.is_client_error(gerr);
-            const char* etype = client_err ? "invalid_request_error" : "server_error";
+            const std::string etype =
+                client_err ? backend.client_error_type(gerr) : "server_error";
             std::fprintf(stdout, "[req %s] id=%s prompt=%d error finish=error detail=%s\n",
                          utc_iso_ms_now().c_str(), rid.c_str(),
                          (is_mm && prep_ok) ? int(mm_prep.expanded_tokens.size())
@@ -2883,9 +3428,23 @@ struct CitrusServer::Impl {
         }
         const bool spec_active = gm.spec_active;
         const double spec_rate = spec_active ? clamp_double(gm.spec_accept_rate, 0.0, 1.0) : 0.0;
-        const bool prefix_hit = restore_ok || gm.prefix_hit;
+        const int gm_cached = gm.cached_tokens >= 0
+                                  ? gm.cached_tokens
+                                  : (gm.prefix_hit_tokens > 0
+                                         ? gm.prefix_hit_tokens
+                                         : (restore_ok ? int(resume_prefix_len) : 0));
         const int prefix_hit_tokens =
-            restore_ok ? int(resume_prefix_len) : gm.prefix_hit_tokens;
+            std::max(0, std::min(prompt_n, restore_ok ? int(resume_prefix_len) : gm_cached));
+        const bool prefix_hit = restore_ok || gm.prefix_hit || prefix_hit_tokens > 0;
+        const double prefix_hit_pct =
+            gm.prefix_hit_pct >= 0.0
+                ? gm.prefix_hit_pct
+                : (prompt_n > 0 ? 100.0 * double(prefix_hit_tokens) / double(prompt_n) : 0.0);
+        const std::string prefill_mode = gm.prefill_mode.empty() ? "cold" : gm.prefill_mode;
+        const double effective_prefill_tps =
+            gm.effective_prefill_tok_s > 0.0
+                ? gm.effective_prefill_tok_s
+                : (prefill_s > 0 ? double(prompt_n) / prefill_s : 0.0);
         const int suffix_tokens = std::max(0, prompt_n - prefix_hit_tokens);
 
         std::string finish_reason;
@@ -2916,10 +3475,17 @@ struct CitrusServer::Impl {
         timings.set("prompt_n", Json::integer(prompt_n));
         timings.set("prompt_ms", Json::number(prefill_s * 1000.0));
         timings.set("prompt_per_second", Json::number(prefill_tps));
+        timings.set("effective_prefill_tok_s", Json::number(effective_prefill_tps));
+        timings.set("prefill_ms", Json::number(prefill_s * 1000.0));
         timings.set("predicted_n", Json::integer(gm.gen_tokens > 0 ? gm.gen_tokens : emitted_tokens));
         timings.set("predicted_ms", Json::number(decode_s * 1000.0));
         timings.set("predicted_per_second", Json::number(decode_tps));
+        timings.set("decode_ms", Json::number(decode_s * 1000.0));
+        timings.set("decode_tok_s", Json::number(decode_tps));
         timings.set("ttft_ms", Json::number(ttft_s * 1000.0));
+        timings.set("prefill_mode", Json::str(prefill_mode));
+        timings.set("cached_tokens", Json::integer(prefix_hit_tokens));
+        timings.set("prefix_hit_pct", Json::number(prefix_hit_pct));
         timings.set("spec_active", Json::boolean(spec_active));
         timings.set("spec_accept_rate", Json::number(spec_rate));
         timings.set("prefix_hit", Json::boolean(prefix_hit));
@@ -2928,18 +3494,31 @@ struct CitrusServer::Impl {
         timings.set("vision_ms", Json::number(vision_s * 1000.0));
         timings.set("vision_cache_hit", Json::boolean(vision_hit));
         timings.set("vision_tokens", Json::integer(vision_tokens));
+        {
+            const Json textra = backend.request_timings_extra(gm);
+            if (textra.is_object()) merge_json_extra(timings, textra);
+        }
 
         // ---- Update stats state ----
         const std::string status_str = (gen_cancelled || client_closed) ? "cancelled" : "ok";
         const double duration_s = secs_since(t_request);
-        const double effective_prefill_tps = prefill_s > 0 ? double(prompt_n) / prefill_s : 0.0;
+        const bool is_mg_dense = backend.chat_dialect().family_id == "muse_glimmer";
+        const std::string req_domain =
+            !gm.domain.empty() ? gm.domain : (is_mg_dense ? "general" : "none");
+        const int req_domain_id =
+            gm.domain_id >= 0 ? gm.domain_id : (is_mg_dense ? 0 : -1);
         {
             std::lock_guard<std::mutex> lk(state_mu);
             live_prefill_tok_s = prefill_tps;
+            live_effective_prefill_tok_s = effective_prefill_tps;
             live_decode_tok_s = decode_tps;
             live_spec_accept_rate = spec_rate;
             live_prompt_tokens = prompt_n;
             live_gen_tokens = emitted_tokens;
+            live_prefill_done = prompt_n;
+            live_prefix_hit_pct = prefix_hit_pct;
+            live_state = 0;
+            live_phase = 0;
             if (decode_tps > 0 && std::isfinite(decode_tps)) {
                 tps_history.push_back(decode_tps);
                 if (tps_history.size() > 32) tps_history.erase(tps_history.begin());
@@ -2951,21 +3530,45 @@ struct CitrusServer::Impl {
             last.generated_tokens = emitted_tokens;
             last.reasoning_tokens = reasoning_tokens;
             last.cached_tokens = prefix_hit_tokens;
+            last.prefix_hit_pct = prefix_hit_pct;
+            last.prefill_mode = prefill_mode;
+            last.temperature = p.temperature;
+            last.top_p = p.top_p;
+            last.top_k = p.top_k;
             last.prefill_s = prefill_s;
             last.prefill_tok_s = prefill_tps;
             last.effective_prefill_tok_s = effective_prefill_tps;
             last.decode_s = decode_s;
             last.decode_tok_s = decode_tps;
             last.ttft_s = ttft_s;
+            last.queue_s = 0.0;
             last.duration_s = duration_s;
             last.spec_active = spec_active;
             last.spec_accept_rate = spec_rate;
+            last.spec_rounds = gm.spec_rounds;
+            last.spec_dflash_rounds = gm.spec_dflash_rounds;
+            last.spec_suffix_rounds = gm.spec_suffix_rounds;
+            last.spec_hybrid_rounds = gm.spec_hybrid_rounds;
+            last.spec_proposed = gm.spec_proposed;
+            last.spec_accepted = gm.spec_accepted;
+            last.spec_verify_tokens = gm.spec_verify_tokens;
+            last.spec_mean_accepted_len = gm.spec_mean_accepted_len;
+            last.spec_draft_ms =
+                gm.spec_rounds > 0 ? gm.spec_draft_ms / double(gm.spec_rounds) : 0.0;
+            last.spec_verify_ms =
+                gm.spec_rounds > 0 ? gm.spec_verify_ms / double(gm.spec_rounds) : 0.0;
+            last.spec_commit_ms =
+                gm.spec_rounds > 0 ? gm.spec_commit_ms / double(gm.spec_rounds) : 0.0;
             last.prefix_hit = prefix_hit;
             last.prefix_hit_tokens = prefix_hit_tokens;
             last.vision_s = vision_s;
             last.vision_cache_hit = vision_hit;
             last.vision_tokens = vision_tokens;
             last.finish_reason = finish_reason;
+            last.domain = req_domain;
+            last.domain_id = req_domain_id;
+            last.hit_rate = gm.cache_hit_rate;
+            last.promote_swaps = gm.promote_swaps;
             RecentRequestInfo rec;
             rec.time = utc_iso_ms_now();
             rec.status = status_str;
@@ -2975,13 +3578,24 @@ struct CitrusServer::Impl {
             rec.decode_tps = decode_tps;
             rec.ttft_s = ttft_s;
             rec.duration_s = duration_s;
-            rec.domain = "none";
-            rec.domain_id = -1;
-            rec.hit_rate = 0.0;
-            rec.promote_swaps = 0;
+            rec.prefix_hit_pct = prefix_hit_pct;
+            rec.prefill_mode = prefill_mode;
+            rec.spec_active = spec_active;
+            rec.spec_accept_rate = spec_rate;
+            rec.domain = req_domain;
+            rec.domain_id = req_domain_id;
+            rec.hit_rate = gm.cache_hit_rate;
+            rec.promote_swaps = gm.promote_swaps;
             recent_requests.push_back(rec);
             if (recent_requests.size() > 8) recent_requests.erase(recent_requests.begin());
             ++requests_total;
+            prompt_tokens_total += uint64_t(prompt_n);
+            completion_tokens_total += uint64_t(emitted_tokens);
+            reasoning_tokens_total += uint64_t(reasoning_tokens);
+            if (stop_hit || gm.stopped_on_eos) ++stop_hits_total;
+            spec_rounds_total += gm.spec_rounds;
+            spec_proposed_total += gm.spec_proposed;
+            spec_accepted_total += gm.spec_accepted;
         }
         // Per-request access log (one crisp line to stdout -> live log file).
         {
@@ -3087,14 +3701,12 @@ void CitrusServer::handle_request(const HttpRequest& req, HttpResponder& resp) {
         return;
     }
     const std::string& path = req.path;
-    if (!im.opts.api_key.empty()) {
-        const bool protected_path = (path == "/stats") ||
-                                    (path.rfind("/v1/", 0) == 0);
-        if (protected_path &&
-            !q4::http_security::bearer_authorized(req.header("Authorization"),
+    if (!im.opts.api_key.empty() && im.backend.requires_auth(path)) {
+        if (!q4::http_security::bearer_authorized(req.header("Authorization"),
                                                   im.opts.api_key)) {
-            resp.send_error(401, "invalid or missing api key", "authentication_error",
-                            {{"WWW-Authenticate", "Bearer"}});
+            if (im.backend.auth_error_counts()) im.record_request_error();
+            resp.send_error(401, im.backend.auth_error_message(),
+                            "authentication_error", {{"WWW-Authenticate", "Bearer"}});
             return;
         }
     }

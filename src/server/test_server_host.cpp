@@ -14,6 +14,7 @@
 #include "server/tokenizer.h"
 #include "vision/image_io.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
 #include <cmath>
@@ -277,6 +278,681 @@ public:
     bool fail_generate = false;
     bool fail_client_error = false;
     std::string fail_error = "mock generate failure";
+};
+
+// ---------------------------------------------------------------------------
+// Mock Muse Glimmer 1.5 dense backend (M8 telemetry, dialect, vision policy)
+// ---------------------------------------------------------------------------
+class MockMGBackend : public IGenerationBackend {
+public:
+    bool is_ready(std::string* = nullptr) const override { return true; }
+    std::string model_name() const override { return "Muse-Glimmer-1.5-30B"; }
+    int max_seq_len() const override { return 65536; }
+    int vocab_size() const override { return 248320; }
+    std::string drafter_label() const override { return "dflash2+suffix"; }
+    std::string engine_label() const override { return "mg"; }
+    std::string server_version() const override { return "0.1.0-m8"; }
+    const ChatDialect& chat_dialect() const override {
+        return muse_glimmer_chat_dialect();
+    }
+    BackendCapabilities capabilities() const override {
+        BackendCapabilities caps;
+        caps.family_id = "muse_glimmer";
+        caps.is_moe = false;
+        caps.supports_prefix_cache = false;
+        caps.supports_session_snapshots = false;
+        caps.supports_vision = true;
+        caps.drafter_label = "dflash2+suffix";
+        caps.config_hash = "mgmockhash1234567";
+        caps.server_version = "0.1.0-m8";
+        return caps;
+    }
+    BackendStatsSnapshot stats_snapshot() const override {
+        BackendStatsSnapshot snap;
+        snap.is_moe = false;
+        snap.hot_experts = 0;
+        snap.total_experts = 0;
+        snap.prompt_ends_used = generate_calls > 0 ? 1 : 0;
+        snap.prompt_ends_max = 1;
+        snap.prefix_hits = prefix_hits;
+        snap.prefix_misses = prefix_misses;
+        return snap;
+    }
+
+    bool prepare_multimodal(const GenRequest& req, MultimodalPrep& out,
+                            std::string& err) override {
+        if (vision_disabled) {
+            err = "image input requires --mmproj <path> (dynamic vision disabled on this server)";
+            return false;
+        }
+        if (!resolve_image_refs) return IGenerationBackend::prepare_multimodal(req, out, err);
+        out = MultimodalPrep{};
+        out.expanded_tokens = req.prompt_tokens;
+        out.prefix_key = req.prompt_tokens;
+        for (const auto& ref : req.image_refs) {
+            std::vector<uint8_t> raw;
+            std::string rerr;
+            if (!q4::vision::resolve_image_ref_bytes(ref, raw, rerr, image_root)) {
+                err = "vision encode: " + rerr;
+                return false;
+            }
+        }
+        err.clear();
+        return true;
+    }
+    bool requires_auth(std::string_view path) const override {
+        const bool public_path =
+            path == "/health" || path == "/stats" || path == "/v1/stats" ||
+            path == "/metrics" || path == "/v1/models";
+        return !public_path;
+    }
+    bool auth_error_counts() const override { return true; }
+    std::string auth_error_message() const override {
+        return "invalid or missing Authorization: Bearer API key";
+    }
+    bool is_client_error(const std::string& err) const override {
+        return fail_client_error || err.rfind("vision encode:", 0) == 0 ||
+               err.rfind("image input requires", 0) == 0;
+    }
+    std::string client_error_type(const std::string& err) const override {
+        if (err.rfind("image input requires", 0) == 0) return "unsupported_content";
+        return "invalid_request_error";
+    }
+
+    bool generate(const GenRequest& req, const GenCallbacks& cb, GenerationMetrics& out,
+                  std::string& err) override {
+        ++generate_calls;
+        last_temperature = req.temperature;
+        last_top_p = req.top_p;
+        last_top_k = req.top_k;
+        out.prompt_tokens = int(req.prompt_tokens.size());
+        out.prefill_s = 0.05;
+        out.prefill_tok_s = 420.0;
+        out.effective_prefill_tok_s = 630.0;
+        out.ttft_s = 0.05;
+        const int cached = std::min<int>(4, int(req.prompt_tokens.size()));
+        out.cached_tokens = cached;
+        out.prefix_hit_tokens = cached;
+        out.prefix_hit = cached > 0;
+        out.prefix_hit_pct = req.prompt_tokens.empty()
+                                 ? 0.0
+                                 : 100.0 * double(cached) /
+                                       double(req.prompt_tokens.size());
+        out.prefill_mode = "partial_swa";
+        out.spec_active = true;
+        out.spec_accept_rate = 0.75;
+        out.spec_rounds = 2;
+        out.spec_proposed = 30;
+        out.spec_accepted = 22;
+        out.spec_verify_tokens = 16;
+        out.spec_mean_accepted_len = 12.0;
+        out.spec_draft_ms = 6.0;
+        out.spec_verify_ms = 8.0;
+        out.spec_commit_ms = 2.0;
+        if (cached > 0) ++prefix_hits;
+        else ++prefix_misses;
+        last_cached_tokens = cached;
+        std::vector<uint32_t> script = next_tokens;
+        if (!queued_tokens.empty()) {
+            script = std::move(queued_tokens.front());
+            queued_tokens.erase(queued_tokens.begin());
+        }
+        int delivered = 0;
+        bool stopped = false;
+        for (uint32_t t : script) {
+            if (delivered >= req.max_tokens) break;
+            const bool keep = cb.on_token ? cb.on_token(t, delivered) : true;
+            ++delivered;
+            if (cancel_after > 0 && delivered >= cancel_after) {
+                out.gen_tokens = delivered;
+                out.cancelled = true;
+                err = "cancelled";
+                return false;
+            }
+            if (!keep) {
+                stopped = true;
+                break;
+            }
+        }
+        out.gen_tokens = delivered;
+        out.stopped_on_eos = stopped;
+        out.hit_max_tokens = !stopped && delivered >= req.max_tokens;
+        out.decode_s = 0.02;
+        out.decode_tok_s = 150.0;
+        out.decode_ms_per_tok = 6.67;
+        err.clear();
+        return true;
+    }
+
+    std::vector<uint32_t> next_tokens;
+    std::vector<std::vector<uint32_t>> queued_tokens;
+    int generate_calls = 0;
+    int cancel_after = 0;
+    int last_cached_tokens = -1;
+    double last_temperature = -999.0;
+    double last_top_p = -999.0;
+    int last_top_k = -999;
+    uint64_t prefix_hits = 0;
+    uint64_t prefix_misses = 0;
+    bool resolve_image_refs = false;
+    std::string image_root;
+    bool fail_client_error = false;
+    bool vision_disabled = false;
+};
+
+// ---------------------------------------------------------------------------
+// Mock Mistral 5 Nano backend (unified IChatProtocol + M5 contract)
+// ---------------------------------------------------------------------------
+std::string m5_mock_token_text(uint32_t id) {
+    switch (id) {
+        case 100: return "[THINK]";
+        case 101: return "think";
+        case 102: return "[/THINK]";
+        case 103: return "answer";
+        case 104: return "[TOOL_CALLS]";
+        case 105: return "get_weather";
+        case 106: return "[ARGS]";
+        case 107: return "{\"city\":\"Paris\"}";
+        case 108: return "Hello STOP world";
+        case 109: return "partial";
+        case 110: return "one";
+        case 111: return "two";
+        default: return "";
+    }
+}
+
+class MockM5StreamParser final : public IChatStreamParser {
+public:
+    explicit MockM5StreamParser(bool tools_enabled) : tools_enabled_(tools_enabled) {}
+
+    void feed_text(std::string_view text,
+                   std::vector<Tokenizer::StreamDelta>& out) override {
+        buf_.append(text.data(), text.size());
+        parse(out, false);
+    }
+    void finish(std::vector<Tokenizer::StreamDelta>& out) override {
+        parse(out, true);
+        finished_ = true;
+    }
+    bool in_reasoning() const override { return state_ == State::Reasoning; }
+    bool malformed_tool_call() const override { return false; }
+    bool incomplete_tool_call() const override { return false; }
+
+private:
+    enum class State { Start, Reasoning, Content, ToolName, ToolArgs };
+
+    void emit_text(const char* field, std::string s,
+                   std::vector<Tokenizer::StreamDelta>& out) {
+        if (s.empty()) return;
+        Tokenizer::StreamDelta sd;
+        if (std::strcmp(field, "reasoning") == 0) sd.reasoning = std::move(s);
+        else sd.content = std::move(s);
+        out.push_back(std::move(sd));
+    }
+
+    void parse(std::vector<Tokenizer::StreamDelta>& out, bool flush) {
+        for (;;) {
+            if (state_ == State::Start) {
+                if (buf_.empty()) return;
+                const size_t m = std::min<size_t>(buf_.size(), 7);
+                if (buf_.compare(0, m, "[THINK]", 0, m) == 0) {
+                    if (buf_.size() < 7 && !flush) return;
+                    if (buf_.size() >= 7) {
+                        buf_.erase(0, 7);
+                        state_ = State::Reasoning;
+                        continue;
+                    }
+                }
+                state_ = State::Content;
+                continue;
+            }
+            if (state_ == State::Reasoning) {
+                const size_t p = buf_.find("[/THINK]");
+                if (p != std::string::npos) {
+                    emit_text("reasoning", buf_.substr(0, p), out);
+                    buf_.erase(0, p + 8);
+                    state_ = State::Content;
+                    continue;
+                }
+                if (flush) {
+                    emit_text("reasoning", std::move(buf_), out);
+                    buf_.clear();
+                    return;
+                }
+                size_t keep = 0;
+                const size_t maxk = std::min<size_t>(buf_.size(), 7);
+                for (size_t k = maxk; k > 0; --k) {
+                    if (buf_.compare(buf_.size() - k, k, "[/THINK]", 0, k) == 0) {
+                        keep = k;
+                        break;
+                    }
+                }
+                if (buf_.size() > keep) {
+                    const std::string s = buf_.substr(0, buf_.size() - keep);
+                    emit_text("reasoning", s, out);
+                    buf_.erase(0, buf_.size() - keep);
+                }
+                return;
+            }
+            if (state_ == State::Content) {
+                if (!tools_enabled_) {
+                    if (!buf_.empty()) {
+                        const std::string s = std::move(buf_);
+                        buf_.clear();
+                        emit_text("content", s, out);
+                    }
+                    return;
+                }
+                const size_t p = buf_.find("[TOOL_CALLS]");
+                if (p != std::string::npos) {
+                    emit_text("content", buf_.substr(0, p), out);
+                    buf_.erase(0, p + 12);
+                    state_ = State::ToolName;
+                    continue;
+                }
+                if (flush) {
+                    emit_text("content", std::move(buf_), out);
+                    buf_.clear();
+                    return;
+                }
+                size_t keep = 0;
+                const size_t maxk = std::min<size_t>(buf_.size(), 11);
+                for (size_t k = maxk; k > 0; --k) {
+                    if (buf_.compare(buf_.size() - k, k, "[TOOL_CALLS]", 0, k) == 0) {
+                        keep = k;
+                        break;
+                    }
+                }
+                if (buf_.size() > keep) {
+                    const std::string s = buf_.substr(0, buf_.size() - keep);
+                    emit_text("content", s, out);
+                    buf_.erase(0, buf_.size() - keep);
+                }
+                return;
+            }
+            if (state_ == State::ToolName) {
+                const size_t p = buf_.find("[ARGS]");
+                if (p == std::string::npos) {
+                    if (flush) buf_.clear();
+                    return;
+                }
+                name_ = buf_.substr(0, p);
+                while (!name_.empty() && name_.front() == ' ') name_.erase(0, 1);
+                while (!name_.empty() && name_.back() == ' ') name_.pop_back();
+                buf_.erase(0, p + 6);
+                state_ = State::ToolArgs;
+                continue;
+            }
+            if (state_ == State::ToolArgs) {
+                const size_t start = buf_.find('{');
+                if (start == std::string::npos) {
+                    if (flush) buf_.clear();
+                    return;
+                }
+                bool in_str = false, esc = false;
+                int depth = 0;
+                size_t end = std::string::npos;
+                for (size_t k = start; k < buf_.size(); ++k) {
+                    const char ch = buf_[k];
+                    if (in_str) {
+                        if (esc) esc = false;
+                        else if (ch == '\\') esc = true;
+                        else if (ch == '"') in_str = false;
+                        continue;
+                    }
+                    if (ch == '"') in_str = true;
+                    else if (ch == '{') ++depth;
+                    else if (ch == '}') {
+                        --depth;
+                        if (depth == 0) { end = k; break; }
+                    }
+                }
+                if (end == std::string::npos) {
+                    if (flush) buf_.clear();
+                    return;
+                }
+                const std::string args = buf_.substr(start, end - start + 1);
+                buf_.erase(0, end + 1);
+                if (!name_.empty()) {
+                    Tokenizer::ToolCallResult tc;
+                    tc.id = "call_" + std::to_string(tool_seq_++);
+                    tc.name = name_;
+                    tc.arguments_json = args;
+                    Json pj;
+                    std::string perr;
+                    if (parse_json(args, pj, perr)) tc.arguments = std::move(pj);
+                    Tokenizer::StreamDelta sd;
+                    sd.tool_calls.push_back(std::move(tc));
+                    out.push_back(std::move(sd));
+                }
+                name_.clear();
+                state_ = State::Content;
+                continue;
+            }
+        }
+    }
+
+    State state_ = State::Start;
+    bool tools_enabled_ = false;
+    std::string buf_;
+    std::string name_;
+    int tool_seq_ = 0;
+    bool finished_ = false;
+};
+
+class MockM5Protocol final : public IChatProtocol {
+public:
+    bool extract_reasoning_effort(const Json& body, std::string& out_effort,
+                                  bool& out_present, std::string& err) const override {
+        out_effort.clear();
+        out_present = false;
+        err.clear();
+        const Json* re = body.find("reasoning_effort");
+        if (!re) re = body.find("reasoningEffort");
+        if (!re) {
+            if (const Json* r = body.find("reasoning")) {
+                if (r->is_string()) re = r;
+                else if (r->is_object()) re = r->find("effort");
+            }
+        }
+        if (!re) {
+            if (const Json* k = body.find("chat_template_kwargs");
+                k && k->is_object())
+                re = k->find("reasoning_effort");
+        }
+        if (re && re->is_string()) {
+            out_effort = re->s;
+            out_present = true;
+        }
+        return true;
+    }
+    bool extract_tool_policy(const Json& body, ChatToolPolicy& out,
+                             std::string& err) const override {
+        out = ChatToolPolicy{};
+        err.clear();
+        std::string tc = "auto";
+        if (const Json* t = body.find("tool_choice")) {
+            if (t->is_string()) tc = t->s;
+            else if (t->is_object() && t->get_string("type") == "none")
+                tc = "none";
+        }
+        bool has = false;
+        if (const Json* tools = body.find("tools");
+            tools && tools->is_array() && !tools->arr.empty()) {
+            has = true;
+            if (tc == "none") has = false;
+            for (const auto& tj : tools->arr) {
+                const Json* fn = tj.find("function");
+                const Json* src = (fn && fn->is_object()) ? fn : &tj;
+                const std::string nm = src->get_string("name");
+                if (nm.empty()) {
+                    err = "tool function name is required";
+                    return false;
+                }
+                out.tool_names.push_back(nm);
+            }
+        }
+        out.tools_enabled = has;
+        out.tool_choice_required = (tc == "required");
+        return true;
+    }
+    bool default_stream_include_usage() const override { return true; }
+    bool build_chat_prompt(const Json&, const Json& messages,
+                           const std::string&, std::vector<uint32_t>& out_prompt,
+                           std::vector<std::string>& out_image_refs,
+                           bool& out_thinking_on, std::string& err) const override {
+        out_image_refs.clear();
+        if (messages.is_array()) {
+            for (const auto& m : messages.arr) {
+                const Json* c = m.find("content");
+                if (!c || !c->is_array()) continue;
+                for (const auto& p : c->arr) {
+                    const std::string tp = p.get_string("type");
+                    if (tp != "image_url" && tp != "image") continue;
+                    std::string url;
+                    if (const Json* iu = p.find("image_url")) {
+                        if (iu->is_string()) url = iu->s;
+                        else if (iu->is_object()) url = iu->get_string("url");
+                    }
+                    if (url.empty()) url = p.get_string("url");
+                    out_image_refs.push_back(url);
+                }
+            }
+        }
+        out_prompt.assign(8, 103);
+        out_thinking_on = true;
+        err.clear();
+        return true;
+    }
+    bool encode_completion_prompt(const Json& p, std::vector<uint32_t>& out_ids,
+                                  std::string& err) const override {
+        out_ids.clear();
+        if (p.is_string()) {
+            out_ids.push_back(103);
+            err.clear();
+            return true;
+        }
+        if (p.is_array() && !p.arr.empty() && p.arr[0].is_number()) {
+            for (const auto& v : p.arr) out_ids.push_back(uint32_t(v.as_int()));
+            err.clear();
+            return true;
+        }
+        err = "prompt string or token id array required";
+        return false;
+    }
+    std::string token_bytes(uint32_t id) const override {
+        return m5_mock_token_text(id);
+    }
+    std::string completion_token_bytes(uint32_t id) const override {
+        if (id == 0 || id == 1 || id == 2 || id == 11) return {};
+        return m5_mock_token_text(id);
+    }
+    std::unique_ptr<IChatStreamParser> make_stream_parser(bool) const override {
+        return std::make_unique<MockM5StreamParser>(false);
+    }
+    std::unique_ptr<IChatStreamParser> make_stream_parser_for(
+        bool, const ChatToolPolicy& policy) const override {
+        return std::make_unique<MockM5StreamParser>(policy.tools_enabled);
+    }
+    bool supports_tool_choice() const override { return true; }
+    bool preserve_tool_call_ids() const override { return true; }
+};
+
+class MockM5Backend : public IGenerationBackend {
+public:
+    bool is_ready(std::string* = nullptr) const override { return true; }
+    std::string model_name() const override { return "NemoChonk-95B-A7B"; }
+    int max_seq_len() const override { return 204800; }
+    int vocab_size() const override { return 262144; }
+    std::string drafter_label() const override { return "MTP-3 + suffix"; }
+    std::string engine_label() const override { return "m5"; }
+    const ChatDialect& chat_dialect() const override {
+        return mistral5_chat_dialect();
+    }
+    const IChatProtocol* chat_protocol() const override { return &protocol_; }
+    BackendCapabilities capabilities() const override {
+        BackendCapabilities caps;
+        caps.family_id = "mistral5";
+        caps.is_moe = true;
+        caps.supports_prefix_cache = true;
+        caps.supports_session_snapshots = true;
+        caps.supports_vision = true;
+        caps.drafter_label = "MTP-3 + suffix";
+        caps.config_hash = "m5mockhash123456";
+        caps.reports_prefix_stats = true;
+        return caps;
+    }
+    BackendStatsSnapshot stats_snapshot() const override {
+        BackendStatsSnapshot snap;
+        snap.is_moe = true;
+        snap.hot_experts = 42;
+        snap.total_experts = 512;
+        snap.prompt_ends_used = 2;
+        snap.prompt_ends_max = 8;
+        snap.prefix_hits = prefix_hits;
+        snap.prefix_misses = prefix_misses;
+        snap.anchors_used = 1;
+        snap.anchors_max = 8;
+        snap.saved_prefill_tokens = 100;
+        snap.snapshots_used = 1;
+        snap.snapshots_max = 8;
+        snap.snapshot_bytes = 4096;
+        snap.expert_hit_rate = 0.5;
+        snap.expert_cache_bytes = 2048;
+        return snap;
+    }
+    Json health_extra() const override {
+        Json j = Json::object();
+        j.set("engine", Json::str("m5"));
+        j.set("model_path", Json::str("mock-m5.gguf"));
+        j.set("kv_mode", Json::str("k8v4rot"));
+        j.set("drafter", Json::str("MTP-3 + suffix"));
+        j.set("vision", Json::boolean(true));
+        j.set("vision_mode", Json::str("dynamic"));
+        return j;
+    }
+    Json stats_extra() const override {
+        Json j = Json::object();
+        j.set("model_path", Json::str("mock-m5.gguf"));
+        j.set("kv_mode", Json::str("k8v4rot"));
+        Json ctr = Json::object();
+        ctr.set("computed_prefill_tokens", Json::integer(123));
+        j.set("counters", std::move(ctr));
+        Json tp = Json::object();
+        tp.set("decode", Json::number(50.0));
+        j.set("throughput_tokens_per_second", std::move(tp));
+        Json reqj = Json::object();
+        reqj.set("admitted", Json::integer(0));
+        j.set("requests", std::move(reqj));
+        Json tokj = Json::object();
+        tokj.set("committed_decode", Json::integer(5));
+        j.set("tokens", std::move(tokj));
+        return j;
+    }
+    Json request_timings_extra(const GenerationMetrics&) const override {
+        Json j = Json::object();
+        j.set("suffix_drafts", Json::integer(2));
+        j.set("suffix_accepted", Json::integer(1));
+        j.set("spec_forwards", Json::integer(3));
+        j.set("wall_tps", Json::number(12.5));
+        j.set("domain", Json::integer(3));
+        return j;
+    }
+    bool prepare_multimodal(const GenRequest& req, MultimodalPrep& out,
+                            std::string& err) override {
+        out = MultimodalPrep{};
+        if (req.image_refs.empty()) {
+            out.expanded_tokens = req.prompt_tokens;
+            out.prefix_key = req.prompt_tokens;
+            return true;
+        }
+        if (vision_disabled) {
+            err = "image input requires --mmproj <path> (Pixtral vision encoder not configured)";
+            return false;
+        }
+        for (size_t i = 0; i < req.image_refs.size(); ++i) {
+            std::vector<uint8_t> raw;
+            std::string rerr;
+            if (!q4::vision::resolve_image_ref_bytes(req.image_refs[i], raw, rerr,
+                                                     image_root)) {
+                err = "image decode (" + std::to_string(i) + "): " + rerr;
+                return false;
+            }
+        }
+        out.expanded_tokens = req.prompt_tokens;
+        out.prefix_key = req.prompt_tokens;
+        out.image_count = int(req.image_refs.size());
+        out.image_tokens = 4 * int(req.image_refs.size());
+        err.clear();
+        return true;
+    }
+    bool is_client_error(const std::string& err) const override {
+        return err.rfind("image input requires", 0) == 0 ||
+               err.rfind("image decode (", 0) == 0;
+    }
+    std::string client_error_type(const std::string& err) const override {
+        if (err.rfind("image input requires", 0) == 0) return "unsupported_content";
+        return "invalid_request_error";
+    }
+    bool requires_auth(std::string_view path) const override {
+        return !(path == "/health" || path == "/stats" || path == "/v1/stats");
+    }
+    std::string auth_error_message() const override { return "invalid api key"; }
+
+    bool generate(const GenRequest& req, const GenCallbacks& cb,
+                  GenerationMetrics& out, std::string& err) override {
+        ++generate_calls;
+        const int prompt_n = (req.multimodal != nullptr)
+                                 ? int(req.multimodal->expanded_tokens.size())
+                                 : int(req.prompt_tokens.size());
+        out = GenerationMetrics{};
+        out.prompt_tokens = prompt_n;
+        out.prefill_s = 0.01;
+        out.prefill_tok_s = 100.0;
+        out.effective_prefill_tok_s = 200.0;
+        out.ttft_s = 0.01;
+        out.prefill_mode = "module_cold";
+        out.spec_active = true;
+        out.spec_accept_rate = 0.8;
+        out.spec_rounds = 3;
+        out.spec_proposed = 9;
+        out.spec_accepted = 7;
+        out.spec_verify_tokens = 12;
+        out.spec_draft_ms = 5.0;
+        out.spec_verify_ms = 7.0;
+        if (prefix_hit_next) {
+            out.prefix_hit = true;
+            out.cached_tokens = 4;
+            out.prefix_hit_tokens = 4;
+            out.prefix_hit_pct = 50.0;
+            ++prefix_hits;
+        } else {
+            ++prefix_misses;
+        }
+        out.domain = "general";
+        out.domain_id = 3;
+        out.cache_hit_rate = 0.5;
+        out.promote_swaps = 2;
+        std::vector<uint32_t> script = next_tokens;
+        int delivered = 0;
+        bool eos_stop = false;
+        bool other_stop = false;
+        for (uint32_t t : script) {
+            if (delivered >= req.max_tokens) break;
+            const bool keep = cb.on_token ? cb.on_token(t, delivered) : true;
+            ++delivered;
+            if (t == 2) eos_stop = true;
+            if (cancel_after > 0 && delivered >= cancel_after) {
+                out.gen_tokens = delivered;
+                out.cancelled = true;
+                err = "cancelled";
+                return false;
+            }
+            if (!keep) {
+                other_stop = true;
+                break;
+            }
+        }
+        out.gen_tokens = delivered;
+        out.stopped_on_eos = eos_stop;
+        out.hit_max_tokens = !eos_stop && !other_stop &&
+                             delivered >= req.max_tokens;
+        out.decode_s = 0.02;
+        out.decode_tok_s = 50.0;
+        out.decode_ms_per_tok = 20.0;
+        err.clear();
+        return true;
+    }
+
+    MockM5Protocol protocol_;
+    std::vector<uint32_t> next_tokens;
+    int generate_calls = 0;
+    int cancel_after = 0;
+    uint64_t prefix_hits = 0;
+    uint64_t prefix_misses = 0;
+    bool prefix_hit_next = false;
+    bool vision_disabled = false;
+    std::string image_root;
 };
 
 // ---------------------------------------------------------------------------
@@ -1234,7 +1910,7 @@ void test_chat_template(Tokenizer& tok) {
         std::vector<uint32_t> hids;
         Tokenizer::ChatOptions o;
         // This block checks canonical rendering/trimming with historical
-        // reasoning retained; the Qwen4 default (false) is tested below.
+        // reasoning retained (the Qwen4 chat_template default).
         o.preserve_thinking = true;
         CHECK(tok.build_chat_prompt(hmsgs, {}, o, hids, err));
         const std::string text = tok.decode(hids);
@@ -1260,17 +1936,37 @@ void test_chat_template(Tokenizer& tok) {
         CHECK(text_np.find(tag_think_open() + "why") == std::string::npos);
         CHECK(text_np.find(tag_think_open() + tag_think_close()) != std::string::npos);
 
-        // Qwen4 chat_template.jinja default: preserve_thinking is opt-in
-        // (false by default). Historical reasoning before the last user turn is
-        // stripped, while active multi-step tool-loop reasoning on/after the
-        // last user message is preserved.
+        // Qwen4 GGUF tokenizer.chat_template default:
+        //   {%- set preserve_thinking = preserve_thinking | default(true) -%}
+        // Historical reasoning before the last user turn is preserved by
+        // default (root-cause fix for multi-turn thinking collapse and
+        // prefix-cache continuity).
         Tokenizer::ChatOptions odef;
-        CHECK(!odef.preserve_thinking);
+        CHECK(odef.preserve_thinking);
         std::vector<uint32_t> hids_def;
         CHECK(tok.build_chat_prompt(hmsgs, {}, odef, hids_def, err));
         const std::string text_def = tok.decode(hids_def);
-        CHECK(text_def.find(tag_think_open() + "why") == std::string::npos);
-        CHECK(text_def.find(tag_think_open() + tag_think_close()) != std::string::npos);
+        CHECK(text_def.find(tag_think_open() + "why" + tag_think_close()) !=
+              std::string::npos);
+
+        // parse_chat_request_controls: default true; explicit top-level and
+        // chat_template_kwargs false remain honored.
+        {
+            Json empty_body = Json::object();
+            Tokenizer::ChatOptions pco;
+            CHECK(Tokenizer::parse_chat_request_controls(empty_body, pco, err));
+            CHECK(pco.preserve_thinking);
+            Json false_body = Json::object();
+            false_body.set("preserve_thinking", Json::boolean(false));
+            CHECK(Tokenizer::parse_chat_request_controls(false_body, pco, err));
+            CHECK(!pco.preserve_thinking);
+            Json kw_body = Json::object();
+            Json kw = Json::object();
+            kw.set("preserve_thinking", Json::boolean(false));
+            kw_body.set("chat_template_kwargs", std::move(kw));
+            CHECK(Tokenizer::parse_chat_request_controls(kw_body, pco, err));
+            CHECK(!pco.preserve_thinking);
+        }
 
         Tokenizer::ChatMessage a_post;
         a_post.role = "assistant";
@@ -1286,17 +1982,17 @@ void test_chat_template(Tokenizer& tok) {
         t_post.tool_call_id = "call_loop";
         t_post.content.push_back({"21C", false});
         std::vector<Tokenizer::ChatMessage> loop_msgs = {u1, a1, t1, u2, a_post, t_post};
+        Tokenizer::ChatOptions opts_strip;
+        opts_strip.preserve_thinking = false;
         std::vector<uint32_t> loop_ids;
-        CHECK(tok.build_chat_prompt(loop_msgs, {}, odef, loop_ids, err));
+        CHECK(tok.build_chat_prompt(loop_msgs, {}, opts_strip, loop_ids, err));
         const std::string loop_text = tok.decode(loop_ids);
         CHECK(loop_text.find("why") == std::string::npos);
         CHECK(loop_text.find(tag_think_open() + "active loop thought" +
                              tag_think_close()) != std::string::npos);
-        // Explicit client opt-in preserves all historical reasoning.
-        Tokenizer::ChatOptions opts_keep;
-        opts_keep.preserve_thinking = true;
+        // Default preserves all historical reasoning.
         std::vector<uint32_t> keep_ids;
-        CHECK(tok.build_chat_prompt(loop_msgs, {}, opts_keep, keep_ids, err));
+        CHECK(tok.build_chat_prompt(loop_msgs, {}, odef, keep_ids, err));
         const std::string keep_text = tok.decode(keep_ids);
         CHECK(keep_text.find(tag_think_open() + "why" + tag_think_close()) !=
               std::string::npos);
@@ -3597,6 +4293,1134 @@ void test_live_security(const std::string& tik_path) {
     citrus.shutdown();
 }
 
+void test_live_mg_mock(const std::string& tik_path) {
+    section("live Muse Glimmer mock backend: M8 stats, reasoning, SSE, vision, security");
+    Tokenizer tok;
+    std::string err;
+    CHECK(tok.load_tiktoken_model(tik_path, err));
+
+    PrefixAnchorOptions anchor_opts;
+    anchor_opts.max_anchors = 0;
+    anchor_opts.use_mlock = false;
+    PrefixAnchorCache anchors(anchor_opts);
+    MockMGBackend backend;
+
+    CitrusServerOptions sopts;
+    sopts.served_model_name = "muse-glimmer-1.5-30b";
+    sopts.display_model = "Muse-Glimmer-1.5-30B";
+    sopts.model_dir = "mock-mg.gguf";
+    sopts.default_reasoning_effort = "xhigh";
+    sopts.default_max_tokens = 64;
+    sopts.enable_system_stats = false;
+    CitrusServer citrus(backend, tok, anchors, sopts);
+    HttpServerOptions hopts;
+    hopts.host = "127.0.0.1";
+    hopts.port = 0;
+    hopts.max_body_bytes = 1 << 20;
+    hopts.io_timeout_ms = 5000;
+    HttpServer server(hopts);
+    citrus.register_routes(server);
+    CHECK(server.start(err));
+    const int port = server.bound_port();
+    CHECK(port > 0);
+    std::thread srv_thread([&]() { server.serve_forever(); });
+
+    auto encode = [&](const char* text) { return tok.encode_segment(text, false); };
+    auto make_chat_script = [&](const char* think, const char* content) {
+        std::vector<uint32_t> s;
+        s.push_back(248068);  // Qwen4 think open (mock fallback parser)
+        const auto r = encode(think);
+        s.insert(s.end(), r.begin(), r.end());
+        s.push_back(248069);  // think close
+        const auto c = encode(content);
+        s.insert(s.end(), c.begin(), c.end());
+        s.push_back(248046);  // terminal
+        return s;
+    };
+    auto raw_req = [&](const std::string& method, const std::string& path,
+                       const std::string& host,
+                       const std::string& extra_headers = {},
+                       const std::string& body = {}) {
+        std::string raw = method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\n";
+        raw += extra_headers;
+        if (!body.empty()) {
+            raw += "Content-Type: application/json\r\nContent-Length: " +
+                   std::to_string(body.size()) + "\r\n";
+        }
+        raw += "Connection: close\r\n\r\n";
+        raw += body;
+        return http_exchange(port, raw);
+    };
+
+    // ---- /health, /v1/models, /stats, /metrics ----
+    {
+        HttpResp h = http_get(port, "/health");
+        CHECK(h.status == 200);
+        Json j;
+        CHECK(parse_json(h.body, j, err));
+        CHECK(j.get_string("status") == "ok");
+        CHECK(j.get_bool("ready"));
+        CHECK(j.get_string("model") == "muse-glimmer-1.5-30b");
+        CHECK(j.get_int("max_seq_len") == 65536);
+        CHECK(j.get_string("version") == "0.1.0-m8");
+        CHECK(j.has("vision_cache"));
+    }
+    {
+        HttpResp m = http_get(port, "/v1/models");
+        CHECK(m.status == 200);
+        Json j;
+        CHECK(parse_json(m.body, j, err));
+        const Json* data = j.find("data");
+        CHECK(data && data->is_array() && data->arr.size() == 1);
+        CHECK(data->arr[0].get_string("id") == "muse-glimmer-1.5-30b");
+        CHECK(data->arr[0].get_int("max_model_len") == 65536);
+    }
+
+    // ---- dialect-driven reasoning_effort validation ----
+    {
+        for (const char* effort : {"low", "medium", "high", "xhigh"}) {
+            backend.generate_calls = 0;
+            backend.next_tokens = make_chat_script("r", "ok");
+            Json body = Json::object();
+            body.set("model", Json::str("muse-glimmer-1.5-30b"));
+            Json msgs = Json::array();
+            Json u = Json::object();
+            u.set("role", Json::str("user"));
+            u.set("content", Json::str("hi"));
+            msgs.push_back(std::move(u));
+            body.set("messages", std::move(msgs));
+            body.set("reasoning_effort", Json::str(effort));
+            body.set("max_tokens", Json::integer(16));
+            body.set("temperature", Json::integer(0));
+            HttpResp r = http_post(port, "/v1/chat/completions", dump_json(body));
+            CHECK(r.status == 200);
+            CHECK(backend.generate_calls == 1);
+        }
+        for (const char* bad : {"off", "max"}) {
+            backend.generate_calls = 0;
+            Json body = Json::object();
+            Json msgs = Json::array();
+            Json u = Json::object();
+            u.set("role", Json::str("user"));
+            u.set("content", Json::str("hi"));
+            msgs.push_back(std::move(u));
+            body.set("messages", std::move(msgs));
+            body.set("reasoning_effort", Json::str(bad));
+            body.set("max_tokens", Json::integer(8));
+            HttpResp r = http_post(port, "/v1/chat/completions", dump_json(body));
+            CHECK(r.status == 400);
+            CHECK(backend.generate_calls == 0);
+            Json j;
+            CHECK(parse_json(r.body, j, err));
+            const Json* e = j.find("error");
+            CHECK(e && e->get_string("message").find("Unsupported reasoning_effort") !=
+                           std::string::npos);
+        }
+        // reasoningEffort alias + reasoning.effort alias accepted
+        {
+            backend.next_tokens = make_chat_script("r", "ok");
+            Json body = Json::object();
+            Json msgs = Json::array();
+            Json u = Json::object();
+            u.set("role", Json::str("user"));
+            u.set("content", Json::str("hi"));
+            msgs.push_back(std::move(u));
+            body.set("messages", std::move(msgs));
+            body.set("reasoningEffort", Json::str("medium"));
+            body.set("max_tokens", Json::integer(8));
+            HttpResp r = http_post(port, "/v1/chat/completions", dump_json(body));
+            CHECK(r.status == 200);
+        }
+    }
+
+    // ---- non-streaming M8 telemetry + /stats + /metrics ----
+    {
+        backend.generate_calls = 0;
+        backend.next_tokens = make_chat_script("thinking", "hello");
+        Json body = Json::object();
+        body.set("model", Json::str("muse-glimmer-1.5-30b"));
+        Json msgs = Json::array();
+        Json u = Json::object();
+        u.set("role", Json::str("user"));
+        u.set("content", Json::str("hi"));
+        msgs.push_back(std::move(u));
+        body.set("messages", std::move(msgs));
+        body.set("reasoning_effort", Json::str("medium"));
+        body.set("temperature", Json::number(0.7));
+        body.set("top_p", Json::number(0.9));
+        body.set("top_k", Json::integer(42));
+        body.set("max_tokens", Json::integer(16));
+        HttpResp r = http_post(port, "/v1/chat/completions", dump_json(body));
+        CHECK(r.status == 200);
+        Json j;
+        CHECK(parse_json(r.body, j, err));
+        const Json* ch = j.find("choices");
+        CHECK(ch && ch->is_array() && ch->arr.size() == 1);
+        CHECK(ch->arr[0].get_string("finish_reason") == "stop");
+        const Json* msg = ch->arr[0].find("message");
+        CHECK(msg && msg->get_string("reasoning_content") == "thinking");
+        CHECK(msg && msg->get_string("content") == "hello");
+        CHECK(backend.last_temperature == 0.7);
+        CHECK(backend.last_top_p == 0.9);
+        CHECK(backend.last_top_k == 42);
+
+        HttpResp s = http_get(port, "/stats");
+        CHECK(s.status == 200);
+        Json sj;
+        CHECK(parse_json(s.body, sj, err));
+        CHECK(sj.get_string("engine") == "mg");
+        CHECK(sj.get_string("family_id") == "muse_glimmer");
+        CHECK(sj.get_string("server_version") == "0.1.0-m8");
+        CHECK(sj.get_string("config_hash") == "mgmockhash1234567");
+        const Json* experts = sj.find("experts");
+        CHECK(experts && experts->get_int("total") == 0 &&
+              experts->get_int("hot") == 0 && !experts->get_bool("is_moe"));
+        const Json* pc = sj.find("prefix_cache");
+        CHECK(pc && pc->get_int("prompt_ends_max") == 1 &&
+              pc->get_int("prompt_ends_used") == 1);
+        const Json* live = sj.find("live");
+        CHECK(live && live->get_double("effective_prefill_tok_s") == 630.0);
+        CHECK(live && live->get_double("prefix_hit_pct") > 0.0);
+        const Json* lr = sj.find("last_request");
+        CHECK(lr && lr->is_object());
+        CHECK(lr->get_int("cached_tokens") == backend.last_cached_tokens &&
+              lr->get_int("cached_tokens") == 4);
+        CHECK(lr->get_string("prefill_mode") == "partial_swa");
+        CHECK(lr->get_double("temperature") == 0.7);
+        CHECK(lr->get_double("top_p") == 0.9);
+        CHECK(lr->get_int("top_k") == 42);
+        CHECK(lr->get_double("effective_prefill_tok_s") == 630.0);
+        CHECK(lr->get_double("prefix_hit_pct") > 0.0);
+        CHECK(sj.get_int("requests_total") >= 1);
+        CHECK(sj.get_int("prompt_tokens_total") > 0);
+        CHECK(sj.get_int("completion_tokens_total") > 0);
+
+        HttpResp m = http_get(port, "/metrics");
+        CHECK(m.status == 200);
+        CHECK(m.header("Content-Type").find("text/plain") != std::string::npos);
+        CHECK(m.body.find("citrusmaxima_uptime_seconds ") != std::string::npos);
+        CHECK(m.body.find("citrusmaxima_requests_total ") != std::string::npos);
+        CHECK(m.body.find("citrusmaxima_prompt_tokens_total ") != std::string::npos);
+        CHECK(m.body.find("citrusmaxima_completion_tokens_total ") != std::string::npos);
+        CHECK(m.body.find("citrusmaxima_effective_prefill_tok_s ") != std::string::npos);
+        CHECK(m.body.find("citrusmaxima_prefix_prompt_ends_used ") != std::string::npos);
+        CHECK(m.body.find("citrusmaxima_prefix_cache_hits_total ") != std::string::npos);
+        // Validate Prometheus exposition structure line-by-line.
+        size_t pos = 0;
+        int data_lines = 0;
+        bool format_ok = true;
+        while (pos < m.body.size()) {
+            size_t nl = m.body.find('\n', pos);
+            std::string line = nl == std::string::npos ? m.body.substr(pos)
+                                                       : m.body.substr(pos, nl - pos);
+            pos = nl == std::string::npos ? m.body.size() : nl + 1;
+            if (line.empty()) continue;
+            if (line.rfind("# HELP ", 0) == 0 || line.rfind("# TYPE ", 0) == 0) {
+                CHECK(line.size() > 10);
+                continue;
+            }
+            if (line[0] == '#') { format_ok = false; break; }
+            const size_t sp = line.find(' ');
+            if (sp == std::string::npos) { format_ok = false; break; }
+            const std::string name = line.substr(0, sp);
+            const std::string val = line.substr(sp + 1);
+            if (name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_:0123456789") !=
+                std::string::npos) {
+                format_ok = false;
+                break;
+            }
+            char* endp = nullptr;
+            const double v = std::strtod(val.c_str(), &endp);
+            if (!endp || *endp != '\0' || !std::isfinite(v)) {
+                format_ok = false;
+                break;
+            }
+            ++data_lines;
+        }
+        CHECK(format_ok);
+        CHECK(data_lines >= 20);
+    }
+
+    // ---- streaming SSE: reasoning_content + content + include_usage ----
+    {
+        backend.next_tokens = make_chat_script("think", "answer");
+        Json body = Json::object();
+        body.set("model", Json::str("muse-glimmer-1.5-30b"));
+        Json msgs = Json::array();
+        Json u = Json::object();
+        u.set("role", Json::str("user"));
+        u.set("content", Json::str("stream"));
+        msgs.push_back(std::move(u));
+        body.set("messages", std::move(msgs));
+        body.set("reasoning_effort", Json::str("low"));
+        body.set("max_tokens", Json::integer(16));
+        body.set("temperature", Json::integer(0));
+        body.set("stream", Json::boolean(true));
+        Json so = Json::object();
+        so.set("include_usage", Json::boolean(true));
+        body.set("stream_options", std::move(so));
+        HttpResp r = http_post(port, "/v1/chat/completions", dump_json(body));
+        CHECK(r.status == 200 && r.chunked);
+        bool saw_done = false;
+        const auto payloads = sse_json_payloads(r.body, &saw_done);
+        CHECK(saw_done);
+        std::string reasoning, content, finish;
+        bool saw_usage = false;
+        for (const auto& p : payloads) {
+            Json j;
+            CHECK(parse_json(p, j, err));
+            if (j.get_string("object") == "chat.completion.chunk") {
+                const Json* chs = j.find("choices");
+                if (chs && chs->is_array() && !chs->arr.empty()) {
+                    const Json& ch = chs->arr[0];
+                    if (ch.has("finish_reason") && ch.find("finish_reason")->is_string())
+                        finish = ch.get_string("finish_reason");
+                    const Json* d = ch.find("delta");
+                    if (d && d->is_object()) {
+                        reasoning += d->get_string("reasoning_content");
+                        content += d->get_string("content");
+                    }
+                }
+                const Json* uj = j.find("usage");
+                if (uj && uj->is_object()) saw_usage = true;
+            }
+        }
+        CHECK(reasoning == "think");
+        CHECK(content == "answer");
+        CHECK(finish == "stop");
+        CHECK(saw_usage);
+    }
+
+    // ---- stop string, max_tokens length, mid-stream cancel ----
+    {
+        backend.next_tokens.clear();
+        backend.next_tokens.push_back(248069);  // close reasoning -> content
+        const auto stop_reply = encode("Hello STOP world");
+        backend.next_tokens.insert(backend.next_tokens.end(), stop_reply.begin(),
+                                   stop_reply.end());
+        backend.next_tokens.push_back(248046);
+        Json body = Json::object();
+        Json msgs = Json::array();
+        Json u = Json::object();
+        u.set("role", Json::str("user"));
+        u.set("content", Json::str("stop"));
+        msgs.push_back(std::move(u));
+        body.set("messages", std::move(msgs));
+        body.set("stop", Json::str("STOP"));
+        body.set("max_tokens", Json::integer(16));
+        body.set("temperature", Json::integer(0));
+        HttpResp r = http_post(port, "/v1/chat/completions", dump_json(body));
+        CHECK(r.status == 200);
+        Json j;
+        CHECK(parse_json(r.body, j, err));
+        const Json& ch = j.find("choices")->arr[0];
+        CHECK(ch.get_string("finish_reason") == "stop");
+        CHECK(ch.find("message")->get_string("content") == "Hello ");
+    }
+    {
+        backend.next_tokens = encode("one two three four");
+        if (backend.next_tokens.size() < 2) backend.next_tokens.push_back(1);
+        Json body = Json::object();
+        Json msgs = Json::array();
+        Json u = Json::object();
+        u.set("role", Json::str("user"));
+        u.set("content", Json::str("len"));
+        msgs.push_back(std::move(u));
+        body.set("messages", std::move(msgs));
+        body.set("max_tokens", Json::integer(1));
+        body.set("temperature", Json::integer(0));
+        HttpResp r = http_post(port, "/v1/chat/completions", dump_json(body));
+        CHECK(r.status == 200);
+        Json j;
+        CHECK(parse_json(r.body, j, err));
+        const Json& ch = j.find("choices")->arr[0];
+        CHECK(ch.get_string("finish_reason") == "length");
+    }
+    {
+        backend.cancel_after = 1;
+        std::vector<uint32_t> cancel_script;
+        cancel_script.push_back(248068);
+        const auto c = encode("partial");
+        cancel_script.insert(cancel_script.end(), c.begin(), c.end());
+        backend.next_tokens = cancel_script;
+        Json body = Json::object();
+        Json msgs = Json::array();
+        Json u = Json::object();
+        u.set("role", Json::str("user"));
+        u.set("content", Json::str("cancel"));
+        msgs.push_back(std::move(u));
+        body.set("messages", std::move(msgs));
+        body.set("max_tokens", Json::integer(16));
+        body.set("stream", Json::boolean(true));
+        HttpResp r = http_post(port, "/v1/chat/completions", dump_json(body));
+        CHECK(r.status == 200 && r.chunked);
+        bool saw_done = false;
+        const auto payloads = sse_json_payloads(r.body, &saw_done);
+        CHECK(saw_done);
+        bool saw_cancelled = false;
+        for (const auto& p : payloads) {
+            Json j;
+            CHECK(parse_json(p, j, err));
+            const Json* chs = j.find("choices");
+            if (chs && chs->is_array() && !chs->arr.empty()) {
+                const Json& ch = chs->arr[0];
+                if (ch.get_string("finish_reason") == "cancelled") saw_cancelled = true;
+            }
+        }
+        CHECK(saw_cancelled);
+        backend.cancel_after = 0;
+        HttpResp s = http_get(port, "/stats");
+        Json sj;
+        CHECK(parse_json(s.body, sj, err));
+        CHECK(sj.get_int("cancellations_total") >= 1);
+    }
+
+    server.stop();
+    srv_thread.join();
+    citrus.shutdown();
+
+    // ---- security hardening parity on MG mock ----
+    {
+        PrefixAnchorOptions so_anchor;
+        so_anchor.max_anchors = 0;
+        so_anchor.use_mlock = false;
+        PrefixAnchorCache s_anchors(so_anchor);
+        MockMGBackend s_backend;
+        CitrusServerOptions ssopts;
+        ssopts.served_model_name = "muse-glimmer-1.5-30b";
+        ssopts.display_model = "Muse-Glimmer-1.5-30B";
+        ssopts.default_reasoning_effort = "xhigh";
+        ssopts.default_max_tokens = 16;
+        ssopts.enable_system_stats = false;
+        ssopts.api_key = "mg-test-key";
+        CitrusServer scitrus(s_backend, tok, s_anchors, ssopts);
+        HttpServerOptions shopts;
+        shopts.host = "127.0.0.1";
+        shopts.port = 0;
+        shopts.max_body_bytes = 1 << 20;
+        shopts.io_timeout_ms = 5000;
+        shopts.cors_origin = "https://allowed.example";
+        shopts.allowed_hosts = {"api.mg.test"};
+        HttpServer sserver(shopts);
+        scitrus.register_routes(sserver);
+        CHECK(sserver.start(err));
+        const int sport = sserver.bound_port();
+        CHECK(sport > 0);
+        std::thread st([&]() { sserver.serve_forever(); });
+        auto sreq = [&](const std::string& method, const std::string& path,
+                        const std::string& host,
+                        const std::string& extra = {},
+                        const std::string& body = {}) {
+            std::string raw = method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\n";
+            raw += extra;
+            if (!body.empty()) {
+                raw += "Content-Type: application/json\r\nContent-Length: " +
+                       std::to_string(body.size()) + "\r\n";
+            }
+            raw += "Connection: close\r\n\r\n";
+            raw += body;
+            return http_exchange(sport, raw);
+        };
+        // Host header 403
+        for (const char* bad_host : {"evil.example:8090", "127.0.0.1.evil.com"}) {
+            HttpResp r = sreq("GET", "/health", bad_host);
+            CHECK(r.status == 403);
+        }
+        for (const std::string& host :
+             {std::string("localhost"), std::string("api.mg.test"),
+              std::string("127.0.0.1:") + std::to_string(sport)}) {
+            CHECK(sreq("GET", "/health", host).status == 200);
+        }
+        // Opt-in CORS
+        {
+            HttpResp ok = sreq("GET", "/health", "localhost",
+                                "Origin: https://allowed.example\r\n");
+            CHECK(ok.status == 200);
+            CHECK(ok.header("Access-Control-Allow-Origin") == "https://allowed.example");
+            HttpResp evil = sreq("GET", "/health", "localhost",
+                                 "Origin: https://evil.example\r\n");
+            CHECK(evil.header("Access-Control-Allow-Origin").empty());
+            HttpResp pre = sreq("OPTIONS", "/v1/chat/completions", "localhost",
+                                "Origin: https://allowed.example\r\n"
+                                "Access-Control-Request-Method: POST\r\n");
+            CHECK(pre.status == 204);
+            CHECK(pre.header("Access-Control-Allow-Origin") == "https://allowed.example");
+        }
+        // API key: MG legacy public endpoints remain public; generation routes require key.
+        {
+            CHECK(sreq("GET", "/health", "localhost").status == 200);
+            CHECK(sreq("GET", "/stats", "localhost").status == 200);
+            CHECK(sreq("GET", "/metrics", "localhost").status == 200);
+            CHECK(sreq("GET", "/v1/models", "localhost").status == 200);
+            Json body = Json::object();
+            Json msgs = Json::array();
+            Json u = Json::object();
+            u.set("role", Json::str("user"));
+            u.set("content", Json::str("hi"));
+            msgs.push_back(std::move(u));
+            body.set("messages", std::move(msgs));
+            body.set("max_tokens", Json::integer(8));
+            const std::string b = dump_json(body);
+            HttpResp unauth = sreq("POST", "/v1/chat/completions", "localhost", {}, b);
+            CHECK(unauth.status == 401);
+            CHECK(unauth.header("WWW-Authenticate") == "Bearer");
+            HttpResp wrong = sreq("POST", "/v1/chat/completions", "localhost",
+                                  "Authorization: Bearer wrong-key\r\n", b);
+            CHECK(wrong.status == 401);
+            s_backend.next_tokens = make_chat_script("r", "ok");
+            HttpResp ok = sreq("POST", "/v1/chat/completions", "localhost",
+                               "Authorization: Bearer mg-test-key\r\n", b);
+            CHECK(ok.status == 200);
+        }
+        // Local image refusal without --image-root
+        {
+            s_backend.resolve_image_refs = true;
+            s_backend.generate_calls = 0;
+            auto image_body = [&](const std::string& url) {
+                Json body = Json::object();
+                Json msgs = Json::array();
+                Json u = Json::object();
+                u.set("role", Json::str("user"));
+                Json parts = Json::array();
+                Json p1 = Json::object();
+                p1.set("type", Json::str("text"));
+                p1.set("text", Json::str("look"));
+                parts.push_back(std::move(p1));
+                Json p2 = Json::object();
+                p2.set("type", Json::str("image_url"));
+                Json iu = Json::object();
+                iu.set("url", Json::str(url));
+                p2.set("image_url", std::move(iu));
+                parts.push_back(std::move(p2));
+                u.set("content", std::move(parts));
+                msgs.push_back(std::move(u));
+                body.set("messages", std::move(msgs));
+                body.set("reasoning_effort", Json::str("low"));
+                body.set("max_tokens", Json::integer(8));
+                return dump_json(body);
+            };
+            for (const std::string& url :
+                 {std::string("/etc/hosts"), std::string("file:///etc/hosts")}) {
+                HttpResp r = sreq("POST", "/v1/chat/completions", "localhost",
+                                  "Authorization: Bearer mg-test-key\r\n",
+                                  image_body(url));
+                CHECK(r.status == 400);
+                Json j;
+                CHECK(parse_json(r.body, j, err));
+                const Json* e = j.find("error");
+                CHECK(e && e->get_string("message").find(
+                              "local image paths are disabled") != std::string::npos);
+                CHECK(!e || e->get_string("message").find("/etc/hosts") ==
+                               std::string::npos);
+            }
+            // Vision-disabled --no-vision mock path: 400 unsupported_content.
+            s_backend.vision_disabled = true;
+            HttpResp vr = sreq("POST", "/v1/chat/completions", "localhost",
+                               "Authorization: Bearer mg-test-key\r\n",
+                               image_body("data:image/png;base64,bm90"));
+            CHECK(vr.status == 400);
+            Json vj;
+            CHECK(parse_json(vr.body, vj, err));
+            const Json* ve = vj.find("error");
+            CHECK(ve && ve->get_string("type") == "unsupported_content");
+            CHECK(s_backend.generate_calls == 0);
+            s_backend.vision_disabled = false;
+            s_backend.resolve_image_refs = false;
+        }
+        sserver.stop();
+        st.join();
+        scitrus.shutdown();
+    }
+}
+
+void test_live_m5_mock(const std::string& tik_path) {
+    section("live Mistral 5 mock backend: M5 protocol, SSE, tools, vision, security");
+    Tokenizer tok;
+    std::string err;
+    CHECK(tok.load_tiktoken_model(tik_path, err));
+
+    PrefixAnchorOptions anchor_opts;
+    anchor_opts.max_anchors = 0;
+    anchor_opts.use_mlock = false;
+    PrefixAnchorCache anchors(anchor_opts);
+    MockM5Backend backend;
+
+    CitrusServerOptions sopts;
+    sopts.served_model_name = "nemochonk";
+    sopts.display_model = "NemoChonk-95B-A7B";
+    sopts.model_dir = "mock-m5.gguf";
+    sopts.default_reasoning_effort = "high";
+    sopts.default_max_tokens = 64;
+    sopts.default_temperature = 0.0;
+    sopts.default_top_p = 1.0;
+    sopts.default_top_k = 0;
+    sopts.enable_system_stats = false;
+    CitrusServer citrus(backend, tok, anchors, sopts);
+    HttpServerOptions hopts;
+    hopts.host = "127.0.0.1";
+    hopts.port = 0;
+    hopts.max_body_bytes = 1 << 20;
+    hopts.io_timeout_ms = 5000;
+    HttpServer server(hopts);
+    citrus.register_routes(server);
+    CHECK(server.start(err));
+    const int port = server.bound_port();
+    CHECK(port > 0);
+    std::thread srv_thread([&]() { server.serve_forever(); });
+
+    // ---- /health, /v1/models, /stats, /metrics ----
+    {
+        HttpResp h = http_get(port, "/health");
+        CHECK(h.status == 200);
+        Json j;
+        CHECK(parse_json(h.body, j, err));
+        CHECK(j.get_string("status") == "ok");
+        CHECK(j.get_bool("ready"));
+        CHECK(j.get_string("engine") == "m5");
+        CHECK(j.get_string("model") == "nemochonk");
+        CHECK(j.get_string("display_model") == "NemoChonk-95B-A7B");
+        CHECK(j.get_int("max_seq_len") == 204800);
+        CHECK(j.get_string("model_path") == "mock-m5.gguf");
+        CHECK(j.get_string("drafter") == "MTP-3 + suffix");
+        CHECK(j.get_string("vision_mode") == "dynamic");
+    }
+    {
+        HttpResp m = http_get(port, "/v1/models");
+        CHECK(m.status == 200);
+        Json j;
+        CHECK(parse_json(m.body, j, err));
+        const Json* data = j.find("data");
+        CHECK(data && data->is_array() && data->arr.size() == 1);
+        CHECK(data->arr[0].get_string("id") == "nemochonk");
+        CHECK(data->arr[0].get_int("max_model_len") == 204800);
+        CHECK(data->arr[0].get_int("context_length") == 204800);
+    }
+    {
+        HttpResp s = http_get(port, "/stats");
+        CHECK(s.status == 200);
+        Json sj;
+        CHECK(parse_json(s.body, sj, err));
+        CHECK(sj.get_string("engine") == "m5");
+        CHECK(sj.get_string("family_id") == "mistral5");
+        CHECK(sj.get_string("config_hash") == "m5mockhash123456");
+        CHECK(sj.get_string("model") == "NemoChonk-95B-A7B");
+        CHECK(sj.get_string("served_model") == "nemochonk");
+        CHECK(sj.get_string("model_path") == "mock-m5.gguf");
+        const Json* experts = sj.find("experts");
+        CHECK(experts && experts->get_bool("is_moe") &&
+              experts->get_int("total") == 512 &&
+              experts->get_int("hot") == 42 &&
+              experts->get_double("hit_rate") == 0.5 &&
+              experts->get_int("cache_bytes") == 2048);
+        const Json* pc = sj.find("prefix_cache");
+        CHECK(pc && pc->get_int("anchors_used") == 1 &&
+              pc->get_int("anchors_max") == 8 &&
+              pc->get_int("prompt_ends_used") == 2 &&
+              pc->get_int("prompt_ends_max") == 8 &&
+              pc->get_int("snapshots_used") == 1 &&
+              pc->get_int("snapshots_max") == 8 &&
+              pc->get_int("snapshot_bytes") == 4096 &&
+              pc->get_int("saved_prefill_tokens") == 100);
+        const Json* gpu = sj.find("gpu");
+        CHECK(gpu && gpu->is_object() && gpu->has("vram_used_bytes") &&
+              gpu->has("pcie_gen"));
+        const Json* sysj = sj.find("system");
+        CHECK(sysj && sysj->is_object() && sysj->has("cpu_pct") &&
+              sysj->has("ram_used_bytes"));
+        const Json* ctr = sj.find("counters");
+        CHECK(ctr && ctr->get_int("computed_prefill_tokens") == 123);
+        const Json* tp = sj.find("throughput_tokens_per_second");
+        CHECK(tp && tp->get_double("decode") == 50.0);
+        CHECK(sj.find("requests") && sj.find("tokens"));
+    }
+    {
+        HttpResp m = http_get(port, "/metrics");
+        CHECK(m.status == 200);
+        CHECK(m.header("Content-Type").find("text/plain") != std::string::npos);
+        CHECK(m.body.find("citrusmaxima_requests_total ") != std::string::npos);
+        CHECK(m.body.find("citrusmaxima_experts_total ") != std::string::npos);
+        CHECK(m.body.find("citrusmaxima_prefix_cache_hits_total ") != std::string::npos);
+    }
+
+    // ---- reasoning_effort low|high|max valid; off|medium|xhigh 400 ----
+    {
+        auto make_body = [&](const Json* effort_override) {
+            Json body = Json::object();
+            body.set("model", Json::str("nemochonk"));
+            Json msgs = Json::array();
+            Json u = Json::object();
+            u.set("role", Json::str("user"));
+            u.set("content", Json::str("hi"));
+            msgs.push_back(std::move(u));
+            body.set("messages", std::move(msgs));
+            if (effort_override) body.set("reasoning_effort", *effort_override);
+            body.set("max_tokens", Json::integer(8));
+            body.set("temperature", Json::integer(0));
+            return body;
+        };
+        for (const char* effort : {"low", "high", "max"}) {
+            backend.generate_calls = 0;
+            backend.next_tokens = {103, 2};
+            Json body = make_body(nullptr);
+            body.set("reasoning_effort", Json::str(effort));
+            HttpResp r = http_post(port, "/v1/chat/completions", dump_json(body));
+            CHECK(r.status == 200);
+            CHECK(backend.generate_calls == 1);
+        }
+        // None -> default high works.
+        backend.next_tokens = {103, 2};
+        CHECK(http_post(port, "/v1/chat/completions",
+                        dump_json(make_body(nullptr))).status == 200);
+        for (const char* bad : {"off", "medium", "xhigh", "bogus"}) {
+            backend.generate_calls = 0;
+            Json body = make_body(nullptr);
+            body.set("reasoning_effort", Json::str(bad));
+            HttpResp r = http_post(port, "/v1/chat/completions", dump_json(body));
+            CHECK(r.status == 400);
+            CHECK(backend.generate_calls == 0);
+            Json j;
+            CHECK(parse_json(r.body, j, err));
+            const Json* e = j.find("error");
+            CHECK(e && e->get_string("message").find(
+                              "reasoning_effort must be low, high or max") !=
+                              std::string::npos);
+        }
+        // Aliases: reasoningEffort and reasoning.effort and chat_template_kwargs.
+        {
+            backend.next_tokens = {103, 2};
+            Json body = make_body(nullptr);
+            body.set("reasoningEffort", Json::str("max"));
+            CHECK(http_post(port, "/v1/chat/completions", dump_json(body)).status == 200);
+            Json body2 = make_body(nullptr);
+            Json rj = Json::object();
+            rj.set("effort", Json::str("low"));
+            body2.set("reasoning", std::move(rj));
+            CHECK(http_post(port, "/v1/chat/completions", dump_json(body2)).status == 200);
+            Json body3 = make_body(nullptr);
+            Json kw = Json::object();
+            kw.set("reasoning_effort", Json::str("high"));
+            body3.set("chat_template_kwargs", std::move(kw));
+            CHECK(http_post(port, "/v1/chat/completions", dump_json(body3)).status == 200);
+        }
+    }
+
+    // ---- non-streaming chat: reasoning + content + timings + stats ----
+    {
+        backend.generate_calls = 0;
+        backend.prefix_hit_next = true;
+        backend.next_tokens = {100, 101, 102, 103, 2};
+        Json body = Json::object();
+        body.set("model", Json::str("nemochonk"));
+        Json msgs = Json::array();
+        Json u = Json::object();
+        u.set("role", Json::str("user"));
+        u.set("content", Json::str("hi"));
+        msgs.push_back(std::move(u));
+        body.set("messages", std::move(msgs));
+        body.set("max_tokens", Json::integer(16));
+        body.set("temperature", Json::integer(0));
+        HttpResp r = http_post(port, "/v1/chat/completions", dump_json(body));
+        CHECK(r.status == 200);
+        Json j;
+        CHECK(parse_json(r.body, j, err));
+        const Json* ch = j.find("choices");
+        CHECK(ch && ch->is_array() && ch->arr.size() == 1);
+        CHECK(ch->arr[0].get_string("finish_reason") == "stop");
+        const Json* msg = ch->arr[0].find("message");
+        CHECK(msg && msg->get_string("reasoning_content") == "think");
+        CHECK(msg && msg->get_string("content") == "answer");
+        const Json* tj = j.find("timings");
+        CHECK(tj && tj->get_int("suffix_drafts") == 2 &&
+              tj->get_int("suffix_accepted") == 1 &&
+              tj->get_int("spec_forwards") == 3 &&
+              tj->get_int("domain") == 3);
+        const Json* usage = j.find("usage");
+        CHECK(usage && usage->get_int("completion_tokens") > 0 &&
+              usage->get_int("prompt_tokens") == 8 &&
+              usage->find("prompt_tokens_details") &&
+              usage->find("completion_tokens_details"));
+        // /stats last_request + recent domain/hit_rate/promote_swaps
+        HttpResp s = http_get(port, "/stats");
+        Json sj;
+        CHECK(parse_json(s.body, sj, err));
+        const Json* lr = sj.find("last_request");
+        CHECK(lr && lr->get_string("domain") == "general" &&
+              lr->get_int("domain_id") == 3 &&
+              lr->get_double("hit_rate") == 0.5 &&
+              lr->get_int("promote_swaps") == 2 &&
+              lr->get_int("cached_tokens") == 4 &&
+              lr->get_string("prefill_mode") == "module_cold");
+        backend.prefix_hit_next = false;
+    }
+
+    // ---- streaming SSE: reasoning + content + include_usage (default true) ----
+    {
+        backend.next_tokens = {100, 101, 102, 103, 2};
+        Json body = Json::object();
+        body.set("model", Json::str("nemochonk"));
+        Json msgs = Json::array();
+        Json u = Json::object();
+        u.set("role", Json::str("user"));
+        u.set("content", Json::str("stream"));
+        msgs.push_back(std::move(u));
+        body.set("messages", std::move(msgs));
+        body.set("max_tokens", Json::integer(16));
+        body.set("temperature", Json::integer(0));
+        body.set("stream", Json::boolean(true));
+        Json so = Json::object();
+        so.set("include_usage", Json::boolean(true));
+        body.set("stream_options", std::move(so));
+        HttpResp r = http_post(port, "/v1/chat/completions", dump_json(body));
+        CHECK(r.status == 200 && r.chunked);
+        bool saw_done = false;
+        const auto payloads = sse_json_payloads(r.body, &saw_done);
+        CHECK(saw_done);
+        std::string reasoning, content, finish;
+        bool saw_usage = false;
+        for (const auto& p : payloads) {
+            Json j;
+            CHECK(parse_json(p, j, err));
+            if (j.get_string("object") == "chat.completion.chunk") {
+                const Json* chs = j.find("choices");
+                if (chs && chs->is_array() && !chs->arr.empty()) {
+                    const Json& ch = chs->arr[0];
+                    if (ch.has("finish_reason") && ch.find("finish_reason")->is_string())
+                        finish = ch.get_string("finish_reason");
+                    const Json* d = ch.find("delta");
+                    if (d && d->is_object()) {
+                        reasoning += d->get_string("reasoning_content");
+                        content += d->get_string("content");
+                    }
+                }
+                if (j.find("usage") && j.find("usage")->is_object())
+                    saw_usage = true;
+            }
+        }
+        CHECK(reasoning == "think");
+        CHECK(content == "answer");
+        CHECK(finish == "stop");
+        CHECK(saw_usage);
+    }
+    // Default include_usage=true without stream_options (M5 contract).
+    {
+        backend.next_tokens = {103, 2};
+        Json body = Json::object();
+        body.set("model", Json::str("nemochonk"));
+        Json msgs = Json::array();
+        Json u = Json::object();
+        u.set("role", Json::str("user"));
+        u.set("content", Json::str("stream-default"));
+        msgs.push_back(std::move(u));
+        body.set("messages", std::move(msgs));
+        body.set("max_tokens", Json::integer(16));
+        body.set("stream", Json::boolean(true));
+        HttpResp r = http_post(port, "/v1/chat/completions", dump_json(body));
+        CHECK(r.status == 200 && r.chunked);
+        bool saw_done = false;
+        const auto payloads = sse_json_payloads(r.body, &saw_done);
+        CHECK(saw_done);
+        bool saw_usage = false;
+        for (const auto& p : payloads) {
+            Json j;
+            CHECK(parse_json(p, j, err));
+            if (j.has("usage") && j.find("usage")->is_object()) saw_usage = true;
+        }
+        CHECK(saw_usage);
+    }
+
+    // ---- tool_calls ([TOOL_CALLS] / [ARGS]) streaming ----
+    {
+        backend.next_tokens = {104, 105, 106, 107, 2};
+        Json body = Json::object();
+        body.set("model", Json::str("nemochonk"));
+        Json msgs = Json::array();
+        Json u = Json::object();
+        u.set("role", Json::str("user"));
+        u.set("content", Json::str("weather"));
+        msgs.push_back(std::move(u));
+        body.set("messages", std::move(msgs));
+        Json tools = Json::array();
+        Json tool = Json::object();
+        tool.set("type", Json::str("function"));
+        Json fn = Json::object();
+        fn.set("name", Json::str("get_weather"));
+        tool.set("function", std::move(fn));
+        tools.push_back(std::move(tool));
+        body.set("tools", std::move(tools));
+        body.set("max_tokens", Json::integer(16));
+        body.set("stream", Json::boolean(true));
+        HttpResp r = http_post(port, "/v1/chat/completions", dump_json(body));
+        CHECK(r.status == 200 && r.chunked);
+        bool saw_done = false;
+        const auto payloads = sse_json_payloads(r.body, &saw_done);
+        CHECK(saw_done);
+        std::string tc_name, tc_args, tc_id, finish;
+        for (const auto& p : payloads) {
+            Json j;
+            CHECK(parse_json(p, j, err));
+            const Json* chs = j.find("choices");
+            if (!chs || !chs->is_array() || chs->arr.empty()) continue;
+            const Json& ch = chs->arr[0];
+            if (ch.has("finish_reason") && ch.find("finish_reason")->is_string())
+                finish = ch.get_string("finish_reason");
+            const Json* d = ch.find("delta");
+            if (!d || !d->is_object()) continue;
+            if (const Json* tcs = d->find("tool_calls");
+                tcs && tcs->is_array() && !tcs->arr.empty()) {
+                const Json& t = tcs->arr[0];
+                tc_id = t.get_string("id");
+                const Json* f = t.find("function");
+                if (f && f->is_object()) {
+                    tc_name = f->get_string("name");
+                    tc_args = f->get_string("arguments");
+                }
+            }
+        }
+        CHECK(tc_id == "call_0");
+        CHECK(tc_name == "get_weather");
+        CHECK(tc_args == "{\"city\":\"Paris\"}");
+        CHECK(finish == "tool_calls");
+    }
+
+    // ---- stop string, max_tokens length, mid-stream cancel ----
+    {
+        backend.next_tokens = {108, 2};
+        Json body = Json::object();
+        Json msgs = Json::array();
+        Json u = Json::object();
+        u.set("role", Json::str("user"));
+        u.set("content", Json::str("stop"));
+        msgs.push_back(std::move(u));
+        body.set("messages", std::move(msgs));
+        body.set("stop", Json::str("STOP"));
+        body.set("max_tokens", Json::integer(16));
+        HttpResp r = http_post(port, "/v1/chat/completions", dump_json(body));
+        CHECK(r.status == 200);
+        Json j;
+        CHECK(parse_json(r.body, j, err));
+        const Json& ch = j.find("choices")->arr[0];
+        CHECK(ch.get_string("finish_reason") == "stop");
+        CHECK(ch.find("message")->get_string("content") == "Hello ");
+    }
+    {
+        backend.next_tokens = {110, 111};
+        Json body = Json::object();
+        Json msgs = Json::array();
+        Json u = Json::object();
+        u.set("role", Json::str("user"));
+        u.set("content", Json::str("len"));
+        msgs.push_back(std::move(u));
+        body.set("messages", std::move(msgs));
+        body.set("max_tokens", Json::integer(1));
+        HttpResp r = http_post(port, "/v1/chat/completions", dump_json(body));
+        CHECK(r.status == 200);
+        Json j;
+        CHECK(parse_json(r.body, j, err));
+        const Json& ch = j.find("choices")->arr[0];
+        CHECK(ch.get_string("finish_reason") == "length");
+        CHECK(ch.find("message")->get_string("content") == "one");
+    }
+    {
+        backend.cancel_after = 1;
+        backend.next_tokens = {100, 101, 102, 103, 2};
+        Json body = Json::object();
+        Json msgs = Json::array();
+        Json u = Json::object();
+        u.set("role", Json::str("user"));
+        u.set("content", Json::str("cancel"));
+        msgs.push_back(std::move(u));
+        body.set("messages", std::move(msgs));
+        body.set("max_tokens", Json::integer(16));
+        body.set("stream", Json::boolean(true));
+        HttpResp r = http_post(port, "/v1/chat/completions", dump_json(body));
+        CHECK(r.status == 200 && r.chunked);
+        bool saw_done = false;
+        const auto payloads = sse_json_payloads(r.body, &saw_done);
+        CHECK(saw_done);
+        bool saw_cancelled = false;
+        for (const auto& p : payloads) {
+            Json j;
+            CHECK(parse_json(p, j, err));
+            const Json* chs = j.find("choices");
+            if (chs && chs->is_array() && !chs->arr.empty()) {
+                const Json& ch = chs->arr[0];
+                if (ch.get_string("finish_reason") == "cancelled")
+                    saw_cancelled = true;
+            }
+        }
+        CHECK(saw_cancelled);
+        backend.cancel_after = 0;
+        HttpResp s = http_get(port, "/stats");
+        Json sj;
+        CHECK(parse_json(s.body, sj, err));
+        CHECK(sj.get_int("cancellations_total") >= 1);
+    }
+
+    server.stop();
+    srv_thread.join();
+    citrus.shutdown();
+
+    // ---- M5 security hardening mock: Host 403, CORS, M5_API_KEY, vision ----
+    {
+        PrefixAnchorOptions so_anchor;
+        so_anchor.max_anchors = 0;
+        so_anchor.use_mlock = false;
+        PrefixAnchorCache s_anchors(so_anchor);
+        MockM5Backend s_backend;
+        CitrusServerOptions ssopts;
+        ssopts.served_model_name = "nemochonk";
+        ssopts.display_model = "NemoChonk-95B-A7B";
+        ssopts.default_reasoning_effort = "high";
+        ssopts.default_max_tokens = 16;
+        ssopts.default_temperature = 0.0;
+        ssopts.default_top_p = 1.0;
+        ssopts.default_top_k = 0;
+        ssopts.enable_system_stats = false;
+        ssopts.api_key = "m5-test-key";
+        CitrusServer scitrus(s_backend, tok, s_anchors, ssopts);
+        HttpServerOptions shopts;
+        shopts.host = "127.0.0.1";
+        shopts.port = 0;
+        shopts.max_body_bytes = 1 << 20;
+        shopts.io_timeout_ms = 5000;
+        shopts.cors_origin = "https://allowed.example";
+        shopts.allowed_hosts = {"api.m5.test"};
+        HttpServer sserver(shopts);
+        scitrus.register_routes(sserver);
+        CHECK(sserver.start(err));
+        const int sport = sserver.bound_port();
+        CHECK(sport > 0);
+        std::thread st([&]() { sserver.serve_forever(); });
+        auto sreq = [&](const std::string& method, const std::string& path,
+                        const std::string& host,
+                        const std::string& extra = {},
+                        const std::string& body = {}) {
+            std::string raw = method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\n";
+            raw += extra;
+            if (!body.empty()) {
+                raw += "Content-Type: application/json\r\nContent-Length: " +
+                       std::to_string(body.size()) + "\r\n";
+            }
+            raw += "Connection: close\r\n\r\n";
+            raw += body;
+            return http_exchange(sport, raw);
+        };
+        // Host 403
+        for (const char* bad_host : {"evil.example:8080", "127.0.0.1.evil.com"}) {
+            HttpResp r = sreq("GET", "/health", bad_host);
+            CHECK(r.status == 403);
+        }
+        for (const std::string& host :
+             {std::string("localhost"), std::string("api.m5.test"),
+              std::string("127.0.0.1:") + std::to_string(sport)}) {
+            CHECK(sreq("GET", "/health", host).status == 200);
+        }
+        // Opt-in CORS
+        {
+            HttpResp ok = sreq("GET", "/health", "localhost",
+                                "Origin: https://allowed.example\r\n");
+            CHECK(ok.status == 200);
+            CHECK(ok.header("Access-Control-Allow-Origin") == "https://allowed.example");
+            HttpResp evil = sreq("GET", "/health", "localhost",
+                                 "Origin: https://evil.example\r\n");
+            CHECK(evil.header("Access-Control-Allow-Origin").empty());
+            HttpResp pre = sreq("OPTIONS", "/v1/chat/completions", "localhost",
+                                "Origin: https://allowed.example\r\n"
+                                "Access-Control-Request-Method: POST\r\n");
+            CHECK(pre.status == 204);
+            CHECK(pre.header("Access-Control-Allow-Origin") == "https://allowed.example");
+        }
+        // API key: M5 public routes (/health,/stats,/v1/stats); others 401/200.
+        {
+            CHECK(sreq("GET", "/health", "localhost").status == 200);
+            CHECK(sreq("GET", "/stats", "localhost").status == 200);
+            CHECK(sreq("GET", "/v1/stats", "localhost").status == 200);
+            CHECK(sreq("GET", "/v1/models", "localhost").status == 401);
+            CHECK(sreq("GET", "/metrics", "localhost").status == 401);
+            HttpResp models_ok = sreq("GET", "/v1/models", "localhost",
+                                      "Authorization: Bearer m5-test-key\r\n");
+            CHECK(models_ok.status == 200);
+            Json body = Json::object();
+            Json msgs = Json::array();
+            Json u = Json::object();
+            u.set("role", Json::str("user"));
+            u.set("content", Json::str("hi"));
+            msgs.push_back(std::move(u));
+            body.set("messages", std::move(msgs));
+            body.set("max_tokens", Json::integer(8));
+            const std::string b = dump_json(body);
+            HttpResp unauth = sreq("POST", "/v1/chat/completions", "localhost", {}, b);
+            CHECK(unauth.status == 401);
+            CHECK(unauth.header("WWW-Authenticate") == "Bearer");
+            Json ej;
+            CHECK(parse_json(unauth.body, ej, err));
+            const Json* ee = ej.find("error");
+            CHECK(ee && ee->get_string("message") == "invalid api key");
+            HttpResp wrong = sreq("POST", "/v1/chat/completions", "localhost",
+                                  "Authorization: Bearer wrong-key\r\n", b);
+            CHECK(wrong.status == 401);
+            s_backend.next_tokens = {103, 2};
+            HttpResp ok = sreq("POST", "/v1/chat/completions", "localhost",
+                               "Authorization: Bearer m5-test-key\r\n", b);
+            CHECK(ok.status == 200);
+        }
+        // Local image refusal 400 without --image-root; --no-vision 400 unsupported_content.
+        {
+            s_backend.generate_calls = 0;
+            auto image_body = [&](const std::string& url) {
+                Json body = Json::object();
+                Json msgs = Json::array();
+                Json u = Json::object();
+                u.set("role", Json::str("user"));
+                Json parts = Json::array();
+                Json p1 = Json::object();
+                p1.set("type", Json::str("text"));
+                p1.set("text", Json::str("look"));
+                parts.push_back(std::move(p1));
+                Json p2 = Json::object();
+                p2.set("type", Json::str("image_url"));
+                Json iu = Json::object();
+                iu.set("url", Json::str(url));
+                p2.set("image_url", std::move(iu));
+                parts.push_back(std::move(p2));
+                u.set("content", std::move(parts));
+                msgs.push_back(std::move(u));
+                body.set("messages", std::move(msgs));
+                body.set("max_tokens", Json::integer(8));
+                return dump_json(body);
+            };
+            for (const std::string& url :
+                 {std::string("/etc/hosts"), std::string("file:///etc/hosts")}) {
+                HttpResp r = sreq("POST", "/v1/chat/completions", "localhost",
+                                  "Authorization: Bearer m5-test-key\r\n",
+                                  image_body(url));
+                CHECK(r.status == 400);
+                Json j;
+                CHECK(parse_json(r.body, j, err));
+                const Json* e = j.find("error");
+                CHECK(e && e->get_string("message").find(
+                              "local image paths are disabled") != std::string::npos);
+                CHECK(!e || e->get_string("message").find("/etc/hosts") ==
+                               std::string::npos);
+            }
+            s_backend.vision_disabled = true;
+            HttpResp vr = sreq("POST", "/v1/chat/completions", "localhost",
+                               "Authorization: Bearer m5-test-key\r\n",
+                               image_body("data:image/png;base64,bm90"));
+            CHECK(vr.status == 400);
+            Json vj;
+            CHECK(parse_json(vr.body, vj, err));
+            const Json* ve = vj.find("error");
+            CHECK(ve && ve->get_string("type") == "unsupported_content");
+            CHECK(s_backend.generate_calls == 0);
+            s_backend.vision_disabled = false;
+        }
+        sserver.stop();
+        st.join();
+        scitrus.shutdown();
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3652,6 +5476,8 @@ int main(int argc, char** argv) {
     test_http_framing();
     test_live_server(tik_path);
     test_live_security(tik_path);
+    test_live_mg_mock(tik_path);
+    test_live_m5_mock(tik_path);
 
     if (g_failures == 0) {
         std::printf("SERVER_HOST_TEST: PASS\n");

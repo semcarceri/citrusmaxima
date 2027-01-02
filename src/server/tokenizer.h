@@ -58,11 +58,13 @@ public:
         bool enable_thinking = false;
         bool has_reasoning_effort = false;
         std::string reasoning_effort;  // "off" | "low" | "high" | "xhigh"
-        // Qwen4 official chat_template.jinja default: preserve_thinking is
-        // falsy unless the client explicitly passes preserve_thinking=true, so
-        // stale reasoning before the last user turn is stripped while active
-        // tool-loop reasoning (on/after the last user turn) is preserved.
-        bool preserve_thinking = false;
+        // Qwen4 GGUF tokenizer.chat_template default:
+        //   {%- set preserve_thinking = preserve_thinking | default(true) -%}
+        // Historical assistant  thinking... response reasoning is therefore
+        // preserved by default across user turns (keeps multi-turn thinking
+        // and prefix-cache continuity). Clients may opt out with an explicit
+        // "preserve_thinking": false (top-level or chat_template_kwargs).
+        bool preserve_thinking = true;
         // tool_choice="required": strengthen the tools instruction so the
         // model emits at least one tool call.
         bool require_tool_call = false;

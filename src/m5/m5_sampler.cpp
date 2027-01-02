@@ -576,6 +576,13 @@ int m5_sampler_selftest(std::string& report) {
         pr.top_p = 1.0;
         pr.top_k = 0;
         const uint32_t proposal = 4;
+        // verify_chain requires (n_drafts + 1) consecutive vocab rows:
+        // row 0 is the target distribution for acceptance, row 1 is the bonus
+        // row used when the draft is accepted. Both rows use target p here so
+        // the lossless rejection-sampling distribution remains maxp.
+        std::vector<float> chain_rows(static_cast<size_t>(2) * size_t(V));
+        std::copy(logits.begin(), logits.end(), chain_rows.begin());
+        std::copy(logits.begin(), logits.end(), chain_rows.begin() + V);
         std::vector<int> h(V, 0);
         const int RN = 20000;
         for (int i = 0; i < RN; ++i) {
@@ -583,7 +590,7 @@ int m5_sampler_selftest(std::string& report) {
             M5Sampler sc(V);
             sc.begin(pr, {});
             M5Sampler::ChainResult r =
-                sc.verify_chain(logits.data(), 1, &proposal);
+                sc.verify_chain(chain_rows.data(), 1, &proposal);
             uint32_t tok = (r.accepted > 0) ? r.accepted_tokens[0] : r.token;
             if (r.accepted > 0) check(tok == proposal, "accepted chain token matches proposal");
             if (tok < uint32_t(V)) ++h[size_t(tok)];

@@ -19,6 +19,7 @@
 // Phase 11 implements IGenerationBackend on top of q4::CitrusEngine and
 // IPrefixStateBackend on top of CitrusEngine prefix snapshots (SERVER_WIREUP.md).
 
+#include "server/chat_dialect.h"
 #include "server/json_util.h"
 #include "server/prefix_anchor_cache.h"
 #include "server/tokenizer.h"
@@ -229,6 +230,31 @@ struct GenerationMetrics {
     double vision_s = 0.0;
     bool vision_cache_hit = false;
     int vision_tokens = 0;
+    // M8 incremental prefix-reuse / prefill telemetry. Backends leave
+    // cached_tokens < 0 (or prefix_hit_pct < 0) to let CitrusServer derive
+    // them from prefix_hit_tokens / prefill_s.
+    int cached_tokens = -1;
+    double prefix_hit_pct = -1.0;
+    std::string prefill_mode = "cold";  // warm | partial_swa | cold
+    double effective_prefill_tok_s = 0.0;
+    // Speculative-decoding telemetry (used by /stats and /metrics).
+    uint64_t spec_rounds = 0;
+    uint64_t spec_dflash_rounds = 0;
+    uint64_t spec_suffix_rounds = 0;
+    uint64_t spec_hybrid_rounds = 0;
+    uint64_t spec_proposed = 0;
+    uint64_t spec_accepted = 0;
+    uint64_t spec_verify_tokens = 0;
+    double spec_mean_accepted_len = 0.0;
+    double spec_draft_ms = 0.0;
+    double spec_verify_ms = 0.0;
+    double spec_commit_ms = 0.0;
+    // Optional backend-reported domain/hot-cache telemetry (Mistral 5).
+    // Empty domain / -1 domain_id preserves the legacy family defaults.
+    std::string domain;
+    int domain_id = -1;
+    double cache_hit_rate = 0.0;
+    long promote_swaps = 0;
 };
 
 // Prepared multimodal request (vision encode / cache hit + prompt expansion +
@@ -288,13 +314,32 @@ struct GenRequest {
     // When non-null the backend uses its expanded prompt and vision payload
     // instead of re-encoding images.
     const MultimodalPrep* multimodal = nullptr;
+    // Optional parsed request body pointer (valid only during generate());
+    // lets test-hook / family adapters inspect request fields without copying.
+    const Json* raw_request_body = nullptr;
     bool has_images() const { return !image_refs.empty(); }
+};
+
+// Optional lock-free-friendly live progress emitted by backends that can
+// report prefill chunk progress / speculative round coverage (Muse Glimmer M8).
+struct GenLiveProgress {
+    int prompt_done = 0;
+    int prompt_total = 0;
+    int cached_tokens = 0;
+    double prefill_elapsed_s = 0.0;
+    bool prefill_complete = false;
+    int emitted = 0;
+    uint64_t spec_rounds = 0;
+    uint64_t spec_proposed = 0;
+    uint64_t spec_accepted = 0;
 };
 
 struct GenCallbacks {
     // Called for every generated token including terminal stop tokens (EOS).
     // Return false to stop generation immediately.
     std::function<bool(uint32_t token_id, int index)> on_token;
+    // Optional live progress callback for /stats observability.
+    std::function<void(const GenLiveProgress&)> on_progress;
     // Called by the backend when prefill has reached token position `pos`
     // (absolute count), with engine state at a clean snapshot boundary.
     // `pos` is one of GenRequest::capture_positions. Return false to abort.
@@ -306,6 +351,126 @@ struct GenCallbacks {
     std::function<void()> on_round_flush;
 };
 
+// Explicit per-backend capability descriptor (v1.2 Phase 2A). Replaces
+// hardcoded MoE/Qwen4 assumptions at the serving boundary. Every field has a
+// backwards-compatible Qwen4 default so existing backends keep working.
+struct BackendCapabilities {
+    std::string family_id = "qwen4";  // "qwen4" | "mistral5" | "muse_glimmer"
+    bool is_moe = true;
+    bool supports_prefix_cache = true;
+    bool supports_session_snapshots = false;
+    bool supports_vision = false;
+    std::string drafter_label = "none";
+    std::string config_hash;    // RuntimeOptions::resolved_hash()
+    std::string server_version;  // e.g. "0.1.0-m8" for Muse Glimmer M8
+    // True when the backend maintains its own prefix/session cache tables
+    // (Mistral 5 anchors/prompt-ends/snapshots) and reports them through
+    // BackendStatsSnapshot instead of the shared PrefixAnchorCache.
+    bool reports_prefix_stats = false;
+};
+
+// Backend-reported runtime counters for generic /stats.
+struct BackendStatsSnapshot {
+    bool is_moe = false;
+    int hot_experts = 0;
+    int total_experts = 0;
+    // Prompt-end host cache / prefix reuse counters (Muse Glimmer M8, M5).
+    int prompt_ends_used = 0;
+    int prompt_ends_max = 0;
+    uint64_t prefix_hits = 0;
+    uint64_t prefix_misses = 0;
+    // Optional backend-owned prefix/session/expert telemetry (M5).
+    int anchors_used = 0;
+    int anchors_max = 0;
+    uint64_t saved_prefill_tokens = 0;
+    uint64_t snapshots_used = 0;
+    uint64_t snapshots_max = 0;
+    uint64_t snapshot_bytes = 0;
+    double expert_hit_rate = 0.0;
+    uint64_t expert_cache_bytes = 0;
+};
+
+// Optional family chat protocol adapter (request boundary only). Backends
+// with a non-Qwen4 chat template (Muse Glimmer, Mistral 5) return a non-null
+// IChatProtocol from IGenerationBackend::chat_protocol(). Returning nullptr
+// preserves the legacy Qwen4 path.
+class IChatStreamParser {
+public:
+    virtual ~IChatStreamParser() = default;
+    virtual void feed_text(std::string_view text,
+                           std::vector<Tokenizer::StreamDelta>& out) = 0;
+    virtual void finish(std::vector<Tokenizer::StreamDelta>& out) = 0;
+    virtual bool in_reasoning() const { return false; }
+    virtual bool malformed_tool_call() const { return false; }
+    virtual bool incomplete_tool_call() const { return false; }
+};
+
+// Per-request tool policy resolved at the request boundary (Mistral 5).
+struct ChatToolPolicy {
+    bool tools_enabled = false;
+    bool tool_choice_required = false;
+    std::vector<std::string> tool_names;
+};
+
+class IChatProtocol {
+public:
+    virtual ~IChatProtocol() = default;
+    // Extract raw reasoning effort from the request body (family-specific
+    // aliases). out_present=false when absent; validation is done by
+    // ChatDialect::validate_reasoning_effort in the shared HTTP layer.
+    virtual bool extract_reasoning_effort(const Json& body, std::string& out_effort,
+                                          bool& out_present, std::string& err) const = 0;
+    // Optional request-boundary tool policy extraction (default = no tools,
+    // preserving Muse Glimmer's no-tool_choice behaviour). Mistral 5 resolves
+    // declared tools, tool_choice="none" and tool_choice="required" here.
+    virtual bool extract_tool_policy(const Json& body, ChatToolPolicy& out,
+                                     std::string& err) const {
+        (void)body;
+        (void)err;
+        out = ChatToolPolicy{};
+        return true;
+    }
+    // Default stream_options.include_usage when the client omits it.
+    virtual bool default_stream_include_usage() const { return false; }
+    // Streaming parser factory with resolved tool context (defaults to the
+    // legacy make_stream_parser(thinking_on) overload).
+    virtual std::unique_ptr<IChatStreamParser> make_stream_parser_for(
+        bool thinking_on, const ChatToolPolicy& policy) const {
+        (void)policy;
+        return make_stream_parser(thinking_on);
+    }
+    // Render + tokenize a chat request. normalized_effort is already validated
+    // against the family dialect. out_image_refs holds one reference per image
+    // part in reading order.
+    virtual bool build_chat_prompt(const Json& body, const Json& messages,
+                                   const std::string& normalized_effort,
+                                   std::vector<uint32_t>& out_prompt,
+                                   std::vector<std::string>& out_image_refs,
+                                   bool& out_thinking_on, std::string& err) const = 0;
+    // Tokenize a /v1/completions prompt (string or token-id array).
+    virtual bool encode_completion_prompt(const Json& prompt_json,
+                                          std::vector<uint32_t>& out_ids,
+                                          std::string& err) const = 0;
+    // Token bytes for streaming chat decode (empty for nothing).
+    virtual std::string token_bytes(uint32_t id) const = 0;
+    // Token bytes for /v1/completions decode (may filter special tokens).
+    virtual std::string completion_token_bytes(uint32_t id) const {
+        return token_bytes(id);
+    }
+    virtual std::unique_ptr<IChatStreamParser> make_stream_parser(bool thinking_on) const = 0;
+    // Muse Glimmer does not interpret tool_choice; Qwen4 default true.
+    virtual bool supports_tool_choice() const { return true; }
+    // Preserve parser-generated tool call ids (Muse Glimmer) instead of
+    // rewriting them to the request-local call_<rid>_<n> scheme.
+    virtual bool preserve_tool_call_ids() const { return false; }
+    // Optional family-specific reasoning token accounting (Muse Glimmer uses
+    // the legacy space-count proxy).
+    virtual int count_reasoning_tokens(const std::string& text, int fallback) const {
+        (void)text;
+        return fallback;
+    }
+};
+
 class IGenerationBackend {
 public:
     virtual ~IGenerationBackend() = default;
@@ -315,9 +480,67 @@ public:
     virtual std::string model_name() const = 0;
     virtual int max_seq_len() const = 0;
     virtual int vocab_size() const = 0;
+    // Legacy MoE accessors: defaults are 0 (dense/no-MoE), never a hardcoded
+    // 256. MoE backends override these and/or stats_snapshot().
     virtual int hot_experts() const { return 0; }
-    virtual int total_experts() const { return 256; }
+    virtual int total_experts() const { return 0; }
     virtual std::string drafter_label() const { return "none"; }
+    // Generic back-end capabilities and stats. Defaults preserve Qwen4
+    // behavior for existing backends/mocks; dense or non-Qwen4 backends
+    // override these explicitly.
+    virtual BackendCapabilities capabilities() const {
+        BackendCapabilities caps;
+        caps.family_id = "qwen4";
+        caps.is_moe = true;
+        caps.supports_prefix_cache = true;
+        caps.supports_session_snapshots = false;
+        caps.supports_vision = false;
+        caps.drafter_label = drafter_label();
+        caps.config_hash.clear();
+        return caps;
+    }
+    virtual BackendStatsSnapshot stats_snapshot() const {
+        BackendStatsSnapshot snap;
+        const BackendCapabilities caps = capabilities();
+        snap.is_moe = caps.is_moe;
+        if (caps.is_moe) {
+            snap.hot_experts = hot_experts();
+            snap.total_experts = total_experts();
+        }
+        return snap;
+    }
+    virtual const ChatDialect& chat_dialect() const { return qwen4_chat_dialect(); }
+    // Optional family chat protocol (nullptr = legacy Qwen4 Tokenizer path).
+    virtual const IChatProtocol* chat_protocol() const { return nullptr; }
+    // Legacy /stats engine label ("qwen4" | "m5" | "mg"); defaults to the
+    // explicit capability family_id for generic/mock backends.
+    virtual std::string engine_label() const { return capabilities().family_id; }
+    virtual std::string server_version() const { return std::string(); }
+    // Optional additive JSON blocks merged into /health and /stats (MG spec,
+    // vision mode, prefill label, drafter internals, ...).
+    virtual Json health_extra() const { return Json(); }
+    virtual Json stats_extra() const { return Json(); }
+    // Optional per-request timings block merged into the response `timings`
+    // object and the final SSE chunk (Mistral 5 detailed spec/vision timings).
+    virtual Json request_timings_extra(const GenerationMetrics& gm) const {
+        (void)gm;
+        return Json();
+    }
+    // Path-level Bearer API-key policy when --api-key is configured. The
+    // default preserves Qwen4 semantics (/stats and /v1/* are protected).
+    virtual bool requires_auth(std::string_view path) const {
+        return path == "/stats" || path.rfind("/v1/", 0) == 0;
+    }
+    virtual bool auth_error_counts() const { return false; }
+    virtual std::string auth_error_message() const {
+        return "invalid or missing api key";
+    }
+    // Error type for client-side failures (default invalid_request_error;
+    // Muse Glimmer vision-unavailable uses unsupported_content).
+    virtual std::string client_error_type(const std::string& err) const {
+        (void)err;
+        return "invalid_request_error";
+    }
     // Optional O8 prefix anchor support; return nullptr until Phase 11 wires it.
     virtual IPrefixStateBackend* prefix_state() { return nullptr; }
     // O8: valid anchor boundary (1 = any token position; real engine returns
@@ -373,6 +596,9 @@ struct CitrusServerOptions {
     size_t anchor_stride = 2048;  // periodic anchor positions during prefill
     bool enable_system_stats = true;
     uint64_t stats_poll_ms = 500;
+    // RuntimeOptions::resolved_hash() surfaced in /stats (backend capability
+    // value takes precedence when set).
+    std::string config_hash;
 };
 
 class CitrusServer {

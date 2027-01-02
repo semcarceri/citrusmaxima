@@ -5,34 +5,32 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   host-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - name: Install host tooling
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y ninja-build shellcheck
       - name: Show toolchain versions
         run: |
           set -euo pipefail
           python3 --version
           g++ --version | head -n 1
           cmake --version | head -n 1
-      - name: Build and run host-only server tests
+          ninja --version
+      - name: Configure, build and run CUDA-free host tests (CTest cpu)
         run: |
-          g++ -std=c++20 -O2 -Wall -Wextra -pthread -Isrc \
-            src/server/test_server_host.cpp \
-            src/server/tokenizer.cpp \
-            src/server/prefix_anchor_cache.cpp \
-            src/server/http_server.cpp \
-            src/vision/image_io.cpp \
-            -o citrus_server_host_test
-          ./citrus_server_host_test --tiktoken bench/tiktoken.model
-      - name: Build and run host-only M5 sampler tests
-        run: |
-          g++ -std=c++20 -O2 -Wall -Wextra -pthread -Isrc \
-            src/m5/m5_sampler.cpp \
-            bench/test_m5_sampler.cpp \
-            -o citrus_m5_sampler_test
-          ./citrus_m5_sampler_test
+          set -euo pipefail
+          cmake --preset host-only
+          cmake --build --preset host-only
+          ctest --test-dir build/host-only -L cpu --output-on-failure
       - name: Shell syntax check (scripts/*.sh)
         run: |
           set -euo pipefail
@@ -40,19 +38,14 @@ jobs:
             bash -n "$f"
           done
       - name: ShellCheck (scripts/*.sh)
-        run: |
-          set -euo pipefail
-          if ! command -v shellcheck >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y shellcheck
-          fi
-          shellcheck scripts/*.sh
+        run: shellcheck scripts/*.sh
       - name: Python compile check
         run: |
           set -euo pipefail
           python3 -m py_compile \
             tools/citrus_monitor.py \
             scripts/check_public_hygiene.py \
+            scripts/check_ptxas_spills.py \
             scripts/make_social_preview.py \
             scripts/make_track3_charts.py
       - name: Private-marker leak guard
@@ -61,3 +54,22 @@ jobs:
         run: python3 scripts/check_public_hygiene.py cmake
       - name: Markdown relative-link and anchor check
         run: python3 scripts/check_public_hygiene.py links
+
+  host-sanitizers:
+    runs-on: ubuntu-latest
+    env:
+      ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install host tooling
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y ninja-build
+      - name: Configure, build and run host tests under ASan + UBSan + LSan
+        run: |
+          set -euo pipefail
+          cmake --preset host-asan
+          cmake --build --preset host-asan
+          ctest --test-dir build/host-asan -L cpu --output-on-failure

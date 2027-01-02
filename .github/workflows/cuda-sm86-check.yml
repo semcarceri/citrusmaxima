@@ -1,0 +1,37 @@
+name: CUDA sm_86 compile + spill ratchet (manual)
+
+# Manual-only by design: installing the CUDA toolkit and compiling every
+# CUDA/sm_86 target is heavy for free ubuntu-latest runners (several GB of
+# container image + build output, plus long compile time). This workflow is
+# kept off pull_request so PRs never become flaky; run it via workflow_dispatch
+# on ubuntu-latest or promote it to a self-hosted CUDA runner for PR gating.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cuda-sm86-compile:
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.8.1-devel-ubuntu24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y --no-install-recommends cmake ninja-build python3 git
+      - name: Configure CUDA sm_86 build
+        run: |
+          set -euo pipefail
+          cmake --preset cuda-sm86 -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
+      - name: Build CUDA targets and capture ptxas -v log
+        run: |
+          set -euo pipefail
+          cmake --build --preset cuda-sm86 -j "$(nproc)" 2>&1 | tee build_cuda_sm86.log
+      - name: Enforce zero ptxas spills
+        run: |
+          set -euo pipefail
+          python3 scripts/check_ptxas_spills.py build_cuda_sm86.log --require-records

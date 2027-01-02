@@ -1,5 +1,6 @@
 #include "format/gguf_loader.h"
 
+#include "common/env_helpers.h"
 #include "common/half.h"
 #include "m5/m5_quant.h"
 
@@ -561,10 +562,8 @@ bool GgufFile::map_shard(const std::string& path, Shard& s, std::string& err) {
         return false;
     }
     const size_t fsize = size_t(st.st_size);
-    const char* ah_env = std::getenv("M5_GGUF_ANON_HUGE");
-    const bool anon_huge =
-        ah_env && !(std::strcmp(ah_env, "0") == 0 || std::strcmp(ah_env, "off") == 0) &&
-        fsize >= (size_t(64) << 20);
+    const bool anon_huge = q4::get_env_bool("m5_gguf_anon_huge", false) &&
+                           fsize >= (size_t(64) << 20);
     if (anon_huge) {
         // Anonymous 2 MiB THP copy: file-backed MADV_HUGEPAGE is a no-op on
         // this ext4 setup (FilePmdMapped stays 0); the copy gives real huge
@@ -612,8 +611,7 @@ bool GgufFile::map_shard(const std::string& path, Shard& s, std::string& err) {
         return false;
     }
     {
-        const char* hp = std::getenv("M5_HUGEPAGE");
-        const bool on = !(hp && (std::strcmp(hp, "0") == 0 || std::strcmp(hp, "off") == 0));
+        const bool on = q4::get_env_bool("m5_hugepage", true);
         // Advisory: file-backed THP works only when the kernel/fs supports
         // read-only THP for the mapping; harmless no-op otherwise.
         if (on) (void)::madvise(m, fsize, MADV_HUGEPAGE);

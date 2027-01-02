@@ -524,15 +524,44 @@ compiled functions.
 
 ## Server and API layer
 
-`src/server/` contains a POSIX-socket, dependency-free HTTP server for Qwen4;
-`src/m5/m5_server.cpp` implements the matching Mistral 5 server; and
-`src/mg/mg_server.cpp` implements the Muse Glimmer 1.5 server
-(`:8090`, `engine: "mg"`):
+All three model families share one dependency-free POSIX-socket serving stack
+under `src/server/`:
+
+- `q4::HttpServer` (`http_server.{h,cpp}`) — HTTP/1.1 transport, chunked SSE,
+  `OPTIONS`/CORS, `Host` header DNS-rebinding guard, constant-time Bearer auth
+  hooks and route dispatch.
+- `q4::CitrusServer` — endpoint routing, single-sequence request loop, tokenizer
+  integration, prefix-anchor cache/restore, stop/tool/reasoning parsing, usage
+  and timing assembly, `/stats` + Prometheus `/metrics` generation.
+- `IGenerationBackend` (`http_server.h`) — family engine adapter interface
+  (`generate`, multimodal preparation, capabilities, stats snapshot,
+  `requires_auth`, prefix-state bridge). `ChatDialect` (`chat_dialect.{h,cpp}`)
+  declares each family's reasoning efforts, EOS/control markers, reasoning/tool
+  markers, prefix-anchor support and vision flag; request-boundary
+  `ITokenizer` / `IChatProtocol` contracts unify BPE (Qwen4) and Tekken
+  (Mistral 5) encoding, chat rendering and tool parsing.
+- `RuntimeOptions` (`src/common/runtime_options.{h,cpp}`) — typed option
+  registry (name, type, default, env var + legacy aliases, CLI flag, validation,
+  stability tier, secret redaction, config hash) shared by all three servers;
+  no direct `getenv` calls outside the options module.
+- `citrus serve <model>` (`citrus_serve.{h,cpp}`, `citrus_serve_main.cpp`) —
+  host-only unified front door. It auto-detects `qwen4` / `mistral5` /
+  `muse_glimmer` from GGUF `general.architecture` (`qwen4*`, `nemochonk` /
+  `mistral*`, `muse*` / `gemma*`), safetensors `config.json`, or directory scan,
+  then `execv`s the family binary with translated argv/env (including
+  `--vram-cap-mib` / `--vram-budget-mib` → `CITRUS_VRAM_CAP_MIB` /
+  `CITRUS_VRAM_BUDGET_MIB`; `--dry-run-dispatch` prints the JSON plan).
+- The three family binaries remain as thin CLI entry points
+  (`citrus_server`, `citrus_m5_server` 324 lines, `citrus_mg_server` 311 lines)
+  that resolve options via `RuntimeOptions`, initialize their `IGenerationBackend`
+  and run the shared `q4::HttpServer` + `q4::CitrusServer`.
+
+HTTP surface shared by all three families:
 
 - `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`,
-  `POST /v1/completions`, `GET /stats` + `GET /v1/stats`; Qwen4 and Muse
-  Glimmer also serve Prometheus `GET /metrics` (Muse Glimmer exposes
-  request/token/stop/queue counters + spec/kv gauges).
+  `POST /v1/completions`, `GET /stats` + `GET /v1/stats`, and Prometheus
+  `GET /metrics` (`text/plain; version=0.0.4`, unified `citrusmaxima_*`
+  gauges/counters across Qwen4, Mistral 5 and Muse Glimmer 1.5).
 - SSE streaming with usage, `reasoning_content`, `tool_calls`, stop strings and
   strict `tool_choice` handling; opt-in CORS headers (`--cors-origin`,
   default off) and `OPTIONS` preflight (`204`); shared `Host` header
@@ -540,7 +569,10 @@ compiled functions.
   from `src/common/http_security.h`.
 - Qwen4 chat template encoder matching the reference tokenizer/template
   semantics (reasoning effort, tools, system prompts, multimodal placeholders,
-  tool-result ordering); Mistral 5 Tekken tokenizer/chat template and Pixtral
+  tool-result ordering); `preserve_thinking` defaults to `true` matching the
+  GGUF `chat_template` so historical assistant reasoning is retained across
+  user turns (explicit `preserve_thinking: false` strips it before the last
+  user turn). Mistral 5 Tekken tokenizer/chat template and Pixtral
   multimodal preparation.
 - Prefix anchor cache (`O8`): Qwen4 snapshots GDN/PLE state at periodic
   positions (default 2,048-token stride, default 8 anchors) and restores the
@@ -551,9 +583,14 @@ compiled functions.
   cache fields in `/stats`.
 - Optional constant-time Bearer authentication on all three servers:
   Qwen4 (`Q4_API_KEY` / `--api-key`, protecting `/v1/*` and `/stats`),
-  Mistral 5 (`M5_API_KEY` / `--api-key`) and Muse Glimmer 1.5 (`MG_API_KEY` /
-  `--api-key`); `/health` stays public, and non-loopback M5/MG launcher binds
-  require a key. Qwen4 defaults to loopback.
+  Mistral 5 (`M5_API_KEY` / `--api-key`, protecting `/v1/*` and `/metrics`;
+  `/health`, `/stats`, `/v1/stats` stay public) and Muse Glimmer 1.5
+  (`MG_API_KEY` / `--api-key`, protecting generation routes; `/health`,
+  `/stats`, `/v1/stats`, `/metrics`, `/v1/models` stay public); `/health`
+  stays public on all, and non-loopback M5/MG launcher binds require a key.
+  Qwen4 defaults to loopback. `--vram-cap-mib` (committed `cudaMalloc` +
+  `cudaMemset` pad) and `--vram-budget-mib` (planner budget) are accepted by
+  every family server and forwarded by `citrus serve`.
 - Local image file paths and `file://` URLs are refused by default in
   `q4::vision::resolve_image_ref_bytes`; `--image-root <dir>` enables a
   canonicalized, symlink-resolved containment check and errors never echo
@@ -582,9 +619,9 @@ the full HTTP contract.
 | `src/mg/` | Muse Glimmer 1.5 30B engine (isolated, graduated M7/v1.1, M8 live-session pack): GGUF loader/quant, W8A8 coarse-group INT8-TC prefill (+ blocked FP16 fallback, q_skip CTA alignment), GQA TC attention, lane-16 decode, fsr verify, live DFlash-2 stochastic/greedy + persistent order-16 suffix speculation, host-RAM incremental prefix cache, dynamic zero-idle vision, `mg_server` (`:8090`, `0.1.0-m8`) |
 | `src/cli/` | Qwen4 CLI (`citrus_cli`) |
 | `src/vision/` | Image decode, resize, Qwen4 vision model and CUDA encoder |
-| `src/server/` | Qwen4 HTTP server, tokenizer/chat encoder, prefix cache |
+| `src/server/` | Unified `q4::HttpServer` + `q4::CitrusServer`, `IGenerationBackend`/`ChatDialect`, tokenizer/chat contracts, `citrus serve` front door, prefix anchor cache |
 | `src/spec/` | Suffix matcher and tree builder |
-| `src/common/` | CPU dispatch, half helpers, doorbell, shared HTTP security helpers (`http_security.h`), shared primitives |
+| `src/common/` | Typed `RuntimeOptions` registry, CPU dispatch, half helpers, doorbell, shared HTTP security helpers (`http_security.h`), shared primitives |
 | `src/reference/` | CPU reference paths used by tests |
 | `tools/` | Pomelo Terminal Cockpit Dashboard v2 and brand-asset generators |
 | `scripts/` | Build, download, launch/stop scripts and public hygiene checks |
