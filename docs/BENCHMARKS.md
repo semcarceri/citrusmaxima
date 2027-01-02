@@ -134,26 +134,26 @@ GGUF bpw is computed from exact tensor payload bytes and element counts in the G
 
 | Engine | 4K | 16K | 32K | 64K | 128K | 256K |
 |---|---:|---:|---:|---:|---:|---:|
-| **CitrusMaxima Q3_K (DFlash2+suffix)** | 2,779.3 | 2,772.8 | 2,804.9 | 2,791.5 | 2,736.2 | 2,494.9 |
-| **CitrusMaxima EXL3 4.17bpw (DFlash2+suffix)** | 2,203.1 | 2,208.1 | 2,154.7 | 2,085.4 | 1,956.0 | — |
-| QEngine A-KF plain | 3,694.3 | 3,586.9 | 3,488.2 | 3,331.4 | 3,040.9 | — |
+| CitrusMaxima Q3_K (DFlash2+suffix) | 2,779.3 | 2,772.8 | 2,804.9 | 2,791.5 | 2,736.2 | 2,494.9 |
+| CitrusMaxima EXL3 4.17bpw (DFlash2+suffix) | 2,203.1 | 2,208.1 | 2,154.7 | 2,085.4 | 1,956.0 | — |
+| QEngine A-KF plain | **3,694.3** | **3,586.9** | **3,488.2** | 3,331.4 | 3,040.9 | — |
 | QEngine A-KF MTP | 3,606.3 | 3,534.9 | 3,446.6 | 3,300.2 | 3,019.6 | — |
 | QEngine A-KF DFlash2 | 3,438.7 | 3,373.7 | 3,294.1 | 3,164.6 | 2,904.0 | — |
 | Stock Seppia v0.8.5 (DFlash2) | 3,565.2 | 3,566.9 | 2,169.4 | 914.8 | 669.4 | — |
 | Stock Strata 0.1.94 (UD-Q4_K_XL, spec 4) | 2,056.1 | 2,208.5 | 1,913.5 | 1,804.1 | 1,645.2 | — |
 | Stock llama.cpp b13735 (plain, KV q8_0) | 1,676.5 | 2,154.9 | 2,161.9 | 2,110.5 | 1,980.8 | — |
-| Basalt-Ampere v0.12.0 (Q3_K→.basalt, DFlash2) | 2,921.5 | 3,373.5 | 3,391.6 | 3,618.5 | 3,593.1 | 3,478.1 |
+| Basalt-Ampere v0.12.0 (Q3_K→.basalt, DFlash2) | 2,921.5 | 3,373.5 | 3,391.6 | **3,618.5** | **3,593.1** | **3,478.1** |
 
 ### 3.4 Context scaling — Decode tok/s (128 generated tokens)
 
 | Engine | 4K | 16K | 32K | 64K | 128K | 256K |
 |---|---:|---:|---:|---:|---:|---:|
-| **CitrusMaxima Q3_K (DFlash2+suffix)** | 155.3 | 167.0 | 157.2 | 147.7 | 166.2 | 120.0 |
-| **CitrusMaxima EXL3 4.17bpw (DFlash2+suffix)** | 138.3 | 137.7 | 120.1 | 104.0 | 120.7 | — |
+| CitrusMaxima Q3_K (DFlash2+suffix) | **155.3** | **167.0** | **157.2** | 147.7 | **166.2** | **120.0** |
+| CitrusMaxima EXL3 4.17bpw (DFlash2+suffix) | 138.3 | 137.7 | 120.1 | 104.0 | 120.7 | — |
 | QEngine A-KF plain | 61.7 | 73.9 | 66.9 | 58.8 | 51.2 | — |
 | QEngine A-KF MTP | 77.8 | 93.1 | 70.9 | 78.3 | 62.9 | — |
 | QEngine A-KF DFlash2 | 72.7 | 93.6 | 73.2 | 74.0 | 55.0 | — |
-| Stock Seppia v0.8.5 (DFlash2) | 153.4 | 137.3 | 149.0 | 158.5 | 138.3 | — |
+| Stock Seppia v0.8.5 (DFlash2) | 153.4 | 137.3 | 149.0 | **158.5** | 138.3 | — |
 | Stock Strata 0.1.94 (UD-Q4_K_XL, spec 4) | 66.6 | 65.7 | 62.6 | 61.0 | 57.8 | — |
 | Stock llama.cpp b13735 (plain, KV q8_0) | 58.9 | 57.0 | 57.5 | 55.5 | 52.5 | — |
 | Basalt-Ampere v0.12.0 (Q3_K→.basalt, DFlash2) | 91.6 | 99.3 | 101.1 | 88.1 | 83.4 | 99.3 |
@@ -176,15 +176,15 @@ GGUF bpw is computed from exact tensor payload bytes and element counts in the G
 
 | Engine | Decode 64K / 4K | Decode 128K / 4K | Decode 256K / 4K | Prefill 64K / 4K | Prefill 128K / 4K | Prefill 256K / 4K |
 |---|---:|---:|---:|---:|---:|---:|
-| CitrusMaxima Q3_K (DFlash2+suffix) | 95.1% | 107.0% | 77.3% | 100.4% | 98.4% | 89.8% |
+| CitrusMaxima Q3_K (DFlash2+suffix) | 95.1% | **107.0%** | 77.3% | 100.4% | 98.4% | 89.8% |
 | CitrusMaxima EXL3 4.17bpw (DFlash2+suffix) | 75.2% | 87.3% | — | 94.7% | 88.8% | — |
 | QEngine A-KF plain | 95.2% | 83.1% | — | 90.2% | 82.3% | — |
 | QEngine A-KF MTP | 100.7% | 80.9% | — | 91.5% | 83.7% | — |
 | QEngine A-KF DFlash2 | 101.7% | 75.7% | — | 92.0% | 84.5% | — |
-| Stock Seppia v0.8.5 (DFlash2) | 103.4% | 90.2% | — | 25.7% | 18.8% | — |
+| Stock Seppia v0.8.5 (DFlash2) | **103.4%** | 90.2% | — | 25.7% | 18.8% | — |
 | Stock Strata 0.1.94 (UD-Q4_K_XL, spec 4) | 91.7% | 86.8% | — | 87.7% | 80.0% | — |
-| Stock llama.cpp b13735 (plain, KV q8_0) | 94.3% | 89.1% | — | 125.9% | 118.2% | — |
-| Basalt-Ampere v0.12.0 (Q3_K→.basalt, DFlash2) | 96.2% | 91.0% | 108.4% | 123.9% | 123.0% | 119.1% |
+| Stock llama.cpp b13735 (plain, KV q8_0) | 94.3% | 89.1% | — | **125.9%** | 118.2% | — |
+| Basalt-Ampere v0.12.0 (Q3_K→.basalt, DFlash2) | 96.2% | 91.0% | **108.4%** | 123.9% | **123.0%** | **119.1%** |
 
 ### 3.7 Quality gates (final locked builds)
 
@@ -243,11 +243,11 @@ GGUF bpw is computed from exact tensor payload bytes and element counts in the G
 
 | Engine | 1K | 4K | 8K | 16K | 32K | 64K | 128K | 200K |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **CitrusMaxima M5 IQ3_S (MTP-3+suffix)** | 381.3 | 1,186.6 | 1,630.2 | 1,992.3 | 2,178.3 | 2,368.0 | 2,248.0 | 2,046.5 |
-| **CitrusMaxima M5 IQ3_XXS (MTP-3+suffix)** | 402.5 | 1,172.1 | 1,641.4 | 1,999.7 | 2,209.4 | 2,372.4 | 2,256.6 | 2,062.1 |
+| CitrusMaxima M5 IQ3_S (MTP-3+suffix) | 381.3 | 1,186.6 | 1,630.2 | 1,992.3 | 2,178.3 | 2,368.0 | 2,248.0 | 2,046.5 |
+| CitrusMaxima M5 IQ3_XXS (MTP-3+suffix) | **402.5** | 1,172.1 | 1,641.4 | **1,999.7** | 2,209.4 | **2,372.4** | 2,256.6 | **2,062.1** |
 | Stock llama.cpp b13735 (plain) | 236.4 | 579.8 | 607.6 | 618.2 | 606.0 | 581.9 | 539.5 | — |
 | Stock Seppia v0.8.5 (MTP) | 379.1 | 820.6 | 883.9 | 977.2 | 1,011.7 | 1,054.4 | fail | — |
-| Public NInfer-all MXFP4 (MTP-2+lookup-8) | 387.2 | 1,208.0 | 2,250.8 | 1,890.5 | 2,213.1 | 2,344.4 | 2,424.7 | — |
+| Public NInfer-all MXFP4 (MTP-2+lookup-8) | 387.2 | **1,208.0** | **2,250.8** | 1,890.5 | **2,213.1** | 2,344.4 | **2,424.7** | — |
 | Basalt-Ampere v0.12.0 (M5 IQ3_S→.basalt, plain) | 257.6 | 930.9 | 1,596.7 | 1,878.2 | 1,988.0 | 1,879.9 | 1,962.5 | 1,886.9 |
 | QEngine 2.7.3 M5 MXFP4 (MTP-5+lookup) | 369.5 | 642.0 | 653.9 | 837.2 | 978.3 | 1,082.6 | 1,120.6 | — |
 | QEngine 2.7.3 M5 MXFP4 (plain) | 381.5 | 654.3 | 663.3 | 848.4 | 993.8 | 1,084.5 | 1,121.7 | — |
@@ -256,8 +256,8 @@ GGUF bpw is computed from exact tensor payload bytes and element counts in the G
 
 | Engine | 1K | 4K | 8K | 16K | 32K | 64K | 128K | 200K |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **CitrusMaxima M5 IQ3_S (MTP-3+suffix)** | 84.9 | 76.8 | 72.5 | 82.6 | 74.2 | 72.2 | 70.4 | 67.8 |
-| **CitrusMaxima M5 IQ3_XXS (MTP-3+suffix)** | 91.1 | 80.6 | 76.8 | 70.3 | 75.2 | 73.6 | 67.1 | 63.2 |
+| CitrusMaxima M5 IQ3_S (MTP-3+suffix) | 84.9 | 76.8 | 72.5 | **82.6** | 74.2 | 72.2 | **70.4** | **67.8** |
+| CitrusMaxima M5 IQ3_XXS (MTP-3+suffix) | **91.1** | **80.6** | **76.8** | 70.3 | **75.2** | **73.6** | 67.1 | 63.2 |
 | Stock llama.cpp b13735 (plain) | 37.1 | 35.0 | 37.0 | 35.9 | 35.6 | 36.1 | 32.1 | — |
 | Stock Seppia v0.8.5 (MTP) | 33.1 | 32.7 | 30.3 | 31.8 | 36.2 | 32.3 | fail | — |
 | Public NInfer-all MXFP4 (MTP-2+lookup-8) | 47.2 | 44.4 | 44.9 | 47.3 | 44.8 | 44.8 | 39.0 | — |
@@ -283,13 +283,13 @@ GGUF bpw is computed from exact tensor payload bytes and element counts in the G
 | Engine | Decode 64K / 4K | Decode 128K / 4K | Decode 200K / 4K | Prefill 64K / 4K | Prefill 128K / 4K | Prefill 200K / 4K |
 |---|---:|---:|---:|---:|---:|---:|
 | CitrusMaxima M5 IQ3_S (MTP-3+suffix) | 93.9% | 91.6% | 88.2% | 199.6% | 189.5% | 172.5% |
-| CitrusMaxima M5 IQ3_XXS (MTP-3+suffix) | 91.3% | 83.3% | 78.4% | 202.4% | 192.5% | 175.9% |
-| Stock llama.cpp b13735 (plain) | 103.1% | 91.7% | — | 100.4% | 93.1% | — |
+| CitrusMaxima M5 IQ3_XXS (MTP-3+suffix) | 91.3% | 83.3% | 78.4% | **202.4%** | 192.5% | 175.9% |
+| Stock llama.cpp b13735 (plain) | **103.1%** | 91.7% | — | 100.4% | 93.1% | — |
 | Stock Seppia v0.8.5 (MTP) | 98.9% | fail | — | 128.5% | fail | — |
 | Public NInfer-all MXFP4 (MTP-2+lookup-8) | 100.9% | 87.9% | — | 194.1% | 200.7% | — |
-| Basalt-Ampere v0.12.0 (M5 IQ3_S→.basalt, plain) | 95.0% | 93.9% | 91.5% | 201.9% | 210.8% | 202.7% |
+| Basalt-Ampere v0.12.0 (M5 IQ3_S→.basalt, plain) | 95.0% | 93.9% | **91.5%** | 201.9% | **210.8%** | **202.7%** |
 | QEngine 2.7.3 M5 MXFP4 (MTP-5+lookup) | 83.5% | 92.3% | — | 168.6% | 174.5% | — |
-| QEngine 2.7.3 M5 MXFP4 (plain) | 97.5% | 94.7% | — | 165.8% | 171.4% | — |
+| QEngine 2.7.3 M5 MXFP4 (plain) | 97.5% | **94.7%** | — | 165.8% | 171.4% | — |
 
 *Prefill ratios above 100% are normal for Mistral 5: 4K prefill is dominated by per-request fixed overhead; throughput peaks at 64K and stays near 1.9–2.1K tok/s at 128K/200K.*
 
@@ -984,7 +984,7 @@ llama.cpp timing convention). All 35 cells completed with 0 errors.
 
 | Config | 4K | 16K | 32K | 64K | 128K | Peak VRAM 4K→128K (MiB) |
 |---|---:|---:|---:|---:|---:|---|
-| plain · fp16 KV | 795.3 | 784.5 | 751.0 | 704.0 | 626.1 | 10,233 → 11,969 |
+| plain · fp16 KV | **795.3** | **784.5** | **751.0** | **704.0** | **626.1** | 10,233 → 11,969 |
 | plain · q8_0 KV | 781.3 | 767.7 | 739.9 | 694.8 | 618.1 | 10,167 → 11,215 |
 | plain · q4_0 KV | 784.7 | 768.3 | 741.4 | 695.6 | 618.6 | 10,129 → 10,775 |
 | DFlash-2 · fp16 KV | 773.5 | 764.1 | 737.7 | 691.9 | 616.6 | 12,717 → 14,329 |
@@ -1002,8 +1002,8 @@ acceptance = accepted/total drafts):**
 | plain · fp16 KV | 25.34 | 24.63 | 24.08 | 23.50 | 22.37 | — |
 | plain · q8_0 KV | 23.61 | 22.26 | 20.75 | 18.32 | 14.84 | — |
 | plain · q4_0 KV | 23.60 | 22.25 | 20.78 | 18.33 | 14.81 | — |
-| DFlash-2 · fp16 KV | 29.93 | 35.07 | 27.19 | 32.84 | 29.23 | 78/712, 86/586, 75/754, 85/596, 83/614 |
-| DFlash-2 · q8_0 KV | 34.26 | 35.20 | 25.57 | 31.37 | 25.52 | 85/622, 87/571, 73/755, 85/592, 80/669 |
+| DFlash-2 · fp16 KV | 29.93 | 35.07 | **27.19** | **32.84** | **29.23** | 78/712, 86/586, 75/754, 85/596, 83/614 |
+| DFlash-2 · q8_0 KV | **34.26** | **35.20** | 25.57 | 31.37 | 25.52 | 85/622, 87/571, 73/755, 85/592, 80/669 |
 
 4K prose / 4K code decode tok/s: plain fp16 24.66 / 24.69; plain q8_0
 23.58 / 23.45; plain q4_0 23.57 / 23.52; DFlash fp16 **59.80 / 151.81**
