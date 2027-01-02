@@ -76,6 +76,11 @@ struct Backend {
     int (*validate_mul1)(const float* lut);
     // W7B: convert n FP32 values to IEEE binary16 (round-to-nearest-even).
     void (*f32_to_f16_host)(const float* src, uint16_t* dst, int n);
+    // Wave 8B I2: rows [o0, o0+nrows) of row-major FP16 matrix W[O][I] times
+    // M FP32 x vectors, each with the identical per-row K order/reduction to
+    // the backend's expert_forward_fp16 M=1 path. yr[m] receives nrows floats.
+    void (*fp16_linear_row_range)(const uint16_t* W, int I, int o0, int nrows, int M,
+                                  const float* const* xr, float* const* yr);
 };
 
 const Backend& backend_avx512();  // AVX-512 F/BW/VL/DQ/VNNI

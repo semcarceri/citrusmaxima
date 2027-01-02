@@ -240,6 +240,10 @@ struct GenStreamCallbacks {
     // unwinds prefill/decode promptly with GenResult::cancelled = true and
     // err = "cancelled" without resetting KV state or invalidating anchors.
     std::function<bool()> is_cancelled;
+    // Optional: called once after each decode round's emitted token batch
+    // (and once after the initial prefill token), so streaming transports can
+    // coalesce per-round output and refresh live stats without per-token work.
+    std::function<void()> on_round_flush;
 };
 
 struct BenchT8Result {

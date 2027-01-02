@@ -337,6 +337,61 @@ static void fp16_linear_mb_avx2(const uint16_t* __restrict__ W, int I, int O,
     }
 }
 
+template <int MB>
+static void fp16_linear_row_range_m_avx2(const uint16_t* __restrict__ W, int I, int o0,
+                                         int nrows, const float* const* __restrict__ xr,
+                                         float* const* __restrict__ yr) {
+    for (int o = o0; o < o0 + nrows; ++o) {
+        const uint16_t* __restrict__ row = W + size_t(o) * size_t(I);
+        __m256 acc_lo[MB], acc_hi[MB];
+#pragma unroll
+        for (int m = 0; m < MB; ++m) {
+            acc_lo[m] = _mm256_setzero_ps();
+            acc_hi[m] = _mm256_setzero_ps();
+        }
+        for (int i = 0; i < I; i += 16) {
+            const __m256 wl = _mm256_cvtph_ps(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + i)));
+            const __m256 wh = _mm256_cvtph_ps(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + i + 8)));
+#pragma unroll
+            for (int m = 0; m < MB; ++m) {
+                acc_lo[m] = _mm256_fmadd_ps(wl, _mm256_loadu_ps(xr[m] + i), acc_lo[m]);
+                acc_hi[m] = _mm256_fmadd_ps(wh, _mm256_loadu_ps(xr[m] + i + 8), acc_hi[m]);
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < MB; ++m) {
+            alignas(32) float t[16];
+            _mm256_store_ps(t, acc_lo[m]);
+            _mm256_store_ps(t + 8, acc_hi[m]);
+            yr[m][o - o0] = reduce16_lanes(t);
+        }
+    }
+}
+
+static void fp16_linear_row_range_avx2(const uint16_t* __restrict__ W, int I, int o0,
+                                       int nrows, int M, const float* const* __restrict__ xr,
+                                       float* const* __restrict__ yr) {
+    int m0 = 0;
+    while (m0 < M) {
+        const int rem = M - m0;
+        if (rem >= 4) {
+            fp16_linear_row_range_m_avx2<4>(W, I, o0, nrows, xr + m0, yr + m0);
+            m0 += 4;
+        } else if (rem == 3) {
+            fp16_linear_row_range_m_avx2<3>(W, I, o0, nrows, xr + m0, yr + m0);
+            m0 += 3;
+        } else if (rem == 2) {
+            fp16_linear_row_range_m_avx2<2>(W, I, o0, nrows, xr + m0, yr + m0);
+            m0 += 2;
+        } else {
+            fp16_linear_row_range_m_avx2<1>(W, I, o0, nrows, xr + m0, yr + m0);
+            m0 += 1;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Direct EXL3 linear (16x16 trellis tiles), AVX2 8-lane halves.
 // ---------------------------------------------------------------------------
@@ -999,6 +1054,7 @@ const Backend kBackend = {
     be_forward_fp16,
     validate_mul1_impl_avx2,
     be_f32_to_f16,
+    fp16_linear_row_range_avx2,
 };
 
 }  // namespace

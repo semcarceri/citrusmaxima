@@ -15,6 +15,16 @@
 namespace q4 {
 namespace {
 
+// Wave 8B: HC weight streams get a 256B L2 prefetch hint.
+__device__ __forceinline__ uint4 hc_ld_cs_l2_v4(const void* p) {
+    uint4 r;
+    asm volatile("ld.global.cs.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                 : "l"(p));
+    return r;
+}
+
+
 constexpr int kHC = 4, kE = 2048, kH = 8192, kR = 256;
 constexpr int kThreads = 256;
 constexpr int kWarps = kThreads / 32;
@@ -268,7 +278,7 @@ __global__ void __launch_bounds__(256, 2) hc_down_q8_kernel(
         const int b = ks + warp + it * kHcDownWarps;
         if (b < ke) {
             const size_t idx = tile_base + size_t(b);
-            wav[it] = ld_global_cs_v4_u32(wpack + idx * 32 + lane);
+            wav[it] = hc_ld_cs_l2_v4(wpack + idx * 32 + lane);
             wsv[it] = wsc_pack[idx * 8 + g];
         }
     }
@@ -398,7 +408,7 @@ __global__ void __launch_bounds__(256) hc_up_q8_kernel(
     for (int s = 0; s < 4; ++s) {
         const int tile_row = s * kColTiles + b;
         const size_t key = size_t(tile_row) * size_t(kNB) + size_t(kb);
-        wav[s] = ld_global_cs_v4_u32(up_pack + key * 32 + lane);
+        wav[s] = hc_ld_cs_l2_v4(up_pack + key * 32 + lane);
         wsc[s] = up_sc[key * 8 + g];
     }
     uint2 bv[kNT];
@@ -752,7 +762,7 @@ __global__ void __launch_bounds__(256, 3) hc_fused_q8_kernel(
             const int b = ks + warp + it * kHcDownWarps;
             if (b < ke) {
                 const size_t idx = tile_base + size_t(b);
-                wav[it] = ld_global_cs_v4_u32(down_pack + idx * 32 + lane);
+                wav[it] = hc_ld_cs_l2_v4(down_pack + idx * 32 + lane);
                 wsv[it] = down_sc[idx * 8 + g];
             }
         }
@@ -770,7 +780,7 @@ __global__ void __launch_bounds__(256, 3) hc_fused_q8_kernel(
                 const int bn = ks + warp + itn * kHcDownWarps;
                 if (bn < ke) {
                     const size_t idx = tile_base + size_t(bn);
-                    wav[itn] = ld_global_cs_v4_u32(down_pack + idx * 32 + lane);
+                    wav[itn] = hc_ld_cs_l2_v4(down_pack + idx * 32 + lane);
                     wsv[itn] = down_sc[idx * 8 + g];
                 }
             }
@@ -860,7 +870,7 @@ __global__ void __launch_bounds__(256, 3) hc_fused_q8_kernel(
             for (int s = 0; s < kUpPre; ++s) {
                 const int tile_row = s * kColTiles + b0;
                 const size_t key = size_t(tile_row) * size_t(kLoNB) + size_t(warp);
-                u_wav[s] = ld_global_cs_v4_u32(up_pack + key * 32 + lane);
+                u_wav[s] = hc_ld_cs_l2_v4(up_pack + key * 32 + lane);
                 u_wsc[s] = up_sc[key * 8 + g];
             }
         }
@@ -872,7 +882,7 @@ __global__ void __launch_bounds__(256, 3) hc_fused_q8_kernel(
                 for (int s = 0; s < kUpPre; ++s) {
                     const int tile_row = s * kColTiles + b;
                     const size_t key = size_t(tile_row) * size_t(kLoNB) + size_t(warp);
-                    u_wav[s] = ld_global_cs_v4_u32(up_pack + key * 32 + lane);
+                    u_wav[s] = hc_ld_cs_l2_v4(up_pack + key * 32 + lane);
                     u_wsc[s] = up_sc[key * 8 + g];
                 }
             }
@@ -922,7 +932,7 @@ __global__ void __launch_bounds__(256, 3) hc_fused_q8_kernel(
                     const int sn = s + kUpPre;
                     const int tile_row = sn * kColTiles + b;
                     const size_t key = size_t(tile_row) * size_t(kLoNB) + size_t(warp);
-                    u_wav[sn] = ld_global_cs_v4_u32(up_pack + key * 32 + lane);
+                    u_wav[sn] = hc_ld_cs_l2_v4(up_pack + key * 32 + lane);
                     u_wsc[sn] = up_sc[key * 8 + g];
                 }
                 const float2 ws = __half22float2(*reinterpret_cast<const __half2*>(&u_wsc[s]));
@@ -1192,7 +1202,7 @@ __global__ void __launch_bounds__(256, 3) hc_fused_q8_split_kernel(
             const int b = ks + warp + it * kHcDownWarps;
             if (b < ke) {
                 const size_t idx = tile_base + size_t(b);
-                wav[it] = ld_global_cs_v4_u32(down_pack + idx * 32 + lane);
+                wav[it] = hc_ld_cs_l2_v4(down_pack + idx * 32 + lane);
                 wsv[it] = down_sc[idx * 8 + g];
             }
         }
@@ -1210,7 +1220,7 @@ __global__ void __launch_bounds__(256, 3) hc_fused_q8_split_kernel(
                 const int bn = ks + warp + itn * kHcDownWarps;
                 if (bn < ke) {
                     const size_t idx = tile_base + size_t(bn);
-                    wav[itn] = ld_global_cs_v4_u32(down_pack + idx * 32 + lane);
+                    wav[itn] = hc_ld_cs_l2_v4(down_pack + idx * 32 + lane);
                     wsv[itn] = down_sc[idx * 8 + g];
                 }
             }
@@ -1303,7 +1313,7 @@ __global__ void __launch_bounds__(256, 3) hc_fused_q8_split_kernel(
             const int srow = 2 * h + s2;
             const int tile_row = srow * kColTiles + b;
             const size_t key = size_t(tile_row) * size_t(kLoNB) + size_t(warp);
-            u_wav[s2] = ld_global_cs_v4_u32(up_pack + key * 32 + lane);
+            u_wav[s2] = hc_ld_cs_l2_v4(up_pack + key * 32 + lane);
             u_wsc[s2] = up_sc[key * 8 + g];
         }
         const bool valid = g < TT;

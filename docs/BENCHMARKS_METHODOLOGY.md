@@ -1,6 +1,6 @@
 # Benchmark Methodology
 
-This page defines how CitrusMaxima v1.0 benchmarks were measured, labeled and compared. Every published table in [BENCHMARKS.md](BENCHMARKS.md) and every published number in the top-level [README.md](../README.md) comes from the **final locked Wave 6B + Wave 7A + Wave 7B run** under a single paired thermal-locked profile. **Projected or estimated values are never mixed with measured values, and capped and uncapped profiles are never mixed in the same table.**
+This page defines how CitrusMaxima benchmarks were measured, labeled and compared. Every published table in [BENCHMARKS.md](BENCHMARKS.md) and every published number in the top-level [README.md](../README.md) comes from the **final locked v1.0 Wave 6B + Wave 7A + Wave 7B runs plus the v1.1 Qwen4 `Q3_K` Wave 8 locked run** under a single paired thermal-locked profile. **Projected or estimated values are never mixed with measured values, and capped and uncapped profiles are never mixed in the same table.**
 
 Related references: [BENCHMARKS.md](BENCHMARKS.md) (result tables), [QUALITY.md](QUALITY.md) (quality gates), [MODELS.md](MODELS.md) (checkpoints/downloads), [SETUP.md](SETUP.md) (setup), [RELEASE_NOTES_v1.0.md](../RELEASE_NOTES_v1.0.md) (release summary) and `docs/assets/charts/` (six context-scaling charts: Track 1/2 v1.0 + Track 3 Muse Glimmer 1.5 M7 graduation).
 
@@ -15,8 +15,8 @@ Related references: [BENCHMARKS.md](BENCHMARKS.md) (result tables), [QUALITY.md]
 | CUDA / driver | CUDA 12.8 runtime, CUDA driver 13.2 (595.99.02), 13.x driver generation |
 | Concurrency | Batch 1; single sequence; queue `max_queue: 1` |
 | Telemetry | Continuous 0.5 s CPU/GPU/NVML sampling during every run |
-| Thermal discipline | 12 s cooldown between engines, 2 s between sessions; hard abort at CPU ≥ 91 °C for ≥ 2 s (never fired in the final recorded runs) |
-| Result timestamp | Track 1/2 `generated_utc 2026-12-31T22:36:22Z`; Track 3 M7 graduation `generated_utc 2027-01-02` (measurements 2027-01-01/02) |
+| Thermal discipline | 12 s cooldown between engines, 2 s between sessions; hard abort at CPU ≥ 91 °C for ≥ 2 s (never fired in the final recorded runs; the Qwen4 `Q3_K` Wave 8 locked 256K server run peaked at 91.0 °C, below the 2 s abort, and the 256K public cell uses the locked CLI run) |
+| Result timestamp | Track 1/2 v1.0 `generated_utc 2026-12-31T22:36:22Z`; Qwen4 `Q3_K` Wave 8 `generated_utc 2027-01-02T14:49:04Z`; Track 3 M7 graduation `generated_utc 2027-01-02` (measurements 2027-01-01/02) |
 
 ## 2. Measurement profile (single profile for the final release)
 
@@ -98,7 +98,7 @@ Public baselines are unmodified stock upstream releases (or source builds of the
 
 | Baseline | Version / identifier | Tracks | Checkpoint / notes |
 |---|---|---|---|
-| CitrusMaxima (subject) | v1.0 — Wave 7A Qwen4 Q3_K build (`citrus_server` sha256 `0797523eea87470f…`); Wave 7B Qwen4 EXL3 build (`citrus_server` sha256 `6255cad0409e51b0…`); Wave 6B M5 build (`citrus_m5_server` sha256 `9b3c6cd7e4343a23458b75da59f0dbcea0b6f8a99ef30e34412496c46cef2dc5`) | 1 & 2 | Qwen4 Q3_K, EXL3; M5 IQ3_S, IQ3_XXS |
+| CitrusMaxima (subject) | v1.1 Qwen4 Q3_K Wave 8 clean 5-target build (`citrus_server` sha256 `0a1b4ddecb8c296e…`, 3,691 ptxas records, 0 B spills); v1.0 Wave 7B Qwen4 EXL3 build (`citrus_server` sha256 `6255cad0409e51b0…`); Wave 6B M5 build (`citrus_m5_server` sha256 `9b3c6cd7e4343a23458b75da59f0dbcea0b6f8a99ef30e34412496c46cef2dc5`) | 1 & 2 | Qwen4 Q3_K, EXL3; M5 IQ3_S, IQ3_XXS |
 | Stock Seppia | v0.8.5 (stock public release, `seppia-linux-x86_64-cu128`) | 1 & 2 | Qwen4 Q3_K (DFlash2), M5 IQ3_S (MTP); M5 128K KV refusal |
 | Stock llama.cpp | 1.2.0-dev build `13735` (commit `fd36a77cf`), stock Linux CUDA 12.8 x64 | 1 & 2 | Qwen4 Q3_K (plain, `-fa on`, KV q8_0), M5 IQ3_S (plain) |
 | Stock Strata | `q4-lite 0.1.94` (stock public release, CUDA 12.9, `sm_60..120`) | 1 | UD-Q4_K_XL `.pack` + MTP spec 4; token generation only |
@@ -122,7 +122,7 @@ Final quality results are recorded in [QUALITY.md](QUALITY.md) and summarized he
 
 | Gate | Measured | Requirement | Status |
 |---|---:|---|---|
-| Qwen4 Q3_K WikiText-2 matched-slice PPL (8×2048, stride 1024) | **2.90975489** | ≤ 2.9112 | PASS |
+| Qwen4 Q3_K WikiText-2 matched-slice PPL (8×2048, stride 1024) | **2.90975489** (chunk 2048 & 4096) | ≤ 2.9112 | PASS |
 | Qwen4 Q3_K `det_2x` | True at essay128 / code256 / 64K | True | PASS |
 | Qwen4 EXL3 WikiText-2 matched-slice PPL (8×2048, stride 1024) | **2.91097674** | ≤ 2.9196 | PASS |
 | Qwen4 EXL3 `det_2x` | True at essay128 / 32K / 64K | True | PASS |
@@ -133,7 +133,7 @@ Final quality results are recorded in [QUALITY.md](QUALITY.md) and summarized he
 | Muse Glimmer 1.5 Track 3 WikiText-2 PPL `fp16` / `k8v4rot` | **6.986003** / **6.992948** (oracle 6.9891) | ≤ 7.0091 | PASS |
 | Muse Glimmer 1.5 Track 3 teacher-forced (prose128) | **63/63** (`fp16` protocol; `k8v4rot` 62/63 at one uncertain row) | 63/63 | PASS (documented) |
 | Muse Glimmer 1.5 Track 3 `det_2x` / NIAH `k8v4rot` | **True** / **9/9 PASS** | True / 9/9 | PASS |
-| Zero-spill CUDA kernels (all final builds) | **0 bytes spill stores/loads** (Track 3 M7/M8: 1,542 records, 7 targets) | 0 B | PASS |
+| Zero-spill CUDA kernels (all final builds) | **0 bytes spill stores/loads** (Track 3 M7/M8: 1,542 records, 7 targets; Qwen4 Q3_K Wave 8: 3,691 records, 5 targets) | 0 B | PASS |
 
 ## 8. Reproducing a table
 

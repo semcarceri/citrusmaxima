@@ -26,8 +26,8 @@ constexpr int kT1GateUpSplits = 8;  // 16 a-tiles per warp
 constexpr int kT1DownSplits = 2;    // 16 a-tiles per warp
 constexpr int kWarpsPerBlock = 4;
 constexpr int kMoeZeroRow = kMoeMaxRoutes;  // 128: zero sentinel row in hilo arrays
-constexpr int kMoePrefillMaxRoutes = 4096;  // T=512 * top-8 (single-pass path)
-constexpr int kMoeLargeMaxGroups = 1024;    // <= n_hot/32 + 256 active slots
+constexpr int kMoePrefillMaxRoutes = 5440;  // >= max pass routes (large) and T=512*8
+constexpr int kMoeLargeMaxGroups = 1280;    // <= n_hot/32 + 256 active slots
 // 2-term (hi,lo) pre-permuted layout: per 16-dim a-block 4 tid groups x
 // 4 uint32 words ([hi 2][lo 2] per lane as one 16B uint4); row strides 2048 / 512.
 constexpr int kHiLoGateWords = 2048;
@@ -386,7 +386,8 @@ __device__ __forceinline__ void moe_bucketize_body(
             }
         }
         if (lane == 0) {
-            slot->n_tasks = (mode0 == kColdModeInt8VnniSplit)
+            slot->n_tasks = (mode0 == kColdModeInt8VnniSplit ||
+                             mode0 == kColdModeFp16Split)
                                 ? ncl * kColdSplitSubTasks
                                 : ncl;
             slot->mode = mode_eff;
@@ -2183,7 +2184,10 @@ __global__ void __launch_bounds__(1) moe_wait_cold_kernel(
     const int n_cold = *n_cold_dev;
     if (n_cold <= 0 || doorbell == nullptr) return;
     // kColdModeFp16 uses one task per cold entry/task-group: n_tasks == n_cold.
-    const uint32_t n_tasks = ((mode & kColdModeBaseMask) == kColdModeInt8VnniSplit)
+    // kColdModeFp16Split expands each entry into kColdSplitSubTasks subtasks.
+    const int mode0 = mode & kColdModeBaseMask;
+    const uint32_t n_tasks = (mode0 == kColdModeInt8VnniSplit ||
+                              mode0 == kColdModeFp16Split)
                                  ? uint32_t(n_cold * kColdSplitSubTasks)
                                  : uint32_t(n_cold);
     const uint32_t seq = ld_acquire_sys_u32(&doorbell->ring_seq);
@@ -2277,7 +2281,10 @@ __global__ void __launch_bounds__(512) moe_combine_add_wait_t1_kernel(
         const int n_cold = *n_cold_dev;
         if (n_cold > 0 && doorbell != nullptr) {
             // kColdModeFp16 uses one task per cold entry/task-group: n_cold.
-            const uint32_t n_tasks = ((mode & kColdModeBaseMask) == kColdModeInt8VnniSplit)
+            // kColdModeFp16Split expands each entry into kColdSplitSubTasks subtasks.
+            const int mode0 = mode & kColdModeBaseMask;
+            const uint32_t n_tasks = (mode0 == kColdModeInt8VnniSplit ||
+                                      mode0 == kColdModeFp16Split)
                                          ? uint32_t(n_cold * kColdSplitSubTasks)
                                          : uint32_t(n_cold);
             const uint32_t seq = ld_acquire_sys_u32(&doorbell->ring_seq);
@@ -3280,7 +3287,7 @@ __global__ void __launch_bounds__(256) moe_prefill_large_plan_kernel(
     const int16_t* __restrict__ cold_slots, const int32_t* __restrict__ top_ids,
     MoeDevPtrs P, MoePassPlan* __restrict__ plan, int T, int layer, int cold_base,
     ColdDoorbell* __restrict__ doorbell, uint32_t* __restrict__ hilo_down_all,
-    int n_all_cap, int mode, uint32_t* __restrict__ proj_sentinel) {
+    int n_all_cap, int mode, uint32_t* __restrict__ proj_sentinel, int pass_cap) {
     __shared__ int s_hcnt[256];
     __shared__ int s_ccnt[256];
     __shared__ int s_hpos[256];
@@ -3335,7 +3342,7 @@ __global__ void __launch_bounds__(256) moe_prefill_large_plan_kernel(
         for (int s = 0; s < 256; ++s) {
             const int c = s_hcnt[s];
             if (c == 0) continue;
-            if (acc > 0 && acc + c > kMoeLargePassRoutes) {
+            if (acc > 0 && acc + c > pass_cap) {
                 if (p < kMoeLargeMaxPasses) { s_lo[p] = start; s_hi[p] = s; ++p; }
                 start = s;
                 acc = 0;
@@ -3886,11 +3893,13 @@ void gpu_moe_build_schedule_prefill_plan_launch(GpuMoeContext& ctx,
     if (T <= 0 || T * 8 > kMoeLargeMaxRoutes)
         throw std::runtime_error("gpu_moe_build_schedule_prefill_plan_launch: T out of range");
     const MoeDevPtrs P = prefill_dev_ptrs(ws);
+    const int pass_cap = ws->lp_max_routes > 0 ? ws->lp_max_routes : kMoeLargePassRoutes;
+    const int nall_cap = ws->lp_max_nall > 0 ? ws->lp_max_nall : kMoeLargeMaxRoutes;
     moe_prefill_large_plan_kernel<<<1, 256, 0, stream>>>(
         top_weights, hot_slots, cold_slots, top_ids, P, ws->pass_plan, T, layer, cold_base,
-        doorbell, ws->lp_hilo_down, kMoeLargeMaxRoutes, cold_mode,
-        ws->lp_proj_hilo ? ws->lp_proj_hilo + size_t(kMoeLargePassRoutes) * kHiLoGateWords
-                         : nullptr);
+        doorbell, ws->lp_hilo_down, nall_cap, cold_mode,
+        ws->lp_proj_hilo ? ws->lp_proj_hilo + size_t(pass_cap) * kHiLoGateWords : nullptr,
+        pass_cap);
     if (doorbell)
         moe_prefill_copy_doorbell_kernel<<<1, 256, 0, stream>>>(
             doorbell, P.plan_task_off, P.plan_entry_expert, P.plan_entry_token,
@@ -3911,10 +3920,10 @@ void gpu_moe_build_schedule_prefill_pass_launch(GpuMoeContext& ctx,
     (void)cold_slots;
     (void)top_ids;
     const MoeDevPtrs P = prefill_dev_ptrs(ws);
+    const int pass_cap = ws->lp_max_routes > 0 ? ws->lp_max_routes : kMoeLargePassRoutes;
     moe_prefill_large_pass_kernel<<<1, 256, 0, stream>>>(
         top_weights, hot_slots, P, ws->pass_plan, pass, T,
-        ws->lp_proj_hilo ? ws->lp_proj_hilo + size_t(kMoeLargePassRoutes) * kHiLoGateWords
-                         : nullptr);
+        ws->lp_proj_hilo ? ws->lp_proj_hilo + size_t(pass_cap) * kHiLoGateWords : nullptr);
 }
 
 int gpu_moe_prefill_npasses_sync(GpuMoeContext& ctx) {
@@ -3935,7 +3944,8 @@ void gpu_moe_launch_prefill_pass_dev(GpuMoeContext& ctx, const float* x_dev, int
     auto* ws = ctx.ws;
     if (!ws || !ws->lp_proj_hilo || !ws->lp_y_gate || !ws->lp_y_up || !ws->lp_hilo_down)
         throw std::runtime_error("gpu_moe_launch_prefill_pass_dev: large scratch not bound");
-    if (T <= 0 || T * 8 > kMoeLargeMaxRoutes || ws->lp_max_routes != kMoeLargePassRoutes)
+    if (T <= 0 || T * 8 > kMoeLargeMaxRoutes || ws->lp_max_routes <= 0 ||
+        ws->lp_max_routes > kMoeLargePassRoutes)
         throw std::runtime_error("gpu_moe_launch_prefill_pass_dev: dims mismatch");
     const int max_routes = ws->lp_max_routes;
     const int pf_zero_row = max_routes;
@@ -3999,7 +4009,7 @@ void gpu_moe_launch_prefill_down_dev(GpuMoeContext& ctx, int T, int col_block,
     subprof_begin("moe.down", stream);
     grouped_down_mma_block_kernel<<<down_blocks, 128, 0, stream>>>(
         ctx.w.down_trellis, ws->lp_hilo_down, ws->dn_group_slot, ws->dn_group_offset,
-        ws->dn_group_routes, ws->n_down_groups, ws->lp_partial, kMoeLargeMaxRoutes, b_base,
+        ws->dn_group_routes, ws->n_down_groups, ws->lp_partial, ws->lp_max_nall, b_base,
         b_per, W);
     subprof_end("moe.down", stream);
 }
@@ -4053,8 +4063,8 @@ void gpu_moe_bind_prefill_scratch(GpuMoeContext& ctx, const MoePrefillScratch& s
         if (!sc.lp_proj_hilo || !sc.lp_y_gate || !sc.lp_y_up || !sc.lp_partial ||
             !sc.lp_hilo_down)
             throw std::runtime_error("gpu_moe_bind_prefill_scratch: partial large binding");
-        if (sc.lp_max_routes != kMoeLargePassRoutes ||
-            sc.lp_max_nall != kMoeLargeMaxRoutes ||
+        if (sc.lp_max_routes < 1 || sc.lp_max_routes > kMoeLargePassRoutes ||
+            sc.lp_max_nall < 1 || sc.lp_max_nall > kMoeLargeMaxRoutes ||
             sc.lp_col_block != kMoeLargeColBlock)
             throw std::runtime_error("gpu_moe_bind_prefill_scratch: large scratch dims mismatch");
     }

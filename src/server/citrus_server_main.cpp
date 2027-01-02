@@ -477,6 +477,9 @@ public:
             scb.is_cancelled = [&]() -> bool {
                 return cb.is_cancelled ? cb.is_cancelled() : false;
             };
+            scb.on_round_flush = [&]() {
+                if (cb.on_round_flush) cb.on_round_flush();
+            };
             if (!engine_.run_gen_stream_mm(prep.expanded_tokens, payload->mm, req.max_tokens,
                                            req.resume_prefix_len, req.capture_positions, scb,
                                            res, err, sp)) {
@@ -522,6 +525,9 @@ public:
         };
         scb.is_cancelled = [&]() -> bool {
             return cb.is_cancelled ? cb.is_cancelled() : false;
+        };
+        scb.on_round_flush = [&]() {
+            if (cb.on_round_flush) cb.on_round_flush();
         };
         if (!engine_.run_gen_stream(req.prompt_tokens, req.max_tokens, req.resume_prefix_len,
                                     req.capture_positions, scb, res, err, sp)) {
@@ -687,7 +693,7 @@ void print_usage() {
         "  --suffix-min-match N --spec-tree 0|1 --spec-tokens 4|8|16 --spec-adaptive 0|1\n"
         "  --max-seq-len N            context capacity (default 8192)\n"
         "  --kv-mode <mode>           k6v4rot (default) | int8 | q4rot | ...\n"
-        "  --hybrid-mode int8|direct  --expert-profile <path> --chunk 1..1024\n"
+        "  --hybrid-mode int8|direct  --expert-profile <path> --chunk 1..4096\n"
         "  --prefix-anchors N         O8 host prefix anchors (default 8, 0 disables)\n"
         "  --anchor-stride N          periodic anchor stride tokens (default 2048)\n"
         "  --default-max-tokens N     default max_tokens (default 512)\n"

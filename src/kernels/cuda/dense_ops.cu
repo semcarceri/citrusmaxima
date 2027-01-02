@@ -974,7 +974,7 @@ __global__ void __launch_bounds__(128) f16_router_linear_kernel(
     constexpr int O = 257;
     constexpr int I = Qwen4Config::kHidden;  // 2048
     constexpr int kSplits = 4;
-    constexpr int kRows = 4;
+    constexpr int kRows = 1;
     constexpr int kChunks = I / 256;  // 8
     __shared__ float sp[kRows][kSplits][TT];
     const int tid = threadIdx.x;
@@ -3138,7 +3138,7 @@ void router_shared_launch(const uint16_t* router_f16, const SharedGpu& w,
 void router_linear_launch(const uint16_t* router_gate_f16, const float* x, int T,
                           RouterSharedScratch& s, cudaStream_t stream) {
     subprof_begin("rs.router_linear", stream);
-    const int rblocks = (257 + 3) / 4;  // 65 blocks x 4 rows, 128 threads (4 warps)
+    const int rblocks = 257;  // 257 blocks x 1 row, 128 threads (4 warps)
     switch (T) {
         case 1: f16_router_linear_kernel<1><<<rblocks, 128, 0, stream>>>(router_gate_f16, x, s.router_gate_out); break;
         case 2: f16_router_linear_kernel<2><<<rblocks, 128, 0, stream>>>(router_gate_f16, x, s.router_gate_out); break;
@@ -3205,11 +3205,10 @@ void shared_expert_fused_launch(const SharedGpu& w, const float* x,
 // moe_combine_add kernel launch. Requires out [T][2048], combine_partial
 // [T*8][2048].
 template <int TT>
-static void launch_shared_q8_combine_q8(const SharedGpu& w, const float* x,
-                                        const RouterSharedScratch& s,
-                                        const DenseScratch& dense, const float* partial,
-                                        float* out, cudaStream_t stream) {
-    const float* gate_vals = s.router_gate_out + 256;
+static void launch_shared_q8_combine_gate_up_q8(const SharedGpu& w, const float* x,
+                                                const RouterSharedScratch& s,
+                                                const DenseScratch& dense,
+                                                cudaStream_t stream) {
     subprof_begin("rs.shared.gate_up", stream);
     if constexpr (TT > 8)
         q8_quantize_launch(x, TT, Qwen4Config::kHidden, dense, stream);
@@ -3220,6 +3219,14 @@ static void launch_shared_q8_combine_q8(const SharedGpu& w, const float* x,
         reinterpret_cast<const uint32_t*>(w.up.scale), Qwen4Config::kHidden,
         Qwen4Config::kHidden / 32, x, dense.bpack, dense.bscale, s.sh_hidden);
     subprof_end("rs.shared.gate_up", stream);
+}
+
+template <int TT>
+static void launch_shared_q8_combine_down_q8(const SharedGpu& w,
+                                             const RouterSharedScratch& s,
+                                             const DenseScratch& dense, const float* partial,
+                                             float* out, cudaStream_t stream) {
+    const float* gate_vals = s.router_gate_out + 256;
     subprof_begin("rs.shared.down", stream);
     if constexpr (TT <= 8) {
         q8_down_gated_kernel<TT, Q8, true><<<Qwen4Config::kHidden / 16, 256, 0, stream>>>(
@@ -3238,32 +3245,65 @@ static void launch_shared_q8_combine_q8(const SharedGpu& w, const float* x,
     subprof_end("rs.shared.down", stream);
 }
 
+void shared_expert_fused_combine_gate_up_launch(const SharedGpu& w, const float* x,
+                                                const RouterSharedScratch& s,
+                                                const DenseScratch& dense, int T,
+                                                cudaStream_t stream) {
+    switch (T) {
+        case 1: launch_shared_q8_combine_gate_up_q8<1>(w, x, s, dense, stream); break;
+        case 2: launch_shared_q8_combine_gate_up_q8<2>(w, x, s, dense, stream); break;
+        case 3: launch_shared_q8_combine_gate_up_q8<3>(w, x, s, dense, stream); break;
+        case 4: launch_shared_q8_combine_gate_up_q8<4>(w, x, s, dense, stream); break;
+        case 5: launch_shared_q8_combine_gate_up_q8<5>(w, x, s, dense, stream); break;
+        case 6: launch_shared_q8_combine_gate_up_q8<6>(w, x, s, dense, stream); break;
+        case 7: launch_shared_q8_combine_gate_up_q8<7>(w, x, s, dense, stream); break;
+        case 8: launch_shared_q8_combine_gate_up_q8<8>(w, x, s, dense, stream); break;
+        case 9: launch_shared_q8_combine_gate_up_q8<9>(w, x, s, dense, stream); break;
+        case 10: launch_shared_q8_combine_gate_up_q8<10>(w, x, s, dense, stream); break;
+        case 11: launch_shared_q8_combine_gate_up_q8<11>(w, x, s, dense, stream); break;
+        case 12: launch_shared_q8_combine_gate_up_q8<12>(w, x, s, dense, stream); break;
+        case 13: launch_shared_q8_combine_gate_up_q8<13>(w, x, s, dense, stream); break;
+        case 14: launch_shared_q8_combine_gate_up_q8<14>(w, x, s, dense, stream); break;
+        case 15: launch_shared_q8_combine_gate_up_q8<15>(w, x, s, dense, stream); break;
+        case 16: launch_shared_q8_combine_gate_up_q8<16>(w, x, s, dense, stream); break;
+        default: break;
+    }
+}
+
+void shared_expert_fused_combine_down_launch(const SharedGpu& w,
+                                             const RouterSharedScratch& s,
+                                             const DenseScratch& dense, int T,
+                                             const float* partial, float* out,
+                                             cudaStream_t stream) {
+    switch (T) {
+        case 1: launch_shared_q8_combine_down_q8<1>(w, s, dense, partial, out, stream); break;
+        case 2: launch_shared_q8_combine_down_q8<2>(w, s, dense, partial, out, stream); break;
+        case 3: launch_shared_q8_combine_down_q8<3>(w, s, dense, partial, out, stream); break;
+        case 4: launch_shared_q8_combine_down_q8<4>(w, s, dense, partial, out, stream); break;
+        case 5: launch_shared_q8_combine_down_q8<5>(w, s, dense, partial, out, stream); break;
+        case 6: launch_shared_q8_combine_down_q8<6>(w, s, dense, partial, out, stream); break;
+        case 7: launch_shared_q8_combine_down_q8<7>(w, s, dense, partial, out, stream); break;
+        case 8: launch_shared_q8_combine_down_q8<8>(w, s, dense, partial, out, stream); break;
+        case 9: launch_shared_q8_combine_down_q8<9>(w, s, dense, partial, out, stream); break;
+        case 10: launch_shared_q8_combine_down_q8<10>(w, s, dense, partial, out, stream); break;
+        case 11: launch_shared_q8_combine_down_q8<11>(w, s, dense, partial, out, stream); break;
+        case 12: launch_shared_q8_combine_down_q8<12>(w, s, dense, partial, out, stream); break;
+        case 13: launch_shared_q8_combine_down_q8<13>(w, s, dense, partial, out, stream); break;
+        case 14: launch_shared_q8_combine_down_q8<14>(w, s, dense, partial, out, stream); break;
+        case 15: launch_shared_q8_combine_down_q8<15>(w, s, dense, partial, out, stream); break;
+        case 16: launch_shared_q8_combine_down_q8<16>(w, s, dense, partial, out, stream); break;
+        default: break;
+    }
+}
+
 void shared_expert_fused_combine_launch(const SharedGpu& w, const float* x,
                                         const RouterSharedScratch& s,
                                         const DenseScratch& dense, int T,
                                         const float* partial, float* out,
                                         cudaStream_t stream) {
-    switch (T) {
-        case 1: launch_shared_q8_combine_q8<1>(w, x, s, dense, partial, out, stream); break;
-        case 2: launch_shared_q8_combine_q8<2>(w, x, s, dense, partial, out, stream); break;
-        case 3: launch_shared_q8_combine_q8<3>(w, x, s, dense, partial, out, stream); break;
-        case 4: launch_shared_q8_combine_q8<4>(w, x, s, dense, partial, out, stream); break;
-        case 5: launch_shared_q8_combine_q8<5>(w, x, s, dense, partial, out, stream); break;
-        case 6: launch_shared_q8_combine_q8<6>(w, x, s, dense, partial, out, stream); break;
-        case 7: launch_shared_q8_combine_q8<7>(w, x, s, dense, partial, out, stream); break;
-        case 8: launch_shared_q8_combine_q8<8>(w, x, s, dense, partial, out, stream); break;
-        case 9: launch_shared_q8_combine_q8<9>(w, x, s, dense, partial, out, stream); break;
-        case 10: launch_shared_q8_combine_q8<10>(w, x, s, dense, partial, out, stream); break;
-        case 11: launch_shared_q8_combine_q8<11>(w, x, s, dense, partial, out, stream); break;
-        case 12: launch_shared_q8_combine_q8<12>(w, x, s, dense, partial, out, stream); break;
-        case 13: launch_shared_q8_combine_q8<13>(w, x, s, dense, partial, out, stream); break;
-        case 14: launch_shared_q8_combine_q8<14>(w, x, s, dense, partial, out, stream); break;
-        case 15: launch_shared_q8_combine_q8<15>(w, x, s, dense, partial, out, stream); break;
-        case 16: launch_shared_q8_combine_q8<16>(w, x, s, dense, partial, out, stream); break;
-        default: break;
-    }
+    shared_expert_fused_combine_gate_up_launch(w, x, s, dense, T, stream);
+    shared_expert_fused_combine_down_launch(w, s, dense, T, partial, out, stream);
 }
-
 // ===========================================================================
 // Phase 5C-2: large-M chunked prefill dense kernels (separate from T<=16)
 // ===========================================================================

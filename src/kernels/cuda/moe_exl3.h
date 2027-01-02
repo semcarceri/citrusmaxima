@@ -164,8 +164,8 @@ void gpu_moe_launch_prefill_dev(GpuMoeContext& ctx, const float* x_dev, int T,
 // chunk=1024 bit-identical to 2 x chunk=512 (no FP reassociation, no router
 // near-tie flips) while still decoding each expert once per chunk.
 constexpr int kMoeLargeMaxPasses = 16;
-constexpr int kMoeLargePassRoutes = 2720;  // multiple of 32; phase-A scratch <= 32 MiB
-constexpr int kMoeLargeMaxRoutes = 16384;  // T*8 max (T <= 2048)
+constexpr int kMoeLargePassRoutes = 5440;  // multiple of 32; phase-A scratch <= 64 MiB
+constexpr int kMoeLargeMaxRoutes = 32768;  // T*8 max (T <= 4096)
 constexpr int kMoeLargeColBlocks = 4;
 constexpr int kMoeLargeColBlock = 512;     // 2048 / kMoeLargeColBlocks
 constexpr size_t kMoeLargeProjBytes =
@@ -174,7 +174,7 @@ constexpr size_t kMoeLargeYGateBytes =
     size_t(kMoeLargePassRoutes + 1) * 512 * sizeof(float);
 constexpr size_t kMoeLargeYUpBytes = size_t(kMoeLargePassRoutes) * 512 * sizeof(float);
 constexpr size_t kMoeLargeHiloDownOff =
-    size_t(kMoeLargeMaxRoutes) * size_t(kMoeLargeColBlock) * sizeof(float);  // 32 MiB
+    size_t(kMoeLargeMaxRoutes) * size_t(kMoeLargeColBlock) * sizeof(float);  // 64 MiB
 constexpr size_t kMoeLargeHiloDownBytes =
     size_t(kMoeLargeMaxRoutes + 1) * 512u * sizeof(uint32_t);
 constexpr size_t kMoeLargePhaseABytes =

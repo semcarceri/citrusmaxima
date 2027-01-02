@@ -35,6 +35,7 @@ enum ColdMode : int32_t {
     kColdModeInt8VnniSplit = 2,  // split INT8 path (job arrays, 15 subtasks/entry)
     kColdModeDirectSingle = 3,   // direct EXL3 one entry per task (job arrays)
     kColdModeFp16 = 4,           // Phase 7B-2d2: row-major FP16 GGUF experts (task arrays)
+    kColdModeFp16Split = 5,      // Wave 8B I2: 15-subtask cooperative FP16 GGUF experts
 };
 // Wave 7B: high-bit mode flag. When set on the INT8-VNNI cold modes, x_host
 // carries IEEE binary16 values (kColdHidden halves per token, half the PCIe

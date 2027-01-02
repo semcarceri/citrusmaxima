@@ -885,6 +885,51 @@ static void fp16_linear_m(const uint16_t* __restrict__ W, int I, int O,
     }
 }
 
+template <int MB>
+static void fp16_linear_row_range_m_avx512(const uint16_t* __restrict__ W, int I, int o0,
+                                           int nrows, const float* const* __restrict__ xr,
+                                           float* const* __restrict__ yr) {
+    for (int o = o0; o < o0 + nrows; ++o) {
+        const uint16_t* __restrict__ row = W + size_t(o) * size_t(I);
+        __m512 acc[MB];
+#pragma unroll
+        for (int m = 0; m < MB; ++m) acc[m] = _mm512_setzero_ps();
+        for (int i = 0; i < I; i += 16) {
+            const __m512 w = _mm512_cvtph_ps(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + i)));
+#pragma unroll
+            for (int m = 0; m < MB; ++m)
+                acc[m] = _mm512_fmadd_ps(w, _mm512_loadu_ps(xr[m] + i), acc[m]);
+        }
+#pragma unroll
+        for (int m = 0; m < MB; ++m) yr[m][o - o0] = _mm512_reduce_add_ps(acc[m]);
+    }
+}
+
+static void fp16_linear_row_range_avx512(const uint16_t* __restrict__ W, int I, int o0,
+                                         int nrows, int M, const float* const* __restrict__ xr,
+                                         float* const* __restrict__ yr) {
+    int m0 = 0;
+    while (m0 < M) {
+        const int rem = M - m0;
+        if (rem >= 8) {
+            fp16_linear_row_range_m_avx512<8>(W, I, o0, nrows, xr + m0, yr + m0);
+            m0 += 8;
+        } else {
+            switch (rem) {
+                case 7: fp16_linear_row_range_m_avx512<7>(W, I, o0, nrows, xr + m0, yr + m0); break;
+                case 6: fp16_linear_row_range_m_avx512<6>(W, I, o0, nrows, xr + m0, yr + m0); break;
+                case 5: fp16_linear_row_range_m_avx512<5>(W, I, o0, nrows, xr + m0, yr + m0); break;
+                case 4: fp16_linear_row_range_m_avx512<4>(W, I, o0, nrows, xr + m0, yr + m0); break;
+                case 3: fp16_linear_row_range_m_avx512<3>(W, I, o0, nrows, xr + m0, yr + m0); break;
+                case 2: fp16_linear_row_range_m_avx512<2>(W, I, o0, nrows, xr + m0, yr + m0); break;
+                default: fp16_linear_row_range_m_avx512<1>(W, I, o0, nrows, xr + m0, yr + m0); break;
+            }
+            m0 += rem;
+        }
+    }
+}
+
 template <int M>
 static void expert_forward_fp16_m(const uint16_t* __restrict__ wg,
                                   const uint16_t* __restrict__ wu,
@@ -1079,6 +1124,7 @@ const Backend kBackend = {
     "avx512vnni", be_fwht128, be_rotate, be_scale, be_quant_act, be_int8_q_m1,
     be_quant_f32_mat, be_decode_range, be_forward_direct, be_forward_int8,
     be_rotate_f16, be_forward_fp16, validate_mul1_impl, be_f32_to_f16,
+    fp16_linear_row_range_avx512,
 };
 
 }  // namespace

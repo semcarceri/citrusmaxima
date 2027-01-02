@@ -1,6 +1,6 @@
 # Quality Validation
 
-CitrusMaxima treats quality as a release gate alongside speed. The final locked v1.0 builds (Wave 6B + Wave 7A + Wave 7B) were validated with exact PPL locks, deterministic greedy replay, long-context NIAH retrieval, self-tests and a zero-spill kernel audit. This page records the **final locked release gates** and the regression contract that every future change must keep green. A third engine — **Muse Glimmer 1.5 30B (`IQ3_XXS`)** — is tracked as **Track 3 (graduated v1.1 / M7, M8 live-session pack, server `0.1.0-m8`)**; its measured gates are in Section 1.3 and remaining limitations are marked explicitly.
+CitrusMaxima treats quality as a release gate alongside speed. The final locked v1.0 builds (Wave 6B + Wave 7A + Wave 7B) and the v1.1 Qwen4 `Q3_K` Wave 8 clean rebuild were validated with exact PPL locks, deterministic greedy replay, long-context NIAH retrieval, self-tests and a zero-spill kernel audit. This page records the **final locked release gates** and the regression contract that every future change must keep green. A third engine — **Muse Glimmer 1.5 30B (`IQ3_XXS`)** — is tracked as **Track 3 (graduated v1.1 / M7, M8 live-session pack, server `0.1.0-m8`)**; its measured gates are in Section 1.3 and remaining limitations are marked explicitly.
 
 ## Reference environment and final locked builds
 
@@ -9,16 +9,16 @@ CitrusMaxima treats quality as a release gate alongside speed. The final locked 
 | Host CPU / RAM | Intel Xeon W-11955M (8C/16T, AVX-512 VNNI), 128 GB DDR4-3200 |
 | GPU | NVIDIA RTX A5000 Laptop GPU, 16 GB, `sm_86`, 48 SMs |
 | Measurement profile | Paired thermal-locked profile: GPU 1,335 MHz / 115 W, CPU 64% (RAPL 45/65 W), `no_turbo=0` — see [BENCHMARKS_METHODOLOGY.md](BENCHMARKS_METHODOLOGY.md) |
-| Qwen4 Q3_K build | Wave 7A clean build: `build/citrus_server` sha256 `0797523eea87470f…`, `citrus_cli` sha256 `d638c1c9db723aed…` |
+| Qwen4 Q3_K build | Wave 8 clean 5-target rebuild (`logs/qwen4_wave8/build_w8b_i2.log`, 3,691 ptxas records, 0 B spills): `build/citrus_server` sha256 `0a1b4ddecb8c296e…` |
 | Qwen4 EXL3 build | Wave 7B clean build: `citrus_server` sha256 `6255cad0409e51b0…`, `citrus_cli` `21d8da067535a0f2…`, `citrus_gguf_test` `8837da85cde2f9bb…`, `citrus_qsa_g1_test` `9a8c12f03db97b4e…`, `citrus_server_host_test` `f7ce5c8bde88bf17…` |
 | Mistral 5 build | Wave 6B: `build_m5/citrus_m5_server` sha256 `9b3c6cd7e4343a23458b75da59f0dbcea0b6f8a99ef30e34412496c46cef2dc5`, `citrus_m5` `edcfd5e199fa366ec452aebbd5fa5a857ec9ab4382c304d9db49245cd7336d82`, `m5_prefill_bench` `07fae7388104bc243e5d3080d79c61829b0c4c73758c527cb1fa398b47589ad6`, `citrus_m5_sampler_test` `e38ab780e82cd70c2d1171f32eaadade62fa109fc1e6287d87c6fb0dfbac4082` |
-| Reference flags | Qwen4: `--hybrid-mode int8 --kv-mode k6v4rot --chunk 2048 --cuda-graph --dynamic-hot 0 --expert-profile configs/expert_freq_balanced.bin --drafter dflash2+suffix`. Mistral 5: `--kv-mode k8v4rot --drafter mtp --draft-tokens 3 --draft-p-min 0.5`, int8 host-down sidecar. |
+| Reference flags | Qwen4: `--hybrid-mode int8 --kv-mode k6v4rot --chunk 4096 --cuda-graph --dynamic-hot 0 --expert-profile configs/expert_freq_balanced.bin --drafter dflash2+suffix` (`--chunk 2048` at 256K / cold contexts). Mistral 5: `--kv-mode k8v4rot --drafter mtp --draft-tokens 3 --draft-p-min 0.5`, int8 host-down sidecar. |
 
 ## 1. Final locked release gates
 
-### 1.1 Qwen4-35B-A3B (Wave 7A Q3_K / Wave 7B EXL3)
+### 1.1 Qwen4-35B-A3B (Wave 8 Q3_K / Wave 7B EXL3)
 
-Matched-slice WikiText-2 PPL: 8 chunks × 2048-token window, stride 1024 → **8,192 scored tokens**, greedy (`temperature=0`), `dynamic-hot 0`, `k6v4rot`, chunk 2048, expert profile.
+Matched-slice WikiText-2 PPL: 8 chunks × 2048-token window, stride 1024 → **8,192 scored tokens**, greedy (`temperature=0`), `dynamic-hot 0`, `k6v4rot`, chunk 2048, expert profile. Qwen4 Q3_K Wave 8 verified at both chunk 2048 and chunk 4096 (identical 2.90975489).
 
 | Gate | Qwen4 Q3_K | Qwen4 EXL3 4.17bpw | Requirement |
 |---|---:|---:|---|
@@ -29,8 +29,8 @@ Matched-slice WikiText-2 PPL: 8 chunks × 2048-token window, stride 1024 → **8
 | ptxas spills (stores / loads) | **0 B / 0 B** | **0 B / 0 B** | 0 bytes |
 | Status | **PASS** | **PASS** | |
 
-- **Q3_K Wave 7A** added the deterministic T=8 score-margin policy below 96K (`t8_margin=1.16`, `min_ctx=8192`); PPL and token hashes are bit-identical to the prior locked build, 64K decode gained +1.30%, and 256K prefill improved to 2,494.9 tok/s with 0 spills.
-- **EXL3 Wave 7B** added Elastic KV cursor reset for determinism, PLE n-gram mlock, cold-expert batch 32, FP16 `x_host` / FP16 cold partials (decode FP16 partials for P ≥ 8192), blocking-sync prefill waits, and GGUF-scoped T=8 margin. PPL 2.91097674 PASS; `det_2x=True` at essay128/32K/64K; 0 spills.
+- **Q3_K Wave 8 (v1.1)** clean 5-target rebuild (`build_w8b_i2.log`): shared-expert prefill aux-stream overlap (+1.1–1.6% prefill, bit-identical), `--chunk 4096` runtime large-M arena sizing (≤128K), decode `.L2::256B` loads + MoE/QSA/GDN/HC decode tuning, `kColdModeFp16Split` 7-worker FP16 cold split (256K), SSE per-round buffering/flush. PPL **2.90975489** at both chunk 2048 and chunk 4096; `det_2x=True`; all four locked greedy SHAs bit-exact (Q3_K essay128 `307140f1c4212912`, code256 `b01f68a94156a24d`, 64K `aaba81c399f9313b`; EXL3 essay128 `2750866aedb9ffff`); NIAH **9/9**; `citrus_gguf_test` **215/215**; `citrus_qsa_g1_test` **0 failures**; `citrus_server_host_test` **PASS**; 256K VRAM peak 16,335.9 MiB; 0 B ptxas spills. Retains the Wave 7A deterministic T=8 score-margin policy below 96K (`t8_margin=1.16`, `min_ctx=8192`).
+- **EXL3 Wave 7B** added Elastic KV cursor reset for determinism, PLE n-gram mlock, cold-expert batch 32, FP16 `x_host` / FP16 cold partials (decode FP16 partials for P ≥ 8192), blocking-sync prefill waits, and GGUF-scoped T=8 margin. PPL 2.91097674 PASS; `det_2x=True` at essay128/32K/64K; 0 spills. Wave 8 re-verified EXL3 chunk-2048 PPL 2.90533049, `det_2x=True`, essay128 SHA `2750866aedb9ffff`.
 
 ### 1.2 Mistral 5 Nano (Wave 6B)
 
@@ -230,6 +230,7 @@ These capabilities are part of the v1.0 contract and have dedicated test binarie
 - **Hard rule:** every CUDA kernel compiled with `-Xptxas=-O3,-v` must report **0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads**. Do not hide spills by removing `-v` or lowering optimization flags.
 - **Wave 7A audit (`build_clean_w7a.log`):** 3,631 entry-kernel records and 3,691 ptxas property records; **0 records with non-zero spill stores/loads** (255 pre-existing non-zero stack-frame records contain local arrays with 0 spill bytes).
 - **Wave 7B audit (`build_clean_w7b.log`, 157 targets):** 8,716 kernel compile entries and 8,776 ptxas function-property records (2,158 unique symbols); **0 records with non-zero spill stores or spill loads**; 65 unique pre-existing non-zero stack-frame functions, identical set to Wave 7A (0 new).
+- **Wave 8 Qwen4 Q3_K audit (`logs/qwen4_wave8/build_w8b_i2.log`, clean 5-target rebuild of `citrus_cli`, `citrus_server`, `citrus_gguf_test`, `citrus_qsa_g1_test`, `citrus_server_host_test`):** 3,691 ptxas function-property records (1,059 unique symbols); **0 records with non-zero spill stores or spill loads** (0 B / 0 B); 255 legacy non-zero stack-frame records (65 unique functions, identical set to Wave 7A); 70 build edges; 0 errors.
 - **Wave 6B audit:** builds 16/21 produced 1,333 and 2,201 ptxas records with **0 bad records**; subsequent builds were C++-only (0 CUDA recompiles).
 - **Muse Glimmer M7 audit (`logs/muse_glimmer/build_m7.log`, all 7 MG targets):** clean `ninja -t clean` rebuild (45 build edges, 91.4 s wall) after removing the dead M5 Way-2 / M6 fv16 verify headers: **1,542 ptxas function records — all 0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads**; summed ptxas compile time **30,180.9 ms vs 51,148.6 ms in M6 (−41.0%)**; 0 errors; 2 pre-existing benign warnings (`kConvSideStride`, `cur_h`).
 - **Muse Glimmer M8 audit (`logs/muse_glimmer/build_m8.log`, all 7 MG targets):** clean rebuild (45 build edges, **92.3 s** wall) of the M8 live-session pack: **1,542 ptxas function records — all 0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads**; summed ptxas compile time **30,123.3 ms**; 0 errors; 0 warnings. All M8 quality/live gates re-ran on these binaries.
@@ -261,7 +262,7 @@ These capabilities are part of the v1.0 contract and have dedicated test binarie
 - **Thin Mistral 5 IQ3_S PPL margin:** 6.0463524317 vs the 6.050 gate (margin 0.0036). Re-check after any M5 kernel/KV/sampler change.
 - **`k8v4rot` vs fp16:** compressed KV rows can change greedy tokens relative to an fp16-KV run (top-1 same, logits `max_abs 0.308`); determinism is guaranteed within the same KV configuration.
 - **IQ3_XXS decode is not uniformly faster than IQ3_S:** final locked measurements show XXS faster at 1K (91.1 vs 84.9), 4K (80.6 vs 76.8), 8K (76.8 vs 72.5), 32K (75.2 vs 74.2) and 64K (73.6 vs 72.2), but slower at 16K (70.3 vs 82.6), 128K (67.1 vs 70.4) and 200K (63.2 vs 67.8) because its MXFP4-MTP draft acceptance is lower at long context. Lowering `--draft-p-min` is not a win (measured ~0.54 acceptance and 64.4 tok/s at 128K in Wave 6B diagnostics); better XXS acceptance or quant-specific decode kernels remain open work.
-- **Thermal margin at long context:** 256K Q3_K and 128K/200K long prefills reach 87 °C CPU peak under the locked 64% profile (88 °C target, 91 °C abort). NInfer-all 128K reached 90 °C in the reference comparison. Schedule long-context sweeps in a cool window and monitor temperatures.
+- **Thermal margin at long context:** v1.0 256K Q3_K and 128K/200K long prefills reached 87 °C CPU peak under the locked 64% profile (88 °C target, 91 °C abort). The Wave 8 Q3_K 256K locked server run peaked at **91.0 °C** (`cpu_ge91_s=1.0`, below the 2 s abort threshold; 2,527.3 / 137.7 tok/s), so the 256K public cell uses the authoritative locked CLI run (`2,532.5` / `150.19` tok/s). NInfer-all 128K reached 90 °C in the reference comparison. Schedule long-context sweeps in a cool window (CPU <50 °C start) and monitor temperatures.
 - **EXL3 16K decode trajectory:** final EXL3 16K decode is 137.7 tok/s vs 139.1 in the pre-Wave-7B build (−1.0%) due to a prefill-numerics trajectory shift; FP16 decode partials are +3.3% faster than FP32 on the same build (16K A/B 137.74 vs 133.36 tok/s), so this trade-off is kept.
 - **Q3_K vs EXL3 quality:** on the matched WikiText-2 slice, Q3_K measures 2.90975489 and EXL3 2.91097674 — both pass their gates; no claim is made that either checkpoint is universally more accurate.
 - **Scope of final release gates:** the final v1.0 locked gates cover PPL, determinism, NIAH, self-tests, unit tests and zero spills. Vision parity, anchor/snapshot restore parity, server-vs-CLI deterministic parity and long-duration soak remain mandatory regression gates when their paths change; older milestone numbers are not carried into this release table. Re-run the commands in [BUILDING.md](BUILDING.md) for your checkout before making new claims.
@@ -307,6 +308,6 @@ Run from the repository root on an idle GPU (paths are placeholders for your dow
   --selftest
 ```
 
-Expected final-locked values: Q3_K PPL `2.90975489` (`det_2x=True`), EXL3 PPL `2.91097674` (`det_2x=True`), IQ3_S PPL `6.0463524317`, IQ3_XXS PPL `6.0805354221`, M5 selftest 15 checks/0 failures, sampler `failures=0`, M5 NIAH `9/9`, 0 ptxas spill bytes.
+Expected final-locked values: Q3_K PPL `2.90975489` at chunk 2048 & 4096 (`det_2x=True`, all four locked greedy SHAs bit-exact), EXL3 PPL `2.91097674` / `2.90533049` (`det_2x=True`), IQ3_S PPL `6.0463524317`, IQ3_XXS PPL `6.0805354221`, M5 selftest 15 checks/0 failures, sampler `failures=0`, M5 NIAH `9/9`, Qwen4 NIAH `9/9`, 0 ptxas spill bytes.
 
 Muse Glimmer 1.5 30B gates (Track 3, graduated v1.1, final M7 build): W8A8 G=64 default PPL `6.986003` (`fp16`) / `6.992948` (`k8v4rot`) vs oracle `6.9891` (`--prefill-fp16` fallback `6.988018` / `6.993212`), teacher-forced `63/63` (`fp16` protocol; `k8v4rot` 62/63 at one uncertain row), `det_2x=True`, NIAH `9/9`, kvv2 verify attention default (16/16 parity), fsr the only shipped verify GEMM (Way-2/fv16 headers removed in M7), DFlash-2 fast path + shared FP64 RoPE (128-gen oracle prose 5.2917 / code 12.7000 exact), confidence-gated adaptive verify-T (bit-identical to fixed T=16 at 4K–64K and 256K; 128K near-tie @125), live DFlash-2 + suffix decode (`82.75 / 111.10 / 111.69 / 101.78 / 35.94 / 27.73 tok/s`), dynamic zero-idle vision and live `:8090` UX E2E measured, 4K–256K context measured (256K peak 15,545 MiB), 0 ptxas spill bytes (7 targets, M7 clean build); Track 3 charts and the `llama.cpp b13735` baseline are published.

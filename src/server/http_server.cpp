@@ -102,6 +102,30 @@ double clamp_double(double v, double lo, double hi) {
     return std::max(lo, std::min(hi, v));
 }
 
+// Append JSON-escaped string contents directly into an output buffer (same
+// escaping rules as q4::server::json_escape, without an intermediate string).
+void append_json_escaped(std::string& out, std::string_view s) {
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", unsigned(c));
+                    out += buf;
+                } else {
+                    out.push_back(char(c));
+                }
+        }
+    }
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -460,13 +484,29 @@ bool HttpResponder::start_sse(int status) {
 }
 
 bool HttpResponder::write_sse_raw(std::string_view payload) {
+    if (!begin_sse_frame()) return false;
+    sse_buf_.append(payload.data(), payload.size());
+    return end_sse_frame();
+}
+
+bool HttpResponder::begin_sse_frame() {
     if (!streaming_ || !chunked_) return false;
-    std::string frame;
-    frame.reserve(payload.size() + 8);
-    frame += "data: ";
-    frame.append(payload.data(), payload.size());
-    frame += "\n\n";
-    return chunked_->write_chunk(frame);
+    sse_buf_ += "data: ";
+    return true;
+}
+
+bool HttpResponder::end_sse_frame() {
+    if (!streaming_ || !chunked_) return false;
+    sse_buf_ += "\n\n";
+    return true;
+}
+
+bool HttpResponder::flush_sse() {
+    if (sse_buf_.empty()) return true;
+    if (!streaming_ || !chunked_) return false;
+    std::string out;
+    out.swap(sse_buf_);
+    return chunked_->write_chunk(out);
 }
 
 bool HttpResponder::write_sse_json(const Json& payload) {
@@ -482,6 +522,7 @@ bool HttpResponder::write_chunk(std::string_view bytes) {
 
 bool HttpResponder::end_stream() {
     if (!chunked_) return false;
+    if (!sse_buf_.empty() && !flush_sse()) return false;
     return chunked_->finish();
 }
 
@@ -2283,6 +2324,55 @@ struct CitrusServer::Impl {
             if (!ok) client_closed = true;
             return ok;
         };
+        // Fast streaming frame builders: avoid per-delta Json tree allocation
+        // and serialization overhead on the engine callback thread.
+        std::string fast_chat_head, fast_cmpl_head;
+        auto ensure_fast_heads = [&]() {
+            if (!fast_chat_head.empty()) return;
+            std::string id_esc, model_esc;
+            append_json_escaped(id_esc, rid);
+            append_json_escaped(model_esc, p.model);
+            const std::string cr = std::to_string(created);
+            fast_chat_head = "{\"id\":\"" + id_esc +
+                             "\",\"object\":\"chat.completion.chunk\",\"created\":" + cr +
+                             ",\"model\":\"" + model_esc +
+                             "\",\"choices\":[{\"index\":0,\"delta\":";
+            fast_cmpl_head = "{\"id\":\"" + id_esc +
+                             "\",\"object\":\"text_completion\",\"created\":" + cr +
+                             ",\"model\":\"" + model_esc +
+                             "\",\"choices\":[{\"text\":\"";
+        };
+        auto send_chat_text_delta = [&](const char* key, const std::string& val) -> bool {
+            if (!p.stream) return true;
+            ensure_fast_heads();
+            if (!resp.begin_sse_frame()) {
+                client_closed = true;
+                return false;
+            }
+            std::string& payload = resp.sse_frame_body();
+            payload += fast_chat_head;
+            payload += "{\"";
+            payload += key;
+            payload += "\":\"";
+            append_json_escaped(payload, val);
+            payload += "\"},\"finish_reason\":null}]}";
+            resp.end_sse_frame();
+            return true;
+        };
+        auto send_completion_text_chunk = [&](const std::string& text) -> bool {
+            if (!p.stream) return true;
+            ensure_fast_heads();
+            if (!resp.begin_sse_frame()) {
+                client_closed = true;
+                return false;
+            }
+            std::string& payload = resp.sse_frame_body();
+            payload += fast_cmpl_head;
+            append_json_escaped(payload, text);
+            payload += "\",\"index\":0,\"logprobs\":null,\"finish_reason\":null}]}";
+            resp.end_sse_frame();
+            return true;
+        };
         auto send_tool_call_delta = [&](const Tokenizer::ToolCallResult& tc, int index) {
             if (!p.stream || client_closed) return;
             Json delta = Json::object();
@@ -2312,6 +2402,10 @@ struct CitrusServer::Impl {
                 delta.set("content", Json::str(""));
                 if (!send_chat_delta(std::move(delta))) {
                     // Client already gone; bail without running the engine.
+                    return;
+                }
+                if (!resp.flush_sse()) {
+                    client_closed = true;
                     return;
                 }
             }
@@ -2355,6 +2449,8 @@ struct CitrusServer::Impl {
             }
             StopStringFilter stop_filter(p.stop_strings);
             Tokenizer::IncrementalDecoder raw_dec;
+            std::vector<Tokenizer::StreamDelta> token_deltas;
+            std::string raw_tok;
             const int attempt_prompt_n =
                 (is_mm && prep_ok) ? int(mm_prep.expanded_tokens.size())
                                    : int(p.prompt_ids.size());
@@ -2365,9 +2461,7 @@ struct CitrusServer::Impl {
                         A.reasoning += d.reasoning;
                         if (!client_closed) {
                             if (live) {
-                                Json delta = Json::object();
-                                delta.set("reasoning_content", Json::str(d.reasoning));
-                                send_chat_delta(std::move(delta));
+                                send_chat_text_delta("reasoning_content", d.reasoning);
                             } else if (p.stream) {
                                 Tokenizer::StreamDelta bd;
                                 bd.reasoning = d.reasoning;
@@ -2379,9 +2473,7 @@ struct CitrusServer::Impl {
                         A.content += d.content;
                         if (!client_closed) {
                             if (live) {
-                                Json delta = Json::object();
-                                delta.set("content", Json::str(d.content));
-                                send_chat_delta(std::move(delta));
+                                send_chat_text_delta("content", d.content);
                             } else if (p.stream) {
                                 Tokenizer::StreamDelta bd;
                                 bd.content = d.content;
@@ -2408,13 +2500,13 @@ struct CitrusServer::Impl {
             auto emit_text = [&](const std::string& text) {
                 if (text.empty()) return;
                 if (use_parser) {
-                    std::vector<Tokenizer::StreamDelta> deltas;
-                    parser.feed_text(text, deltas);
-                    emit_deltas_att(deltas);
+                    token_deltas.clear();
+                    parser.feed_text(text, token_deltas);
+                    emit_deltas_att(token_deltas);
                 } else {
                     A.content += text;
                     if (!client_closed) {
-                        if (live) send_completion_chunk(text);
+                        if (live) send_completion_text_chunk(text);
                         else if (p.stream) {
                             Tokenizer::StreamDelta bd;
                             bd.content = text;
@@ -2459,13 +2551,15 @@ struct CitrusServer::Impl {
                         else m = "</tool_call>";
                         feed_filtered(m);
                     } else {
-                        const std::string raw = tok.token_bytes(id);
-                        const std::string chunk = raw_dec.push_bytes(raw, false);
+                        raw_tok.clear();
+                        tok.append_token_bytes(id, raw_tok);
+                        const std::string chunk = raw_dec.push_bytes(raw_tok, false);
                         if (!chunk.empty()) feed_filtered(chunk);
                     }
                 } else {
-                    const std::string raw = tok.token_bytes(id);
-                    const std::string chunk = raw_dec.push_bytes(raw, false);
+                    raw_tok.clear();
+                    tok.append_token_bytes(id, raw_tok);
+                    const std::string chunk = raw_dec.push_bytes(raw_tok, false);
                     if (!chunk.empty()) feed_filtered(chunk);
                 }
                 if (use_parser && parser.malformed_tool_call()) {
@@ -2480,25 +2574,6 @@ struct CitrusServer::Impl {
                     A.saw_first_token = true;
                     A.t_first_token = SteadyClock::now();
                     A.first_token_elapsed = secs_since(t_request);
-                }
-                // Live rate estimates (fall back to wall clock when metrics absent).
-                {
-                    const double dec_elapsed = std::max(
-                        1e-6, std::chrono::duration<double>(SteadyClock::now() - A.t_first_token)
-                                  .count());
-                    std::lock_guard<std::mutex> lk(state_mu);
-                    live_state = 2;
-                    live_prompt_tokens = attempt_prompt_n;
-                    live_gen_tokens = A.emitted_tokens;
-                    if (!A.prefill_live_set) {
-                        const double tt = std::max(1e-6, A.first_token_elapsed);
-                        live_prefill_tok_s = double(attempt_prompt_n) / tt;
-                        A.prefill_live_set = true;
-                    }
-                    live_decode_tok_s =
-                        A.emitted_tokens > 1
-                            ? double(A.emitted_tokens - 1) / dec_elapsed
-                            : (A.emitted_tokens == 1 ? 1.0 / dec_elapsed : 0.0);
                 }
                 (void)t_gen;
                 return true;
@@ -2538,6 +2613,28 @@ struct CitrusServer::Impl {
             };
             gcb.is_cancelled = [&]() -> bool {
                 return client_gone();
+            };
+            gcb.on_round_flush = [&]() {
+                if (!live) return;
+                if (!client_closed && !resp.flush_sse()) client_closed = true;
+                if (A.saw_first_token && A.emitted_tokens > 0) {
+                    const double dec_elapsed = std::max(
+                        1e-6, std::chrono::duration<double>(SteadyClock::now() - A.t_first_token)
+                                  .count());
+                    std::lock_guard<std::mutex> lk(state_mu);
+                    live_state = 2;
+                    live_prompt_tokens = attempt_prompt_n;
+                    live_gen_tokens = A.emitted_tokens;
+                    if (!A.prefill_live_set) {
+                        const double tt = std::max(1e-6, A.first_token_elapsed);
+                        live_prefill_tok_s = double(attempt_prompt_n) / tt;
+                        A.prefill_live_set = true;
+                    }
+                    live_decode_tok_s =
+                        A.emitted_tokens > 1
+                            ? double(A.emitted_tokens - 1) / dec_elapsed
+                            : 1.0 / dec_elapsed;
+                }
             };
             std::string last_capture_err;
             gcb.on_anchor_checkpoint = [&](size_t pos) -> bool {

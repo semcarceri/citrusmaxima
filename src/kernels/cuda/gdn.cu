@@ -147,18 +147,20 @@ __global__ void __launch_bounds__(128) gdn_conv_silu_l2norm_tree_kernel(
     float* __restrict__ qn, float* __restrict__ kn,
     const TreeMeta* __restrict__ meta, int T) {
     __shared__ float s[16][128];
-    __shared__ int s_anc[16][3];  // [node][lag-1] ancestor node or -1 (committed)
+    __shared__ int s_anc[4][16][3];  // [warp][node][lag-1] ancestor or -1
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
-    if (tid < T) {
-        const int t = tid;
+    const int wrp = tid >> 5;
+    const int wlane = tid & 31;
+    if (wlane < T) {
+        const int t = wlane;
         const int d = int(meta->depth[t]);
         for (int lag = 1; lag <= 3; ++lag) {
             const int td = d - lag;
-            s_anc[t][lag - 1] = (td >= 0) ? tree_ancestor_at_depth(meta, t, td) : -1;
+            s_anc[wrp][t][lag - 1] = (td >= 0) ? tree_ancestor_at_depth(meta, t, td) : -1;
         }
     }
-    __syncthreads();
+    __syncwarp();
     const int c = b * 128 + tid;
     const float w0 = conv_w[c * 4 + 0];
     const float w1 = conv_w[c * 4 + 1];
@@ -176,9 +178,9 @@ __global__ void __launch_bounds__(128) gdn_conv_silu_l2norm_tree_kernel(
         for (int t = 0; t < T; ++t) {
             const int d = int(meta->depth[t]);
             const float xt = qkv[size_t(t) * kConvDim + c];
-            const int a1 = s_anc[t][0];
-            const int a2 = s_anc[t][1];
-            const int a3 = s_anc[t][2];
+            const int a1 = s_anc[wrp][t][0];
+            const int a2 = s_anc[wrp][t][1];
+            const int a3 = s_anc[wrp][t][2];
             const float h2 = (a1 >= 0) ? qkv[size_t(a1) * kConvDim + c] : o2;
             const float h1 = (a2 >= 0) ? qkv[size_t(a2) * kConvDim + c] : (d == 1 ? o2 : o1);
             const float h0 = (a3 >= 0) ? qkv[size_t(a3) * kConvDim + c]
@@ -194,9 +196,9 @@ __global__ void __launch_bounds__(128) gdn_conv_silu_l2norm_tree_kernel(
         for (int t = 0; t < T; ++t) {
             const int d = int(meta->depth[t]);
             const float xt = qkv[size_t(t) * kConvDim + c];
-            const int a1 = s_anc[t][0];
-            const int a2 = s_anc[t][1];
-            const int a3 = s_anc[t][2];
+            const int a1 = s_anc[wrp][t][0];
+            const int a2 = s_anc[wrp][t][1];
+            const int a3 = s_anc[wrp][t][2];
             const float h2 = (a1 >= 0) ? qkv[size_t(a1) * kConvDim + c] : o2;
             const float h1 = (a2 >= 0) ? qkv[size_t(a2) * kConvDim + c] : (d == 1 ? o2 : o1);
             const float h0 = (a3 >= 0) ? qkv[size_t(a3) * kConvDim + c]
@@ -631,6 +633,15 @@ __global__ void __launch_bounds__(256, 3) gdn_recurrence_kernel(
     }
 }
 
+// Wave 8B (D3): vectorized read-only 256B-L2-prefetch load for GDN state rows.
+__device__ __forceinline__ float4 gdn_ld_nc_l2_f4(const void* p) {
+    float4 v;
+    asm volatile("ld.global.nc.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(p));
+    return v;
+}
+
 // P5H-1: HybridSpec WY compact-factor tree recurrence (root-commit).
 // Instead of a serial DFS chain of T rank-1 state updates with 8 MiB branch
 // save/load traffic, each head reads S_0 once into registers, computes ALL
@@ -683,7 +694,7 @@ __global__ void __launch_bounds__(256, 3) gdn_recurrence_tree_wy_kernel(
         const float* grow = gstate + size_t(row) * kD + colbase;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            const float4 v = *reinterpret_cast<const float4*>(grow + k * 4);
+            const float4 v = gdn_ld_nc_l2_f4(grow + k * 4);
             st[4 * k + 0] = v.x;
             st[4 * k + 1] = v.y;
             st[4 * k + 2] = v.z;
@@ -1217,6 +1228,8 @@ void launch_gdn_in_ab(const GdnLayerGpu& L, const float* x, GdnContext& c,
     gdn_in_ab_kernel<TT><<<64, 288, 0, stream>>>(
         L.in_b, L.in_a, x, c.beta_log, c.alpha, dense.bpack, dense.bscale);
 }
+
+
 
 void launch_gdn_in_ab_dispatch(const GdnLayerGpu& L, const float* x, int T, GdnContext& c,
                                const DenseScratch& dense, cudaStream_t stream) {

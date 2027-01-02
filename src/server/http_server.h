@@ -129,6 +129,15 @@ public:
     bool write_sse_raw(std::string_view payload);
     bool write_sse_json(const Json& payload);
     bool write_sse_done();
+    // Direct in-place SSE frame building (avoids an extra payload copy for
+    // high-rate streamed token deltas): begin appends "data: ", the caller
+    // appends JSON into sse_frame_body(), end appends "\n\n".
+    bool begin_sse_frame();
+    bool end_sse_frame();
+    std::string& sse_frame_body() { return sse_buf_; }
+    // Flush all buffered SSE frames as one HTTP chunk (called once per decode
+    // round by the engine's on_round_flush, and before end_stream).
+    bool flush_sse();
     bool write_chunk(std::string_view bytes);
     bool end_stream();
 
@@ -141,6 +150,7 @@ private:
     IByteSink& sink_;
     bool responded_ = false;
     bool streaming_ = false;
+    std::string sse_buf_;
     std::unique_ptr<ChunkedWriter> chunked_;
 };
 
@@ -282,6 +292,8 @@ struct GenCallbacks {
     // Polled by the backend between prefill chunks and decode rounds. Returning
     // true unwinds generation promptly (client disconnected / aborted).
     std::function<bool()> is_cancelled;
+    // Optional: called once after each decode round's emitted token batch.
+    std::function<void()> on_round_flush;
 };
 
 class IGenerationBackend {

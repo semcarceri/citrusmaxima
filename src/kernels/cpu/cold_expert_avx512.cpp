@@ -428,6 +428,125 @@ static void execute_split_subtask(ColdExpertEngine* e, cold::Scratch& sc, ColdSl
     }
 }
 
+// Wave 8B I2: cooperative 15-subtask FP16 GGUF cold expert. Output rows only
+// are split across the 7 pinned workers (never K), so every output row keeps
+// the exact per-row K-loop order and _mm512_reduce_add_ps tree of
+// expert_forward_fp16_m M=1 -> bit-identical partial_host rows. Duplicate
+// cold-expert entries within a layer (same expert across verify tokens) are
+// grouped so each weight row is read once for all tokens in the group.
+static void execute_fp16_split_subtask(ColdExpertEngine* e, cold::Scratch& sc, ColdSlot* s,
+                                       int task_idx) {
+    (void)sc;
+    ColdDoorbell* d = e->doorbell_host;
+    if (!e->fp16_weights) return;
+    const int ncl = s->n_entries;
+    if (ncl <= 0) return;
+    constexpr int kMaxSplitJobs = 256;
+    if (ncl > kMaxSplitJobs) return;
+    int uniq_exp[kMaxSplitJobs];
+    int grp_leader[kMaxSplitJobs];
+    int grp_of[kMaxSplitJobs];
+    int U = 0;
+    for (int j = 0; j < ncl; ++j) {
+        const int ex = s->job_expert[j];
+        int g = -1;
+        for (int k = 0; k < U; ++k) {
+            if (uniq_exp[k] == ex) {
+                g = k;
+                break;
+            }
+        }
+        if (g < 0) {
+            g = U;
+            uniq_exp[U] = ex;
+            grp_leader[U] = j;
+            ++U;
+        }
+        grp_of[j] = g;
+    }
+    // Extra tasks (ncl*15 - U*15) are no-ops; GPU still waits for all
+    // ncl*15 done_tasks entries.
+    if (task_idx >= U * kColdSplitSubTasks) return;
+    const int g = task_idx / kColdSplitSubTasks;
+    const int op = task_idx % kColdSplitSubTasks;
+    const int leader = grp_leader[g];
+    const int expert = uniq_exp[g];
+    if (expert < 0 || expert >= e->n_experts) return;
+    int mjobs[kMaxSplitJobs];
+    int M = 0;
+    for (int j = 0; j < ncl; ++j)
+        if (grp_of[j] == g) mjobs[M++] = j;
+    const float* xptrs[kMaxSplitJobs];
+    float* yptrs[kMaxSplitJobs];
+    const size_t eoff = size_t(expert) * size_t(kFp16ExpertElems);
+    const uint16_t* wg = e->fp16_weights + eoff;
+    const uint16_t* wu = wg + size_t(512) * 2048;
+    const uint16_t* wd = wu + size_t(512) * 2048;
+    if (op < 8) {
+        // 7 balanced gate+up chunks (ops 0..6) run in parallel on the 7
+        // workers; op 7 is a zero-work phasing slot so the first finisher can
+        // immediately advance the phase counter and queue down work. Any of
+        // ops 0..7 that observes old==7 finalizes SwiGLU -> xd.
+        static constexpr int kGateUpEdge[8] = {0, 74, 147, 220, 293, 366, 439, 512};
+        if (op < 7) {
+            const int o0 = kGateUpEdge[op];
+            const int nrows = kGateUpEdge[op + 1] - o0;
+            for (int m = 0; m < M; ++m) {
+                const int j = mjobs[m];
+                xptrs[m] = d->x_host + size_t(s->job_token[j]) * 2048;
+                yptrs[m] = d->split_g + size_t(j) * 512 + o0;
+            }
+            e->be->fp16_linear_row_range(wg, 2048, o0, nrows, M, xptrs, yptrs);
+            for (int m = 0; m < M; ++m) {
+                yptrs[m] = d->split_u + size_t(mjobs[m]) * 512 + o0;
+            }
+            e->be->fp16_linear_row_range(wu, 2048, o0, nrows, M, xptrs, yptrs);
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+        std::atomic_ref<int32_t> phase(s->job_phase1_done[leader]);
+        const int old = phase.fetch_add(1, std::memory_order_acq_rel);
+        if ((old & 0xFF) == 7) {
+            for (int m = 0; m < M; ++m) {
+                const int j = mjobs[m];
+                const float* gbuf = d->split_g + size_t(j) * 512;
+                const float* ubuf = d->split_u + size_t(j) * 512;
+                float* xdbuf = d->split_xd + size_t(j) * 512;
+                for (int i = 0; i < 512; ++i) {
+                    const float gv = gbuf[i];
+                    xdbuf[i] = (gv / (1.0f + std::exp(-gv))) * ubuf[i];
+                }
+            }
+            std::atomic_thread_fence(std::memory_order_release);
+            std::atomic_ref<int32_t>(s->job_phase2_ready[leader])
+                .store(1, std::memory_order_release);
+        }
+        return;
+    }
+    while (std::atomic_ref<int32_t>(s->job_phase2_ready[leader])
+               .load(std::memory_order_acquire) == 0)
+        _mm_pause();
+    // 7 balanced output-row chunks over the 2048 down rows (rows are
+    // independent; each row keeps the identical K order/reduction).
+    static constexpr int kDownEdge[8] = {0, 293, 586, 879, 1172, 1465, 1758, 2048};
+    const int chunk = op - 8;
+    const int b0 = kDownEdge[chunk];
+    const int b1 = kDownEdge[chunk + 1];
+    const int nrows = b1 - b0;
+    for (int m = 0; m < M; ++m) {
+        const int j = mjobs[m];
+        xptrs[m] = d->split_xd + size_t(j) * 512;
+        yptrs[m] = d->partial_host + size_t(s->job_orig[j]) * 2048 + size_t(b0);
+    }
+    e->be->fp16_linear_row_range(wd, 512, b0, nrows, M, xptrs, yptrs);
+    for (int m = 0; m < M; ++m) {
+        const int j = mjobs[m];
+        float wgt;
+        std::memcpy(&wgt, &s->job_weight_bits[j], sizeof(float));
+        float* out = yptrs[m];
+        for (int i = 0; i < nrows; ++i) out[i] *= wgt;
+    }
+}
+
 void execute_task(ColdExpertEngine* e, cold::Scratch& sc, ColdSlot* s, int task_idx, int mode_raw,
                   bool xf16, bool of16) {
     ColdDoorbell* d = e->doorbell_host;
@@ -594,6 +713,8 @@ void* worker_entry(void* arg) {
             if (mode == kColdModeInt8VnniSplit) {
                 execute_split_subtask(e, *w->sc, slot, int(idx) / kColdSplitSubTasks,
                                       int(idx) % kColdSplitSubTasks, xf16, of16);
+            } else if (mode == kColdModeFp16Split) {
+                execute_fp16_split_subtask(e, *w->sc, slot, int(idx));
             } else if (mode == kColdModeDirectSingle) {
                 execute_direct_single(e, *w->sc, slot, int(idx));
             } else {
@@ -909,9 +1030,10 @@ void cold_engine_submit_host(ColdExpertEngine* engine,
     const int n_entries = int(entry_expert.size());
     const int mode0 = mode & kColdModeBaseMask;
     const bool job_mode =
-        (mode0 == kColdModeInt8VnniSplit || mode0 == kColdModeDirectSingle);
+        (mode0 == kColdModeInt8VnniSplit || mode0 == kColdModeDirectSingle ||
+         mode0 == kColdModeFp16Split);
     const int n_tasks =
-        (mode0 == kColdModeInt8VnniSplit)
+        (mode0 == kColdModeInt8VnniSplit || mode0 == kColdModeFp16Split)
             ? n_entries * kColdSplitSubTasks
             : int(task_offset.size()) - 1;
     const uint32_t gen =
@@ -932,7 +1054,7 @@ void cold_engine_submit_host(ColdExpertEngine* engine,
             slot->job_token[i] = entry_token[i];
             slot->job_orig[i] = entry_orig[i];
             std::memcpy(&slot->job_weight_bits[i], &entry_weight[i], sizeof(uint32_t));
-            if (mode0 == kColdModeInt8VnniSplit) {
+            if (mode0 == kColdModeInt8VnniSplit || mode0 == kColdModeFp16Split) {
                 slot->job_phase1_done[i] = 0;
                 slot->job_phase2_ready[i] = 0;
             }
@@ -1009,7 +1131,9 @@ void cold_engine_run_host(ColdExpertEngine* engine, const float* x, int T,
     cold_engine_set_x_host(engine, x, T);
     cold_engine_submit_host(engine, task_offset, entry_expert, entry_token, entry_orig,
                             entry_weight, mode);
-    const int n_wait = ((mode & kColdModeBaseMask) == kColdModeInt8VnniSplit)
+    const int mode0_wait = mode & kColdModeBaseMask;
+    const int n_wait = (mode0_wait == kColdModeInt8VnniSplit ||
+                        mode0_wait == kColdModeFp16Split)
                            ? int(entry_expert.size()) * kColdSplitSubTasks
                            : int(task_offset.size()) - 1;
     cold_engine_wait_done(engine, n_wait);

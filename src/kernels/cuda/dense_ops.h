@@ -211,6 +211,18 @@ void shared_expert_fused_combine_launch(const SharedGpu& w, const float* x,
                                         const DenseScratch& dense, int T,
                                         const float* partial, float* out,
                                         cudaStream_t stream);
+// Wave 8B: split shared gate/up and down+combine so gate/up can run on an
+// auxiliary stream concurrently with the routed MoE while preserving stream
+// event ordering (bit-identical).
+void shared_expert_fused_combine_gate_up_launch(const SharedGpu& w, const float* x,
+                                                const RouterSharedScratch& s,
+                                                const DenseScratch& dense, int T,
+                                                cudaStream_t stream);
+void shared_expert_fused_combine_down_launch(const SharedGpu& w,
+                                             const RouterSharedScratch& s,
+                                             const DenseScratch& dense, int T,
+                                             const float* partial, float* out,
+                                             cudaStream_t stream);
 
 // ---- Phase 5C-2: large-M (T>16, up to 128/256) chunked prefill pipeline ----
 // Separate scratch and kernels so all T<=16 decode/graph paths stay untouched.

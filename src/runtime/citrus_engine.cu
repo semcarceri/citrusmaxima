@@ -103,6 +103,16 @@ void stream_sync_sleep(cudaStream_t st) {
 }  // namespace
 
 namespace q4 {
+// Wave 8B temporary timing probe: skip selected verify components to measure
+// exact CG verify cost per family (never enabled in normal runs).
+inline int q4_bench_skip_mask() {
+    static const int m = []() {
+        const char* e = std::getenv("Q4_BENCH_SKIP");
+        return e ? std::atoi(e) : 0;
+    }();
+    return m;
+}
+
 namespace {
 
 #define ENG_CUDA_TRY(expr)                                                                     \
@@ -911,6 +921,12 @@ struct CitrusEngine::Impl {
     // P7C-5A: second stream for the tree-round rollback (GDN/PLE/QSA restore)
     // overlapped with the next round's draft on the main stream.
     cudaStream_t rollback_stream = nullptr;
+    // Wave 8B: auxiliary stream/events for overlapping the shared-expert
+    // gate/up with routed MoE decode work (bit-identical, event-ordered).
+    cudaStream_t aux_stream = nullptr;
+    cudaEvent_t ev_aux_fork[40] = {};
+    cudaEvent_t ev_aux_join[40] = {};
+
     bool rb_side_pending = false;
     // P7C-5A: pending winning-path rollback launched after the next round's
     // draft graph is enqueued (so it runs on the side stream only while the
@@ -2316,10 +2332,22 @@ struct CitrusEngine::Impl {
             const size_t M2 = pf_align256(size_t(max_routes + 1) * 512 * sizeof(float));
             const size_t M3 = pf_align256(size_t(max_routes) * 512 * sizeof(float));
             size_t moe_bytes = M1 + M2 + M3;
-            // Phase 8D: the M>512 large prefill path uses the 32 MiB col-block
-            // partial + 32 MiB orig-indexed hilo_down layout (64 MiB total).
-            if (pf_max_M > 512 && moe_bytes < kMoeLargeArenaBytes)
-                moe_bytes = kMoeLargeArenaBytes;
+            // Phase 8D: the M>512 large prefill path uses the col-block partial
+            // + orig-indexed hilo_down layout. P5: size it for the actual
+            // chunk (chunk<=2048 keeps the original 64 MiB total; chunk=4096
+            // uses 128 MiB) and runtime pass route cap (2720 vs 5440).
+            const int large_pass_cap = (pf_max_M > 2048) ? kMoeLargePassRoutes : 2720;
+            const int large_max_routes = pf_max_M > 2048 ? kMoeLargeMaxRoutes : 16384;
+            const size_t large_proj = ((size_t(large_pass_cap + 1) * 2048 * 4 + 255) & ~size_t(255));
+            const size_t large_yg = ((size_t(large_pass_cap + 1) * 512 * 4 + 255) & ~size_t(255));
+            const size_t large_yu = ((size_t(large_pass_cap) * 512 * 4 + 255) & ~size_t(255));
+            const size_t large_phasea = large_proj + large_yg + large_yu;
+            const size_t large_part = ((size_t(large_max_routes) * kMoeLargeColBlock * 4 + 255) & ~size_t(255));
+            const size_t large_hilo_off = large_part > large_phasea ? large_part : large_phasea;
+            const size_t large_hilo_bytes = ((size_t(large_max_routes + 1) * 512u * 4 + 255) & ~size_t(255));
+            const size_t large_arena = ((large_hilo_off + large_hilo_bytes + 255) & ~size_t(255));
+            if (pf_max_M > 512 && moe_bytes < large_arena)
+                moe_bytes = large_arena;
 
             const size_t lhc_bytes = pf_align256(size_t(lhc.vocab) * 16 * sizeof(float));
             const uint64_t gdn_ov = gdn_context_overlay_bytes(gctx);
@@ -2492,23 +2520,16 @@ struct CitrusEngine::Impl {
             mps.partial = reinterpret_cast<float*>(arena);
             mps.max_routes = max_routes;
             if (pf_max_M > 512) {
-                // P5L-4/8D bit-exact large-chunk scratch: phase-A gate/up buffers
-                // live in [0, kMoeLargeHiloDownOff) and the orig-indexed
-                // hilo_down + phase-B partial (same 32 MiB region) fit inside
-                // the existing M1+M2+M3 bytes, so the arena size is unchanged.
-                if (kMoeLargeProjBytes + kMoeLargeYGateBytes + kMoeLargeYUpBytes >
-                        kMoeLargeHiloDownOff ||
-                    kMoeLargeHiloDownOff + kMoeLargeHiloDownBytes > moe_bytes)
+                // P5L-4/8D bit-exact large-chunk scratch with runtime sizing.
+                if (large_phasea > large_hilo_off || large_hilo_off + large_hilo_bytes > moe_bytes)
                     throw std::runtime_error("prefill arena: large MoE scratch overflow");
                 mps.lp_proj_hilo = reinterpret_cast<uint32_t*>(arena);
-                mps.lp_y_gate = reinterpret_cast<float*>(arena + kMoeLargeProjBytes);
-                mps.lp_y_up =
-                    reinterpret_cast<float*>(arena + kMoeLargeProjBytes + kMoeLargeYGateBytes);
+                mps.lp_y_gate = reinterpret_cast<float*>(arena + large_proj);
+                mps.lp_y_up = reinterpret_cast<float*>(arena + large_proj + large_yg);
                 mps.lp_partial = reinterpret_cast<float*>(arena);
-                mps.lp_hilo_down =
-                    reinterpret_cast<uint32_t*>(arena + kMoeLargeHiloDownOff);
-                mps.lp_max_routes = kMoeLargePassRoutes;
-                mps.lp_max_nall = kMoeLargeMaxRoutes;
+                mps.lp_hilo_down = reinterpret_cast<uint32_t*>(arena + large_hilo_off);
+                mps.lp_max_routes = large_pass_cap;
+                mps.lp_max_nall = large_max_routes;
                 mps.lp_col_block = kMoeLargeColBlock;
             }
             gpu_moe_bind_prefill_scratch(moe_ctx, mps);
@@ -2778,9 +2799,9 @@ struct CitrusEngine::Impl {
             // 485.5/456.9/447.2 ms -> 2048 (full chunk) is fastest.
             static const int kRouterSlice = []() {
                 const char* e = std::getenv("Q4_ROUTER_SLICE");
-                int v = (e && *e) ? std::atoi(e) : 2048;
+                int v = (e && *e) ? std::atoi(e) : 4096;
                 if (v < 64) v = 64;
-                if (v > 2048) v = 2048;
+                if (v > 4096) v = 4096;
                 return v;
             }();
             for (int s = 0; s < T; s += kRouterSlice) {
@@ -2795,6 +2816,31 @@ struct CitrusEngine::Impl {
                 router_prefill_launch(LG.router, d_mixed + size_t(s) * 2048, m_sub, rv,
                                       hot_map, cold_map, stream, nullptr,
                                       rss_pf.sh_gate_scalar + s);
+            }
+            // Wave 8A I2: overlap the shared-expert prefill GEMMs (aux stream)
+            // with plan + routed MoE gu/down; join before the MoE combine reads
+            // d_block (sh_gated). Shared only depends on d_mixed + router
+            // sh_gate_scalar (fork event recorded after the router loop).
+            static const bool prefill_aux_shared = []() {
+                const char* e = std::getenv("Q4_PREFILL_AUX_SHARED");
+                return !(e && e[0] == '0' && e[1] == '\0');
+            }();
+            const bool aux_shared =
+                (prefill_aux_shared && aux_stream != nullptr && !(q4_bench_skip_mask() & 128));
+            if (aux_shared) {
+                ENG_CUDA_TRY(cudaEventRecord(ev_aux_fork[il], stream));
+                ENG_CUDA_TRY(cudaStreamWaitEvent(aux_stream, ev_aux_fork[il], 0));
+                subprof_begin("rs.shared.total", aux_stream);
+                for (int s = 0; s < T; s += pf_slice) {
+                    const int m_sub = std::min(pf_slice, T - s);
+                    RouterSharedScratch sv = rss_pf;
+                    sv.sh_gated = d_block + size_t(s) * 2048;
+                    shared_expert_prefill_launch(LG.shared, d_mixed + size_t(s) * 2048, sv,
+                                                 pf_dense, m_sub, aux_stream,
+                                                 rss_pf.sh_gate_scalar + s, 1);
+                }
+                subprof_end("rs.shared.total", aux_stream);
+                ENG_CUDA_TRY(cudaEventRecord(ev_aux_join[il], aux_stream));
             }
             // Plan + range-0 bucketize + ALL cold routes -> single CPU doorbell.
             const int cm =
@@ -2812,16 +2858,18 @@ struct CitrusEngine::Impl {
             subprof_end("moe.plan", stream);
             const GpuMoeColdView cv = gpu_moe_cold_view(moe_ctx);
             // Shared expert slices write their gated output into d_block (y_moe).
-            subprof_begin("rs.shared.total", stream);
-            for (int s = 0; s < T; s += pf_slice) {
-                const int m_sub = std::min(pf_slice, T - s);
-                RouterSharedScratch sv = rss_pf;
-                sv.sh_gated = d_block + size_t(s) * 2048;
-                shared_expert_prefill_launch(LG.shared, d_mixed + size_t(s) * 2048, sv,
-                                             pf_dense, m_sub, stream,
-                                             rss_pf.sh_gate_scalar + s, 1);
+            if (!aux_shared) {
+                subprof_begin("rs.shared.total", stream);
+                for (int s = 0; s < T; s += pf_slice) {
+                    const int m_sub = std::min(pf_slice, T - s);
+                    RouterSharedScratch sv = rss_pf;
+                    sv.sh_gated = d_block + size_t(s) * 2048;
+                    shared_expert_prefill_launch(LG.shared, d_mixed + size_t(s) * 2048, sv,
+                                                 pf_dense, m_sub, stream,
+                                                 rss_pf.sh_gate_scalar + s, 1);
+                }
+                subprof_end("rs.shared.total", stream);
             }
-            subprof_end("rs.shared.total", stream);
             if (prof_this) prof_end();
             if (prof_this) prof_begin(F_MOE);
             moe_ctx.w = LG.hot_moe;
@@ -2870,6 +2918,8 @@ struct CitrusEngine::Impl {
             if (cold_ready())
                 gpu_moe_wait_cold_prefill_dev(moe_ctx, cold_engine_doorbell_dev(cold),
                                               cv.n_cold, cm, stream);
+            if (aux_shared)
+                ENG_CUDA_TRY(cudaStreamWaitEvent(stream, ev_aux_join[il], 0));
             for (int cb = 0; cb < kMoeLargeColBlocks; ++cb) {
                 if (cb > 0) {
                     if (gpu.is_gguf) {
@@ -3035,11 +3085,14 @@ struct CitrusEngine::Impl {
         try {
             Qwen4LayerGpu& LG = gpu.layers[il];
             if (prof_this) prof_begin(F_HC);
-            subprof_begin("hc.mix", stream);
-            const float* pb = (il <= 1) ? nullptr : prev_block;
-            const float* pi = (il <= 1) ? nullptr : prev_inj;
-            hc_gpu_mix_combine_launch(hc_attn[il], d_res, pb, pi, T, d_mixed, stream);
-            subprof_end("hc.mix", stream);
+            const bool skip_hc = (q4_bench_skip_mask() & 1) != 0;
+            if (!skip_hc) {
+                subprof_begin("hc.mix", stream);
+                const float* pb = (il <= 1) ? nullptr : prev_block;
+                const float* pi = (il <= 1) ? nullptr : prev_inj;
+                hc_gpu_mix_combine_launch(hc_attn[il], d_res, pb, pi, T, d_mixed, stream);
+                subprof_end("hc.mix", stream);
+            }
             if (cap_taps && cap_active && (cap_tap_mode == 1 || cap_tap_mode == 2)) {
                 const int slot = tap_slot_for(il, cap_tap_mode);
                 if (slot >= 0) {
@@ -3050,38 +3103,46 @@ struct CitrusEngine::Impl {
             }
             if (prof_this) prof_end();
             if (LG.is_gdn) {
-                if (prof_this) prof_begin(F_GDN);
-                float* rb_save = nullptr;
-                if (gdn_rb.initialized && il < int(gdn_slot_of_layer.size())) {
-                    const int gs = gdn_slot_of_layer[il];
-                    if (gs >= 0)
-                        rb_save = gdn_rb.token_save +
-                                  size_t(gs) * gdn_rb.layer_stride_floats;
+                if (!(q4_bench_skip_mask() & 2)) {
+                    if (prof_this) prof_begin(F_GDN);
+                    float* rb_save = nullptr;
+                    if (gdn_rb.initialized && il < int(gdn_slot_of_layer.size())) {
+                        const int gs = gdn_slot_of_layer[il];
+                        if (gs >= 0)
+                            rb_save = gdn_rb.token_save +
+                                      size_t(gs) * gdn_rb.layer_stride_floats;
+                    }
+                    gdn_forward_tree_launch(LG.gdn, d_mixed, T, gctx, dense, d_attn_out, stream,
+                                            d_tree_meta, rb_save);
+                    if (prof_this) prof_end();
                 }
-                gdn_forward_tree_launch(LG.gdn, d_mixed, T, gctx, dense, d_attn_out, stream,
-                                        d_tree_meta, rb_save);
-                if (prof_this) prof_end();
             } else {
-                if (prof_this) prof_begin(F_QSA);
-                const int32_t* pt = gpu.page_table + size_t(LG.qsa.slot) * size_t(pages_per_layer);
-                bool compute_scores;
-                if (qsa_pool_mode >= 0) {
-                    compute_scores = (qsa_pool_mode != 0);
-                } else {
-                    compute_scores = (((start + T) >> 2) > (Qwen4Config::kIndexerBudget / 4));
+                if (!(q4_bench_skip_mask() & 4)) {
+                    if (prof_this) prof_begin(F_QSA);
+                    const int32_t* pt = gpu.page_table + size_t(LG.qsa.slot) * size_t(pages_per_layer);
+                    bool compute_scores;
+                    if (qsa_pool_mode >= 0) {
+                        compute_scores = (qsa_pool_mode != 0);
+                    } else {
+                        compute_scores = (((start + T) >> 2) > (Qwen4Config::kIndexerBudget / 4));
+                    }
+                    qsa_forward_tree_launch_dev(LG.qsa, pt, pages_per_layer, d_mixed, T, qctx,
+                                                dense, d_attn_out, compute_scores, d_tree_meta,
+                                                stream);
+                    if (prof_this) prof_end();
                 }
-                qsa_forward_tree_launch_dev(LG.qsa, pt, pages_per_layer, d_mixed, T, qctx,
-                                            dense, d_attn_out, compute_scores, d_tree_meta,
-                                            stream);
-                if (prof_this) prof_end();
             }
             if (prof_this) prof_begin(F_HC);
-            subprof_begin("hc.mix", stream);
-            hc_gpu_mix_combine_launch(hc_mlp[il], d_res, d_attn_out, hc_attn[il].inj,
-                                      T, d_mixed, stream);
-            subprof_end("hc.mix", stream);
+            if (!skip_hc) {
+                subprof_begin("hc.mix", stream);
+                hc_gpu_mix_combine_launch(hc_mlp[il], d_res, d_attn_out, hc_attn[il].inj,
+                                          T, d_mixed, stream);
+                subprof_end("hc.mix", stream);
+            }
             if (prof_this) prof_end();
-            if (!moe_layer(il, T, prof_this, err)) return false;
+            if (!(q4_bench_skip_mask() & 8)) {
+                if (!moe_layer(il, T, prof_this, err)) return false;
+            }
             if (cap_taps && cap_active && cap_tap_mode == 0) {
                 const int slot = tap_slot_for(il, 0);
                 if (slot >= 0) {
@@ -3902,7 +3963,7 @@ struct CitrusEngine::Impl {
             int cold_mode = (opts.hybrid_mode == "direct") ? kColdModeDirectSingle
                                                            : kColdModeInt8VnniSplit;
             if (gpu.is_gguf)
-                cold_mode = cold_ready() ? kColdModeFp16 : kColdModeInt8VnniSplit;
+                cold_mode = cold_ready() ? kColdModeFp16Split : kColdModeInt8VnniSplit;
             // Wave 7B: the FP16 x_host transfer is applied to the prefill
             // INT8 cold modes only (kColdModeInt8Vnni). Decode cold jobs use
             // the split-subtask path where x_host PCIe traffic is tiny
@@ -3912,50 +3973,74 @@ struct CitrusEngine::Impl {
             ColdDoorbell* cold_db = cold_ready() ? cold_engine_doorbell_dev(cold) : nullptr;
             const float* cold_partial =
                 cold_ready() ? cold_engine_partial_dev(cold) : nullptr;
+            const int bskip = q4_bench_skip_mask();
+            const bool fuse_combine = (cold_per_layer == 0 && cold == nullptr &&
+                                       LG.shared.gate.quant == Q8 && LG.shared.up.quant == Q8 &&
+                                       LG.shared.down.quant == Q8);
+            const bool aux_shared = fuse_combine && aux_stream != nullptr && il >= 0 &&
+                                    il < 40 && !(bskip & 128);
+            if (aux_shared) {
+                ENG_CUDA_TRY(cudaEventRecord(ev_aux_fork[il], stream));
+                ENG_CUDA_TRY(cudaStreamWaitEvent(aux_stream, ev_aux_fork[il], 0));
+                shared_expert_fused_combine_gate_up_launch(LG.shared, d_mixed, rss, dense, T,
+                                                            aux_stream);
+                ENG_CUDA_TRY(cudaEventRecord(ev_aux_join[il], aux_stream));
+            }
             if (prof_this) prof_begin(F_ROUTER_SHARED);
             int16_t* route_ids_out =
                 dyn_enabled ? (dyn_route_ids_dev + size_t(il) * 128) : nullptr;
             // P7C-5A: split router linear from top-8 and fuse top-8 into the
             // MoE bucketize kernel (one CTA computes top-8 for all T tokens
             // then runs the unchanged bucketize body; bit-identical outputs).
-            router_linear_launch(LG.router, d_mixed, T, rss, stream);
-            gpu_moe_build_schedule_router_launch(
-                moe_ctx, rss.router_gate_out, 257, hot_map, cold_map, rss.top_weights,
-                rss.route_hot_slot, rss.route_cold_slot, rss.top_ids, route_ids_out, d_mixed,
-                T, il, LG.cold_base, cold_db, cold_mode, stream, d_partial_fp16);
+            if (!(bskip & 32)) router_linear_launch(LG.router, d_mixed, T, rss, stream);
+            if (!(bskip & 64))
+                gpu_moe_build_schedule_router_launch(
+                    moe_ctx, rss.router_gate_out, 257, hot_map, cold_map, rss.top_weights,
+                    rss.route_hot_slot, rss.route_cold_slot, rss.top_ids, route_ids_out,
+                    d_mixed, T, il, LG.cold_base, cold_db, cold_mode, stream, d_partial_fp16);
             const GpuMoeColdView cv = gpu_moe_cold_view(moe_ctx);
             // P7C-5A cold==0 path: fold the 8-route combine + shared-expert
             // add into the shared Q8 down epilogue (no moe.combine_add node).
-            const bool fuse_combine = (cold_per_layer == 0 && cold == nullptr &&
-                                       LG.shared.gate.quant == Q8 && LG.shared.up.quant == Q8 &&
-                                       LG.shared.down.quant == Q8);
             if (!fuse_combine) {
-                subprof_begin("rs.shared.total", stream);
-                shared_expert_fused_launch(LG.shared, d_mixed, rss, dense, T, stream);
-                subprof_end("rs.shared.total", stream);
+                if (!(bskip & 128)) {
+                    subprof_begin("rs.shared.total", stream);
+                    shared_expert_fused_launch(LG.shared, d_mixed, rss, dense, T, stream);
+                    subprof_end("rs.shared.total", stream);
+                }
             }
             if (prof_this) prof_end();
 
             if (prof_this) prof_begin(F_MOE);
             moe_ctx.w = LG.hot_moe;
-            if (gpu.is_gguf) {
-                moe_gguf_launch_decode(moe_ctx, LG.gguf_moe, d_mixed, T, stream);
-            } else {
-                gpu_moe_launch_compute_dev(moe_ctx, d_mixed, T, stream);
+            if (!(bskip & 256)) {
+                if (gpu.is_gguf) {
+                    moe_gguf_launch_decode(moe_ctx, LG.gguf_moe, d_mixed, T, stream);
+                } else {
+                    gpu_moe_launch_compute_dev(moe_ctx, d_mixed, T, stream);
+                }
             }
             if (fuse_combine) {
-                subprof_begin("rs.shared.total", stream);
-                shared_expert_fused_combine_launch(
-                    LG.shared, d_mixed, rss, dense, T, gpu_moe_partial_dev(moe_ctx), d_block,
-                    stream);
-                subprof_end("rs.shared.total", stream);
-            } else {
+                if (!(bskip & 128)) {
+                    if (aux_shared) {
+                        ENG_CUDA_TRY(cudaStreamWaitEvent(stream, ev_aux_join[il], 0));
+                        shared_expert_fused_combine_down_launch(
+                            LG.shared, rss, dense, T, gpu_moe_partial_dev(moe_ctx), d_block,
+                            stream);
+                    } else {
+                        subprof_begin("rs.shared.total", stream);
+                        shared_expert_fused_combine_launch(
+                            LG.shared, d_mixed, rss, dense, T, gpu_moe_partial_dev(moe_ctx),
+                            d_block, stream);
+                        subprof_end("rs.shared.total", stream);
+                    }
+                }
+            } else if (!(bskip & 512)) {
                 // Fused cold wait + combine + shared-expert add (no separate
                 // wait / add_vec kernels; n_cold == 0 skips mapped memory).
                 gpu_moe_combine_add_wait_launch(
                     gpu_moe_partial_dev(moe_ctx), cold_partial,
-                    gpu_moe_host_mask_dev(moe_ctx), rss.sh_gated, cold_db, cv.n_cold, cold_mode,
-                    T, d_block, stream, 0, d_partial_fp16);
+                    gpu_moe_host_mask_dev(moe_ctx), rss.sh_gated, cold_db, cv.n_cold,
+                    cold_mode, T, d_block, stream, 0, d_partial_fp16);
             }
             if (prof_this) prof_end();
             return true;
@@ -4026,8 +4111,7 @@ struct CitrusEngine::Impl {
                         if (!launch_forward_gpu_tree(TT, 0, qsa_mode, false, e2))
                             throw std::runtime_error("MTP graph capture forward: " + e2);
                         head_mix_combine(TT);
-                        lm_head_forward_launch(gpu.lm_head, d_mixed, TT, lhc, stream);
-                        lm_head_argmax_launch(lhc.logits, TT, lhc.vocab, lhc.argmax, stream);
+                        lm_head_forward_argmax_launch(gpu.lm_head, d_mixed, TT, lhc, lhc.argmax, stream);
                         ENG_CUDA_TRY(cudaStreamEndCapture(stream, &g));
                         ENG_CUDA_TRY(cudaGraphInstantiate(&out, g, 0));
                         ENG_CUDA_TRY(cudaGraphDestroy(g));
@@ -4063,8 +4147,7 @@ struct CitrusEngine::Impl {
                 if (!launch_forward_gpu(T, 0, qsa_mode, false, e2))
                     throw std::runtime_error("graph capture forward: " + e2);
                 head_mix_combine(T);
-                lm_head_forward_launch(gpu.lm_head, d_mixed, T, lhc, stream);
-                lm_head_argmax_launch(lhc.logits, T, lhc.vocab, lhc.argmax, stream);
+                lm_head_forward_argmax_launch(gpu.lm_head, d_mixed, T, lhc, lhc.argmax, stream);
                 ENG_CUDA_TRY(cudaStreamEndCapture(stream, &g));
                 ENG_CUDA_TRY(cudaGraphInstantiate(&out, g, 0));
                 ENG_CUDA_TRY(cudaGraphDestroy(g));
@@ -4095,8 +4178,7 @@ struct CitrusEngine::Impl {
                         if (!launch_forward_gpu(8, 0, qsa_mode, false, e2))
                             throw std::runtime_error("spec graph capture forward: " + e2);
                         head_mix_combine(8);
-                        lm_head_forward_launch(gpu.lm_head, d_mixed, 8, lhc, stream);
-                        lm_head_argmax_launch(lhc.logits, 8, lhc.vocab, lhc.argmax, stream);
+                        lm_head_forward_argmax_launch(gpu.lm_head, d_mixed, 8, lhc, lhc.argmax, stream);
                         ENG_CUDA_TRY(cudaStreamEndCapture(stream, &g));
                         ENG_CUDA_TRY(cudaGraphInstantiate(&out, g, 0));
                         ENG_CUDA_TRY(cudaGraphDestroy(g));
@@ -4206,8 +4288,8 @@ struct CitrusEngine::Impl {
                             if (!launch_forward_gpu_tree(TT, 0, qsa_mode, false, e2))
                                 throw std::runtime_error("tree graph capture forward: " + e2);
                             head_mix_combine(TT);
-                            lm_head_forward_launch(gpu.lm_head, d_mixed, TT, lhc, stream);
-                            lm_head_argmax_launch(lhc.logits, TT, lhc.vocab, lhc.argmax, stream);
+                            if (!(q4_bench_skip_mask() & 16))
+                                lm_head_forward_argmax_launch(gpu.lm_head, d_mixed, TT, lhc, lhc.argmax, stream);
                             // P5K-2A: fold the per-round PLE nvec save and
                             // argmax D2H copy into the verify graph (2 fewer
                             // eager launches per round; both destinations are
@@ -4388,8 +4470,7 @@ struct CitrusEngine::Impl {
             subprof_end("hc.head_mix", stream);
             if (prof_this) prof_end();
             if (prof_this) prof_begin(F_LM);
-            lm_head_forward_launch(gpu.lm_head, d_mixed, 1, lhc, stream);
-            lm_head_argmax_launch(lhc.logits, 1, lhc.vocab, lhc.argmax, stream);
+            lm_head_forward_argmax_launch(gpu.lm_head, d_mixed, 1, lhc, lhc.argmax, stream);
             if (prof_this) prof_end();
             ENG_CUDA_TRY(cudaMemcpyAsync(p_argmax, lhc.argmax, sizeof(int32_t), cudaMemcpyDeviceToHost,
                                          stream));
@@ -4411,8 +4492,7 @@ struct CitrusEngine::Impl {
             subprof_end("hc.head_mix", stream);
             if (prof_this) prof_end();
             if (prof_this) prof_begin(F_LM);
-            lm_head_forward_launch(gpu.lm_head, d_mixed, T, lhc, stream);
-            lm_head_argmax_launch(lhc.logits, T, lhc.vocab, lhc.argmax, stream);
+            lm_head_forward_argmax_launch(gpu.lm_head, d_mixed, T, lhc, lhc.argmax, stream);
             if (prof_this) prof_end();
             return true;
         } catch (const std::exception& ex) {
@@ -5711,6 +5791,7 @@ struct CitrusEngine::Impl {
         SubProf::global().init_once();
         SubProf::global().dump("engine");
         if (rollback_stream) cudaStreamSynchronize(rollback_stream);
+        if (aux_stream) cudaStreamSynchronize(aux_stream);
         if (stream) cudaStreamSynchronize(stream);
         samp_free_buffers();
         // P5J: free the shared prefill arena first and null every arena view so
@@ -5833,6 +5914,13 @@ struct CitrusEngine::Impl {
         }
         if (rollback_stream) {
             cudaStreamDestroy(rollback_stream);
+            if (aux_stream) cudaStreamDestroy(aux_stream);
+            aux_stream = nullptr;
+            for (int i = 0; i < Qwen4Config::kLayers; ++i) {
+                if (ev_aux_fork[i]) { cudaEventDestroy(ev_aux_fork[i]); ev_aux_fork[i] = nullptr; }
+                if (ev_aux_join[i]) { cudaEventDestroy(ev_aux_join[i]); ev_aux_join[i] = nullptr; }
+
+            }
             rollback_stream = nullptr;
         }
         if (stream) {
@@ -5944,12 +6032,12 @@ bool CitrusEngine::init(const EngineOptions& opts, std::string& err) {
                        ? (M.kv_mode >= kQsaKvK6V4Rot ? Qwen4Config::kExperts : 221)
                        : Qwen4Config::kExperts);
         if (opts.max_T != 16) throw std::runtime_error("max_T must be 16");
-        if (opts.prefill_chunk < 1 || opts.prefill_chunk > 2048)
-            throw std::runtime_error("prefill_chunk must be 1..2048");
-        // Phase 8D: large-M prefill scratch (17..2048 tokens); T<=16 paths keep
+        if (opts.prefill_chunk < 1 || opts.prefill_chunk > 4096)
+            throw std::runtime_error("prefill_chunk must be 1..4096");
+        // Phase 8D: large-M prefill scratch (17..4096 tokens); T<=16 paths keep
         // the decode-only allocations (no prefill arena at all).
         M.pf_max_M = opts.prefill_chunk > 16 ? ((opts.prefill_chunk + 7) / 8) * 8 : 0;
-        if (M.pf_max_M < 0 || M.pf_max_M > 2048)
+        if (M.pf_max_M < 0 || M.pf_max_M > 4096)
             throw std::runtime_error("prefill max_M out of range");
         size_t rows = M.pf_max_M > 16 ? size_t(M.pf_max_M) : 16;
         int pm_sub = int(std::min<size_t>(rows, 512));
@@ -6106,9 +6194,11 @@ bool CitrusEngine::init(const EngineOptions& opts, std::string& err) {
             ple_pref.mode = "skip";
         }
         // Wave 4A: the mapped cold doorbell holds 16384 routes / 2048 tokens,
-        // so EXL3 (cold experts present) runs the full M<=2048 large-M path
-        // like GGUF. Only a chunk beyond the doorbell capacity would clamp.
-        if (M.pf_max_M > kColdMaxTokens) {
+        // so non-GGUF (cold experts present) runs the full M<=2048 large-M
+        // path. Wave 8A P5: GGUF Q3_K allows --chunk 4096 while all experts
+        // are hot (<=128K); the runtime cold clamp falls back to 2048 once a
+        // cold expert is active, and contexts with cold_per_layer>0 clamp below.
+        if (M.pf_max_M > kColdMaxTokens && M.model.format != ModelFormat::GGUF) {
             M.opts.prefill_chunk = kColdMaxTokens;
             M.pf_max_M = ((M.opts.prefill_chunk + 7) / 8) * 8;
             rows = size_t(M.pf_max_M);
@@ -6263,7 +6353,7 @@ bool CitrusEngine::init(const EngineOptions& opts, std::string& err) {
         // headroom / hot-expert residency.
         M.pf_slice = (M.model.format == ModelFormat::GGUF &&
                       M.info.free_after_load >= (900ull << 20))
-                         ? 1024
+                         ? (opts.prefill_chunk >= 4096 ? 2048 : 1024)
                          : 512;
         pm_sub = int(std::min<size_t>(rows, size_t(M.pf_slice)));
         M.info.dense_arena = M.plan.dense_total_bytes;
@@ -6303,6 +6393,12 @@ bool CitrusEngine::init(const EngineOptions& opts, std::string& err) {
             (M.spec_enabled && M.tree_pipeline && spec_max_T >= 16) ? 4 : 3;
         ENG_CUDA_TRY(cudaStreamCreateWithFlags(&M.stream, cudaStreamNonBlocking));
         ENG_CUDA_TRY(cudaStreamCreateWithFlags(&M.rollback_stream, cudaStreamNonBlocking));
+        ENG_CUDA_TRY(cudaStreamCreateWithFlags(&M.aux_stream, cudaStreamNonBlocking));
+        for (int i = 0; i < Qwen4Config::kLayers; ++i) {
+            ENG_CUDA_TRY(cudaEventCreateWithFlags(&M.ev_aux_fork[i], cudaEventDisableTiming));
+            ENG_CUDA_TRY(cudaEventCreateWithFlags(&M.ev_aux_join[i], cudaEventDisableTiming));
+
+        }
         if (!dense_scratch_init(M.dense, 16, 4096, M.stream, err)) throw std::runtime_error(err);
         M.dense.need_rowmajor = false;  // Qwen4 dense weights are all packed mma layout
         if (!lm_head_context_init(M.lhc, 16, M.stream, err)) throw std::runtime_error(err);
@@ -7378,9 +7474,7 @@ bool CitrusEngine::run_gen(const std::vector<uint32_t>& prompt, int gen_n, int r
                         if (!M.launch_forward_gpu_tree(TT, start, -1, false, err))
                             return false;
                         M.head_mix_combine(TT);
-                        lm_head_forward_launch(M.gpu.lm_head, M.d_mixed, TT, M.lhc, M.stream);
-                        lm_head_argmax_launch(M.lhc.logits, TT, M.lhc.vocab, M.lhc.argmax,
-                                              M.stream);
+                        lm_head_forward_argmax_launch(M.gpu.lm_head, M.d_mixed, TT, M.lhc, M.lhc.argmax, M.stream);
                     }
                     ple_gpu_save_nvec(M.ple_gpu, TT, M.d_ple_nvec_save, M.stream);
                     ENG_CUDA_TRY(cudaMemcpyAsync(M.p_argmax, M.lhc.argmax,
@@ -7739,10 +7833,7 @@ bool CitrusEngine::run_gen(const std::vector<uint32_t>& prompt, int gen_n, int r
                                 M.head_mix_combine(TT);
                                 if (pflag) M.prof_end();
                                 if (pflag) M.prof_begin(F_LM);
-                                lm_head_forward_launch(M.gpu.lm_head, M.d_mixed, TT, M.lhc,
-                                                       M.stream);
-                                lm_head_argmax_launch(M.lhc.logits, TT, M.lhc.vocab,
-                                                      M.lhc.argmax, M.stream);
+                                lm_head_forward_argmax_launch(M.gpu.lm_head, M.d_mixed, TT, M.lhc, M.lhc.argmax, M.stream);
                                 if (pflag) M.prof_end();
                             }
                             M.cap_taps = false;
@@ -8062,9 +8153,7 @@ bool CitrusEngine::run_gen(const std::vector<uint32_t>& prompt, int gen_n, int r
                             M.head_mix_combine(8);
                             if (pflag) M.prof_end();
                             if (pflag) M.prof_begin(F_LM);
-                            lm_head_forward_launch(M.gpu.lm_head, M.d_mixed, 8, M.lhc, M.stream);
-                            lm_head_argmax_launch(M.lhc.logits, 8, M.lhc.vocab, M.lhc.argmax,
-                                                  M.stream);
+                            lm_head_forward_argmax_launch(M.gpu.lm_head, M.d_mixed, 8, M.lhc, M.lhc.argmax, M.stream);
                             if (pflag) M.prof_end();
                         }
                         M.cap_taps = false;
@@ -8717,12 +8806,17 @@ bool CitrusEngine::run_gen_stream_core(const std::vector<uint32_t>& prompt,
         std::vector<uint32_t> gen;
         gen.reserve(size_t(gen_n));
         bool stream_stopped = false;
+        const auto round_flush = [&]() {
+            if (cb.on_round_flush) cb.on_round_flush();
+        };
         const auto emit_token = [&](uint32_t t) -> bool {
             gen.push_back(t);
             if (cb.on_token && !cb.on_token(t, int(gen.size()) - 1)) {
                 stream_stopped = true;
+                round_flush();
                 return false;
             }
+            round_flush();
             return true;
         };
         const auto emit_batch = [&](const uint32_t* c, int n) -> int {
@@ -8730,9 +8824,11 @@ bool CitrusEngine::run_gen_stream_core(const std::vector<uint32_t>& prompt,
                 gen.push_back(c[k]);
                 if (cb.on_token && !cb.on_token(c[k], int(gen.size()) - 1)) {
                     stream_stopped = true;
+                    round_flush();
                     return k + 1;
                 }
             }
+            round_flush();
             return n;
         };
         if (!emit_token(tok)) stream_stopped = true;
@@ -8805,9 +8901,7 @@ bool CitrusEngine::run_gen_stream_core(const std::vector<uint32_t>& prompt,
                         if (!M.launch_forward_gpu_tree(TT, start, -1, false, err))
                             return false;
                         M.head_mix_combine(TT);
-                        lm_head_forward_launch(M.gpu.lm_head, M.d_mixed, TT, M.lhc, M.stream);
-                        lm_head_argmax_launch(M.lhc.logits, TT, M.lhc.vocab, M.lhc.argmax,
-                                              M.stream);
+                        lm_head_forward_argmax_launch(M.gpu.lm_head, M.d_mixed, TT, M.lhc, M.lhc.argmax, M.stream);
                     }
                     ple_gpu_save_nvec(M.ple_gpu, TT, M.d_ple_nvec_save, M.stream);
                     ENG_CUDA_TRY(cudaMemcpyAsync(M.p_argmax, M.lhc.argmax,
@@ -9171,10 +9265,7 @@ bool CitrusEngine::run_gen_stream_core(const std::vector<uint32_t>& prompt,
                                 M.head_mix_combine(TT);
                                 if (pflag) M.prof_end();
                                 if (pflag) M.prof_begin(F_LM);
-                                lm_head_forward_launch(M.gpu.lm_head, M.d_mixed, TT, M.lhc,
-                                                       M.stream);
-                                lm_head_argmax_launch(M.lhc.logits, TT, M.lhc.vocab,
-                                                      M.lhc.argmax, M.stream);
+                                lm_head_forward_argmax_launch(M.gpu.lm_head, M.d_mixed, TT, M.lhc, M.lhc.argmax, M.stream);
                                 if (pflag) M.prof_end();
                             }
                             M.cap_taps = false;
@@ -9500,9 +9591,7 @@ bool CitrusEngine::run_gen_stream_core(const std::vector<uint32_t>& prompt,
                             M.head_mix_combine(8);
                             if (pflag) M.prof_end();
                             if (pflag) M.prof_begin(F_LM);
-                            lm_head_forward_launch(M.gpu.lm_head, M.d_mixed, 8, M.lhc, M.stream);
-                            lm_head_argmax_launch(M.lhc.logits, 8, M.lhc.vocab, M.lhc.argmax,
-                                                  M.stream);
+                            lm_head_forward_argmax_launch(M.gpu.lm_head, M.d_mixed, 8, M.lhc, M.lhc.argmax, M.stream);
                             if (pflag) M.prof_end();
                         }
                         M.cap_taps = false;

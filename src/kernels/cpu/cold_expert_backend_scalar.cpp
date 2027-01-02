@@ -473,6 +473,48 @@ static void fp16_linear_m_scalar(const uint16_t* __restrict__ W, int I, int O, i
     }
 }
 
+template <int MB>
+static void fp16_linear_row_range_m_scalar(const uint16_t* __restrict__ W, int I, int o0,
+                                           int nrows, const float* const* __restrict__ xr,
+                                           float* const* __restrict__ yr) {
+    for (int o = o0; o < o0 + nrows; ++o) {
+        const uint16_t* __restrict__ row = W + size_t(o) * size_t(I);
+        float acc[MB][16];
+        for (int m = 0; m < MB; ++m)
+            for (int j = 0; j < 16; ++j) acc[m][j] = 0.0f;
+        for (int i = 0; i < I; i += 16) {
+            for (int j = 0; j < 16; ++j) {
+                const float w = half_to_float(row[i + j]);
+                for (int m = 0; m < MB; ++m)
+                    acc[m][j] = std::fmaf(w, xr[m][i + j], acc[m][j]);
+            }
+        }
+        for (int m = 0; m < MB; ++m) yr[m][o - o0] = reduce16_lanes(acc[m]);
+    }
+}
+
+static void fp16_linear_row_range_scalar(const uint16_t* __restrict__ W, int I, int o0,
+                                         int nrows, int M, const float* const* __restrict__ xr,
+                                         float* const* __restrict__ yr) {
+    int m0 = 0;
+    while (m0 < M) {
+        const int rem = M - m0;
+        if (rem >= 4) {
+            fp16_linear_row_range_m_scalar<4>(W, I, o0, nrows, xr + m0, yr + m0);
+            m0 += 4;
+        } else if (rem == 3) {
+            fp16_linear_row_range_m_scalar<3>(W, I, o0, nrows, xr + m0, yr + m0);
+            m0 += 3;
+        } else if (rem == 2) {
+            fp16_linear_row_range_m_scalar<2>(W, I, o0, nrows, xr + m0, yr + m0);
+            m0 += 2;
+        } else {
+            fp16_linear_row_range_m_scalar<1>(W, I, o0, nrows, xr + m0, yr + m0);
+            m0 += 1;
+        }
+    }
+}
+
 static void expert_forward_fp16_m_scalar(const uint16_t* __restrict__ wg,
                                          const uint16_t* __restrict__ wu,
                                          const uint16_t* __restrict__ wd, Scratch& sc, int M,
@@ -580,6 +622,7 @@ const Backend kBackend = {
     be_forward_fp16,
     validate_mul1_impl_scalar,
     be_f32_to_f16,
+    fp16_linear_row_range_scalar,
 };
 
 }  // namespace

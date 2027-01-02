@@ -1394,7 +1394,30 @@ template <int QT>
 __device__ __forceinline__ void pf5_prep_scale_tab(const uint32_t* __restrict__ swarp,
                                                    int lane, int8_t* __restrict__ ssc) {
     using TR = QTraits<QT>;
-    if constexpr (!pf5_use_scale_tab<QT>()) {
+    if constexpr (QT == GQ_Q3_K) {
+        // 16 rows x 16 t-tiles = 256 scales; two lanes per row compute 8
+        // tiles each from one row-word load (same bits as tile_sc).
+        constexpr int kSW = TR::kStageWords;
+        const int row = lane & 15;
+        const int tb = (lane >> 4) * 8;
+        const uint32_t* rw = swarp + row * kSW;
+        const uint32_t sw0 = rw[24];
+        const uint32_t sw1 = rw[25];
+        const uint32_t sw2 = rw[26];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int t = tb + i;
+            const int h = t >> 3, c128 = (t >> 2) & 1, j = t & 3;
+            const int sb = c128 * 8 + j * 2 + h;
+            const uint32_t w = ((sb >> 2) & 1) ? sw1 : sw0;
+            const int ubyte = int((w >> (8 * (sb & 3))) & 0xFFu);
+            const int nib = (sb >= 8) ? (ubyte >> 4) : (ubyte & 15);
+            const int hi2 =
+                int((((sw2 >> (8 * (sb & 3))) & 0xFFu) >> (2 * (sb >> 2))) & 3u);
+            const int sc = (nib | (hi2 << 4)) - 32;
+            ssc[row * 16 + t] = int8_t(sc);
+        }
+    } else if constexpr (!pf5_use_scale_tab<QT>()) {
         (void)swarp;
         (void)lane;
         (void)ssc;
@@ -1475,15 +1498,12 @@ __device__ __forceinline__ void pf5_tile_tt(
         const int rt = ln * 8 + rowg;
         uint32_t b0h, b1h, b0l, b1l;
         if constexpr (pf5_ilv<QT>()) {
-            // Absent routes are zero-padded; one 128-bit interleaved load
-            // fetches {b0h, b1h, b0l, b1l} (16B-aligned quad).
             const uint4 bb = *reinterpret_cast<const uint4*>(sxp + ln * 2048);
             b0h = bb.x;
             b1h = bb.y;
             b0l = bb.z;
             b1l = bb.w;
         } else if constexpr (pf5_fast_path<QT>()) {
-            // Q2_0: swizzled dual-array layout, absent routes zeroed.
             const int idx =
                 rt * kPf5SxStride + ((t * 8 + q) ^ ((rowg & 7) << 2));
             b0h = sx_hi[idx];
@@ -1897,8 +1917,8 @@ __global__ void __launch_bounds__(256, 2) moe_gguf_pf_down5_kernel(
         }
         pf5_prep_scale_tab<QT>(wt, lane, ssc);
         __syncwarp();
-        pf5_tile_chunk_dispatch<QT>(rwa, rwb, sx_hi, sx_lo, sxs, ssc, nr, q, rowg, n_tiles,
-                                    accA);
+        pf5_tile_chunk_dispatch<QT>(rwa, rwb, sx_hi, sx_lo, sxs, ssc, nr, q, rowg,
+                                    n_tiles, accA);
         __syncwarp();
         if constexpr (pf5_async_stage<QT>()) {
             const uint32_t d1val =
@@ -1911,8 +1931,8 @@ __global__ void __launch_bounds__(256, 2) moe_gguf_pf_down5_kernel(
         }
         pf5_prep_scale_tab<QT>(wt, lane, ssc);
         __syncwarp();
-        pf5_tile_chunk_dispatch<QT>(rwa, rwb, sx_hi, sx_lo, sxs, ssc, nr, q, rowg, n_tiles,
-                                    accB);
+        pf5_tile_chunk_dispatch<QT>(rwa, rwb, sx_hi, sx_lo, sxs, ssc, nr, q, rowg,
+                                    n_tiles, accB);
         __syncthreads();
     }
     float* ebuf = reinterpret_cast<float*>(sx_hi) + warp * (8 * 20);
@@ -3503,22 +3523,47 @@ __device__ __forceinline__ void dec_advance_ptrs(L32Ptrs<QT>& p) {
     p.d += 32 * L::kD;
 }
 
+// Wave 8B (D2): L32 decode weight loads with read-only + 256B L2 prefetch
+// hint instead of streaming `cs` + explicit prefetch instructions.
+__device__ __forceinline__ uint4 dec_ld_nc_l2_v4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.nc.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+__device__ __forceinline__ uint32_t dec_ld_nc_l2_u32(const void* p) {
+    uint32_t v;
+    asm volatile("ld.global.nc.L2::256B.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ uint16_t dec_ld_nc_l2_u16(const void* p) {
+    uint16_t v;
+    asm volatile("ld.global.nc.L2::256B.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ uint32_t dec_ld_nc_l2_u8(const void* p) {
+    uint32_t v;
+    asm volatile("ld.global.nc.L2::256B.u8 %0, [%1];" : "=r"(v) : "l"(p));
+    return v & 0xFFu;
+}
+
 // Load the block for row offset `p * ROW_STRIDE` (p compile-time unrolled ->
 // immediate offsets, zero per-p address arithmetic).
 template <int QT, int ROW_STRIDE>
 __device__ __forceinline__ void dec_load_fields_row(const L32Ptrs<QT>& __restrict__ ptrs,
                                                     int p, LFields& f) {
     if constexpr (QT == GQ_Q3_K) {
-        f.a = __ldcs(reinterpret_cast<const uint4*>(ptrs.qs + p * ROW_STRIDE * 64));
-        f.b = __ldcs(reinterpret_cast<const uint4*>(ptrs.hm + p * ROW_STRIDE * 32));
-        f.m0 = *reinterpret_cast<const uint32_t*>(ptrs.sc_sw + p * ROW_STRIDE * 12);
-        f.m1 = *reinterpret_cast<const uint32_t*>(ptrs.sc + p * ROW_STRIDE * 12 + 8);
-        f.m2 = *reinterpret_cast<const uint16_t*>(ptrs.d + p * ROW_STRIDE * 2);
+        f.a = dec_ld_nc_l2_v4(ptrs.qs + p * ROW_STRIDE * 64);
+        f.b = dec_ld_nc_l2_v4(ptrs.hm + p * ROW_STRIDE * 32);
+        f.m0 = dec_ld_nc_l2_u32(ptrs.sc_sw + p * ROW_STRIDE * 12);
+        f.m1 = dec_ld_nc_l2_u32(ptrs.sc + p * ROW_STRIDE * 12 + 8);
+        f.m2 = dec_ld_nc_l2_u16(ptrs.d + p * ROW_STRIDE * 2);
         f.m3 = 0;
     } else if constexpr (QT == GQ_Q2_K) {
-        f.a = __ldcs(reinterpret_cast<const uint4*>(ptrs.qs + p * ROW_STRIDE * 64));
-        f.m0 = *reinterpret_cast<const uint8_t*>(ptrs.sc + p * ROW_STRIDE * 16);
-        f.m1 = *reinterpret_cast<const uint32_t*>(ptrs.dd + p * ROW_STRIDE * 4);
+        f.a = dec_ld_nc_l2_v4(ptrs.qs + p * ROW_STRIDE * 64);
+        f.m0 = dec_ld_nc_l2_u8(ptrs.sc + p * ROW_STRIDE * 16);
+        f.m1 = dec_ld_nc_l2_u32(ptrs.dd + p * ROW_STRIDE * 4);
         f.b = make_uint4(0, 0, 0, 0);
         f.m2 = 0;
         f.m3 = 0;
@@ -3744,24 +3789,7 @@ __device__ __forceinline__ void dec_gu_route_l32(
         const float* xp = x_dev + size_t(tok) * kHidden + 16 * l16;
         #pragma unroll 1
         for (int kb = 0; kb < 8; ++kb) {
-            if constexpr (GQT == GQ_Q3_K) {
-                if ((lane & 15) == 0 && kb < 7) {
-                    // L2 + L1 prefetch next kb's 4-row qs/hm tile (immediate
-                    // offsets from the live plane pointers -> no extra regs).
-                    asm volatile("prefetch.global.L2 [%0+2048];" :: "l"(ptrs.qs));
-                    asm volatile("prefetch.global.L2 [%0+2176];" :: "l"(ptrs.qs));
-                    asm volatile("prefetch.global.L2 [%0+1024];" :: "l"(ptrs.hm));
-                    asm volatile("prefetch.global.L1 [%0+2048];" :: "l"(ptrs.qs));
-                    asm volatile("prefetch.global.L1 [%0+2176];" :: "l"(ptrs.qs));
-                    asm volatile("prefetch.global.L1 [%0+1024];" :: "l"(ptrs.hm));
-                }
-                if ((lane & 15) == 0 && kb < 5) {
-                    // W5A: 3-kb-ahead L2 prefetch to cover DRAM latency.
-                    asm volatile("prefetch.global.L2 [%0+6144];" :: "l"(ptrs.qs));
-                    asm volatile("prefetch.global.L2 [%0+6272];" :: "l"(ptrs.qs));
-                    asm volatile("prefetch.global.L2 [%0+3072];" :: "l"(ptrs.hm));
-                }
-            } else if constexpr (GQT == GQ_Q2_K) {
+            if constexpr (GQT == GQ_Q2_K) {
                 if ((lane & 15) == 0 && kb < 7) {
                     asm volatile("prefetch.global.L2 [%0+2048];" :: "l"(ptrs.qs));
                     asm volatile("prefetch.global.L2 [%0+2176];" :: "l"(ptrs.qs));
@@ -3988,24 +4016,7 @@ __device__ __noinline__ void dec_gu_batch_l32(
         L32Ptrs<GQT> ptrs = dec_make_ptrs<GQT, 8>(half ? utile : gtile, r0, l16);
         #pragma unroll 1
         for (int kb = 0; kb < 8; ++kb) {
-            if constexpr (GQT == GQ_Q3_K) {
-                if ((lane & 15) == 0 && kb < 7) {
-                    // L2 + L1 prefetch next kb's 4-row qs/hm tile (immediate
-                    // offsets from the live plane pointers -> no extra regs).
-                    asm volatile("prefetch.global.L2 [%0+2048];" :: "l"(ptrs.qs));
-                    asm volatile("prefetch.global.L2 [%0+2176];" :: "l"(ptrs.qs));
-                    asm volatile("prefetch.global.L2 [%0+1024];" :: "l"(ptrs.hm));
-                    asm volatile("prefetch.global.L1 [%0+2048];" :: "l"(ptrs.qs));
-                    asm volatile("prefetch.global.L1 [%0+2176];" :: "l"(ptrs.qs));
-                    asm volatile("prefetch.global.L1 [%0+1024];" :: "l"(ptrs.hm));
-                }
-                if ((lane & 15) == 0 && kb < 5) {
-                    // W5A: 3-kb-ahead L2 prefetch to cover DRAM latency.
-                    asm volatile("prefetch.global.L2 [%0+6144];" :: "l"(ptrs.qs));
-                    asm volatile("prefetch.global.L2 [%0+6272];" :: "l"(ptrs.qs));
-                    asm volatile("prefetch.global.L2 [%0+3072];" :: "l"(ptrs.hm));
-                }
-            } else if constexpr (GQT == GQ_Q2_K) {
+            if constexpr (GQT == GQ_Q2_K) {
                 if ((lane & 15) == 0 && kb < 7) {
                     asm volatile("prefetch.global.L2 [%0+2048];" :: "l"(ptrs.qs));
                     asm volatile("prefetch.global.L2 [%0+2176];" :: "l"(ptrs.qs));
@@ -4024,12 +4035,14 @@ __device__ __noinline__ void dec_gu_batch_l32(
             }
             __syncthreads();
             #pragma unroll
-            for (int p = 0; p < kDecGuRP; ++p) {
+            for (int pp = 0; pp < kDecGuRP; pp += 2) {
                 LFields f;
-                dec_load_fields_row<GQT, 1>(ptrs, p, f);
-                float wv[16];
-                float fsc, minoff;
-                dec_decode_weights_l32<GQT, 8>(f, l16, wv, fsc, minoff);
+                float wv0[16], wv1[16];
+                float fsc0, min0, fsc1, min1;
+                dec_load_fields_row<GQT, 1>(ptrs, pp, f);
+                dec_decode_weights_l32<GQT, 8>(f, l16, wv0, fsc0, min0);
+                dec_load_fields_row<GQT, 1>(ptrs, pp + 1, f);
+                dec_decode_weights_l32<GQT, 8>(f, l16, wv1, fsc1, min1);
                 #pragma unroll
                 for (int t = 0; t < kDecFastRMax; ++t) {
                     if (t < nrc) {
@@ -4037,7 +4050,8 @@ __device__ __noinline__ void dec_gu_batch_l32(
                         float xsum;
                         dec_load_x16<need_sum>(
                             sx + t * kDecSxRoute + l16 * kDecSxStride, xv, xsum);
-                        dec_dot_weights_l32<GQT>(wv, fsc, minoff, xv, xsum, acc[p][t]);
+                        dec_dot_weights_l32<GQT>(wv0, fsc0, min0, xv, xsum, acc[pp][t]);
+                        dec_dot_weights_l32<GQT>(wv1, fsc1, min1, xv, xsum, acc[pp + 1][t]);
                     }
                 }
             }
@@ -4106,7 +4120,7 @@ constexpr int kDecGuFastMinBlocks =
         ? ((GQT == UQT) ? 4 : 3)
         : ((GQT == GQ_Q3_K || UQT == GQ_Q3_K)
                ? ((GQT == UQT) ? 5 : 4)
-               : ((GQT == UQT) ? 6 : 5));
+               : ((GQT == UQT) ? 5 : 5));
 
 template <int GQT, int UQT>
 __global__ void __launch_bounds__(128, kDecGuFastMinBlocks<GQT, UQT>)
@@ -4168,13 +4182,6 @@ __device__ __forceinline__ void dec_dn_route_l32(
     float acc[kDecFastRP] = {0.0f, 0.0f, 0.0f, 0.0f};
     #pragma unroll
     for (int kb = 0; kb < 2; ++kb) {
-        if constexpr (QDT == GQ_Q3_K) {
-            if (lane == 0 && kb == 0) {
-                asm volatile("prefetch.global.L2 [%0+2048];" :: "l"(ptrs.qs));
-                asm volatile("prefetch.global.L2 [%0+2176];" :: "l"(ptrs.qs));
-                asm volatile("prefetch.global.L2 [%0+1024];" :: "l"(ptrs.hm));
-            }
-        }
         float xv[16];
         float xsum;
         dec_load_x16<need_sum>(xp + kb * 256, xv, xsum);
@@ -4216,13 +4223,6 @@ __device__ __noinline__ void dec_dn_batch4_l32(
         for (int t = 0; t < kDecFastRMax; ++t) acc[p][t] = 0.0f;
     #pragma unroll 1
     for (int kb = 0; kb < 2; ++kb) {
-        if constexpr (QDT == GQ_Q3_K) {
-            if (lane == 0 && kb == 0) {
-                asm volatile("prefetch.global.L2 [%0+2048];" :: "l"(ptrs.qs));
-                asm volatile("prefetch.global.L2 [%0+2176];" :: "l"(ptrs.qs));
-                asm volatile("prefetch.global.L2 [%0+1024];" :: "l"(ptrs.hm));
-            }
-        }
         for (int idx = tid; idx < nrc * 64; idx += 128) {
             const int t = idx >> 6, e = idx & 63;
             const float4 v = *reinterpret_cast<const float4*>(
@@ -4232,12 +4232,14 @@ __device__ __noinline__ void dec_dn_batch4_l32(
         }
         __syncthreads();
         #pragma unroll
-        for (int p = 0; p < kDecFastRP; ++p) {
+        for (int pp = 0; pp < kDecFastRP; pp += 2) {
             LFields f;
-            dec_load_fields_row<QDT, 2>(ptrs, p, f);
-            float wv[16];
-            float fsc, minoff;
-            dec_decode_weights_l32<QDT, 2>(f, l16, wv, fsc, minoff);
+            float wv0[16], wv1[16];
+            float fsc0, min0, fsc1, min1;
+            dec_load_fields_row<QDT, 2>(ptrs, pp, f);
+            dec_decode_weights_l32<QDT, 2>(f, l16, wv0, fsc0, min0);
+            dec_load_fields_row<QDT, 2>(ptrs, pp + 1, f);
+            dec_decode_weights_l32<QDT, 2>(f, l16, wv1, fsc1, min1);
             #pragma unroll
             for (int t = 0; t < kDecFastRMax; ++t) {
                 if (t < nrc) {
@@ -4245,7 +4247,8 @@ __device__ __noinline__ void dec_dn_batch4_l32(
                     float xsum;
                     dec_load_x16<need_sum>(sx + t * kDecSxRoute + l16 * kDecSxStride, xv,
                                            xsum);
-                    dec_dot_weights_l32<QDT>(wv, fsc, minoff, xv, xsum, acc[p][t]);
+                    dec_dot_weights_l32<QDT>(wv0, fsc0, min0, xv, xsum, acc[pp][t]);
+                    dec_dot_weights_l32<QDT>(wv1, fsc1, min1, xv, xsum, acc[pp + 1][t]);
                 }
             }
         }
@@ -4273,7 +4276,7 @@ __device__ __noinline__ void dec_dn_batch4_l32(
 
 template <int QDT>
 constexpr int kDecDnFastMinBlocks =
-    (QDT == GQ_Q5_K) ? 4 : ((QDT == GQ_Q3_K) ? 5 : 6);
+    (QDT == GQ_Q3_K) ? 5 : 4;
 
 template <int QDT>
 __global__ void __launch_bounds__(128, kDecDnFastMinBlocks<QDT>)

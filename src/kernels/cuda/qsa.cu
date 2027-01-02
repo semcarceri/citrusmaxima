@@ -38,6 +38,26 @@ __device__ __forceinline__ float h2f(uint16_t u) {
     return __half2float(__ushort_as_half(u));
 }
 
+// Wave 8B: read-only global loads with 256B L2 prefetch hint for the QSA
+// verify cell streams (each cell reads contiguous K/V/scale chunks shared over
+// multiple lanes / tokens).
+__device__ __forceinline__ uint32_t qsa_ld_nc_l2_32(const void* p) {
+    uint32_t v;
+    asm volatile("ld.global.nc.L2::256B.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ uint16_t qsa_ld_nc_l2_16(const void* p) {
+    uint16_t v;
+    asm volatile("ld.global.nc.L2::256B.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ uint32_t qsa_ld_nc_l2_8(const void* p) {
+    uint32_t v;
+    asm volatile("ld.global.nc.L2::256B.u8 %0, [%1];" : "=r"(v) : "l"(p));
+    return v & 0xFFu;
+}
+
+
 __device__ __forceinline__ uint16_t f2h(float f) {
     return __half_as_ushort(__float2half_rn(f));
 }
@@ -2584,50 +2604,59 @@ __global__ void __launch_bounds__(128) qsa_pool_score_tree_q4_multi_kernel(
     const uint16_t* __restrict__ idx_scale, const int8_t* __restrict__ pool_tree,
     const uint16_t* __restrict__ pool_tree_sc, float* __restrict__ pool_scores,
     int max_pools, const TreeMeta* __restrict__ meta, int slot, int T) {
-    // W4A: 16 lanes per pool (two pools per warp), exact reduction order.
-    // Each lane owns original-lane pair {r, r+16} (r = lane & 15) and keeps
-    // both 4-element dot partials; the local sum (d_r + d_{r+16}) reproduces
-    // the first xor-16 level of warp_sum_f, then width-16 xor 8/4/2/1 shuffles
-    // reproduce the remaining levels bit-for-bit (lanes 0..15 evolve
-    // independently after xor16). This keeps q in registers (32 floats) and
-    // cuts the per-pool shuffle count from 20 to 8 while halving warp_sum_f
-    // latency chains per pool.
+    // Wave 8B: two tree tokens share each pooled key load/dequant (each warp
+    // still owns one token pair and two pools per half-warp). Per-(token,head)
+    // FMA/shuffle/ReLU accumulation order is unchanged -> bit-identical.
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int wglob = int(blockIdx.x) * 4 + warp;
-    const int nworkers = int(gridDim.x) * 4 / T;
-    const int tok = wglob % T;
-    const int pworker = wglob / T;
+    const int pairs = (T + 1) >> 1;
+    const int nworkers = int(gridDim.x) * 4 / pairs;
+    const int pairidx = wglob % pairs;
+    const int pworker = wglob / pairs;
+    const int tokA = 2 * pairidx;
+    const int tokB = tokA + 1;
     const int r = lane & 15;
     const int g = lane >> 4;  // 0: pool j0, 1: pool j1
     const int start = meta->start;
     const int n_past = start >> 2;
-    const int nvis_t = (meta->pos[tok] + 1) >> 2;
-    if (nvis_t > kMaxSelPools) {
-        // q for original lanes r and r+16 for all 4 heads (32 floats).
-        float q0[kIdxHeads][8];
-        const float* qb = qidx + size_t(tok) * kIdxHeads * kIdxDim;
+    const bool actA = tokA < T && (((meta->pos[tokA] + 1) >> 2) > kMaxSelPools);
+    const bool actB = tokB < T && (((meta->pos[tokB] + 1) >> 2) > kMaxSelPools);
+    if (actA || actB) {
+        float qA[kIdxHeads][8];
+        float qB[kIdxHeads][8];
 #pragma unroll
         for (int h = 0; h < kIdxHeads; ++h) {
-            const float4 a = *reinterpret_cast<const float4*>(qb + h * kIdxDim + r * 4);
-            const float4 b =
-                *reinterpret_cast<const float4*>(qb + h * kIdxDim + (r + 16) * 4);
-            q0[h][0] = a.x; q0[h][1] = a.y; q0[h][2] = a.z; q0[h][3] = a.w;
-            q0[h][4] = b.x; q0[h][5] = b.y; q0[h][6] = b.z; q0[h][7] = b.w;
+            float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f), b0 = a0;
+            float4 a1 = a0, b1 = a0;
+            if (actA) {
+                const float* qa = qidx + size_t(tokA) * kIdxHeads * kIdxDim + h * kIdxDim;
+                a0 = *reinterpret_cast<const float4*>(qa + r * 4);
+                b0 = *reinterpret_cast<const float4*>(qa + (r + 16) * 4);
+            }
+            if (actB) {
+                const float* qb = qidx + size_t(tokB) * kIdxHeads * kIdxDim + h * kIdxDim;
+                a1 = *reinterpret_cast<const float4*>(qb + r * 4);
+                b1 = *reinterpret_cast<const float4*>(qb + (r + 16) * 4);
+            }
+            qA[h][0] = a0.x; qA[h][1] = a0.y; qA[h][2] = a0.z; qA[h][3] = a0.w;
+            qA[h][4] = b0.x; qA[h][5] = b0.y; qA[h][6] = b0.z; qA[h][7] = b0.w;
+            qB[h][0] = a1.x; qB[h][1] = a1.y; qB[h][2] = a1.z; qB[h][3] = a1.w;
+            qB[h][4] = b1.x; qB[h][5] = b1.y; qB[h][6] = b1.z; qB[h][7] = b1.w;
         }
-        const int sj0 = r >> 3;  // scale slot for original lane r (0/1)
-        const int sj1 = 2 + sj0;  // scale slot for original lane r+16 (2/3)
+        const int sj0 = r >> 3;
+        const int sj1 = 2 + sj0;
         for (int jp = 2 * pworker; jp < n_past; jp += 2 * nworkers) {
             const int jw = jp + g;
-            const int j = (jw < n_past) ? jw : jp;  // clamp read for idle half
-            const float s0 = h2f(idx_scale[size_t(j) * 4 + sj0]);
-            const float s1 = h2f(idx_scale[size_t(j) * 4 + sj1]);
+            const int j = (jw < n_past) ? jw : jp;
+            const float s0 = h2f(qsa_ld_nc_l2_16(&idx_scale[size_t(j) * 4 + sj0]));
+            const float s1 = h2f(qsa_ld_nc_l2_16(&idx_scale[size_t(j) * 4 + sj1]));
             float f0[4], f1[4];
             if constexpr (IB == 4) {
-                const uint16_t raw0 = *reinterpret_cast<const uint16_t*>(
+                const uint16_t raw0 = qsa_ld_nc_l2_16(
                     reinterpret_cast<const uint8_t*>(idx_pool) + size_t(j) * 64 + r * 2);
-                const uint16_t raw1 = *reinterpret_cast<const uint16_t*>(
+                const uint16_t raw1 = qsa_ld_nc_l2_16(
                     reinterpret_cast<const uint8_t*>(idx_pool) + size_t(j) * 64 +
                     (r + 16) * 2);
                 f0[0] = float(int(raw0 & 0xFu) - 8) * s0;
@@ -2639,9 +2668,9 @@ __global__ void __launch_bounds__(128) qsa_pool_score_tree_q4_multi_kernel(
                 f1[2] = float(int((raw1 >> 8) & 0xFu) - 8) * s1;
                 f1[3] = float(int((raw1 >> 12) & 0xFu) - 8) * s1;
             } else {
-                const uint8_t raw0 = *reinterpret_cast<const uint8_t*>(
+                const uint32_t raw0 = qsa_ld_nc_l2_8(
                     reinterpret_cast<const uint8_t*>(idx_pool) + size_t(j) * 32 + r);
-                const uint8_t raw1 = *reinterpret_cast<const uint8_t*>(
+                const uint32_t raw1 = qsa_ld_nc_l2_8(
                     reinterpret_cast<const uint8_t*>(idx_pool) + size_t(j) * 32 + r + 16);
                 f0[0] = qsa_q2_level(int(raw0 & 3u)) * s0;
                 f0[1] = qsa_q2_level(int((raw0 >> 2) & 3u)) * s0;
@@ -2652,28 +2681,45 @@ __global__ void __launch_bounds__(128) qsa_pool_score_tree_q4_multi_kernel(
                 f1[2] = qsa_q2_level(int((raw1 >> 4) & 3u)) * s1;
                 f1[3] = qsa_q2_level(int((raw1 >> 6) & 3u)) * s1;
             }
-            float a = 0.0f;
+            float aA = 0.0f, aB = 0.0f;
 #pragma unroll
             for (int h = 0; h < kIdxHeads; ++h) {
-                const float d0 = fmaf(q0[h][0], f0[0],
-                                      fmaf(q0[h][1], f0[1],
-                                           fmaf(q0[h][2], f0[2], q0[h][3] * f0[3])));
-                const float d1 = fmaf(q0[h][4], f1[0],
-                                      fmaf(q0[h][5], f1[1],
-                                           fmaf(q0[h][6], f1[2], q0[h][7] * f1[3])));
-                float v = d0 + d1;
-                v += __shfl_xor_sync(0xffffffffu, v, 8, 16);
-                v += __shfl_xor_sync(0xffffffffu, v, 4, 16);
-                v += __shfl_xor_sync(0xffffffffu, v, 2, 16);
-                v += __shfl_xor_sync(0xffffffffu, v, 1, 16);
-                a = fmaf(fmaxf(v, 0.0f), kIdxScale, a);
+                if (actA) {
+                    const float d0 = fmaf(qA[h][0], f0[0],
+                                          fmaf(qA[h][1], f0[1],
+                                               fmaf(qA[h][2], f0[2], qA[h][3] * f0[3])));
+                    const float d1 = fmaf(qA[h][4], f1[0],
+                                          fmaf(qA[h][5], f1[1],
+                                               fmaf(qA[h][6], f1[2], qA[h][7] * f1[3])));
+                    float v = d0 + d1;
+                    v += __shfl_xor_sync(0xffffffffu, v, 8, 16);
+                    v += __shfl_xor_sync(0xffffffffu, v, 4, 16);
+                    v += __shfl_xor_sync(0xffffffffu, v, 2, 16);
+                    v += __shfl_xor_sync(0xffffffffu, v, 1, 16);
+                    aA = fmaf(fmaxf(v, 0.0f), kIdxScale, aA);
+                }
+                if (actB) {
+                    const float d0 = fmaf(qB[h][0], f0[0],
+                                          fmaf(qB[h][1], f0[1],
+                                               fmaf(qB[h][2], f0[2], qB[h][3] * f0[3])));
+                    const float d1 = fmaf(qB[h][4], f1[0],
+                                          fmaf(qB[h][5], f1[1],
+                                               fmaf(qB[h][6], f1[2], qB[h][7] * f1[3])));
+                    float v = d0 + d1;
+                    v += __shfl_xor_sync(0xffffffffu, v, 8, 16);
+                    v += __shfl_xor_sync(0xffffffffu, v, 4, 16);
+                    v += __shfl_xor_sync(0xffffffffu, v, 2, 16);
+                    v += __shfl_xor_sync(0xffffffffu, v, 1, 16);
+                    aB = fmaf(fmaxf(v, 0.0f), kIdxScale, aB);
+                }
             }
-            if (r == 0 && jw < n_past)
-                pool_scores[size_t(tok) * max_pools + jw] = a;
+            if (r == 0 && jw < n_past) {
+                if (actA) pool_scores[size_t(tokA) * max_pools + jw] = aA;
+                if (actB) pool_scores[size_t(tokB) * max_pools + jw] = aB;
+            }
         }
     }
-    // Tree-side pools j >= n_past (at most 4 per token) use the ancestor's
-    // pooled key scratch; assign each (token, offset) pair to one warp.
+    // Tree-side pools j >= n_past (unchanged).
     if (wglob < T * 4) {
         const int tt = wglob >> 2;
         const int j = n_past + (wglob & 3);
@@ -3760,37 +3806,57 @@ __global__ void __launch_bounds__(128, 1) qsa_attention_split_tree_q4_kernel(
 }
 
 // Final split-KV reduction + FWHT128 un-rotation of O_rot + sigmoid gate.
+// Wave 8B: 256 threads map one thread per output dimension (coalesced split
+// loads, 1/8 the loop depth); split max/softmax scale/inv are still computed
+// sequentially in s=0..splits-1 order by thread 0 into shared, and each
+// dimension accumulates splits in the identical ascending s order => bit-exact
+// to the legacy 32-thread warp-per-head reduction. The FWHT128 + sigmoid gate
+// + fused Q8 quantization epilogue still runs on warp 0 with the same lane
+// mapping and arithmetic order.
 __global__ void qsa_attention_merge_q4_kernel(
     const float* __restrict__ qg, const float* __restrict__ partial,
     float* __restrict__ gated, int splits, int T, uint2* __restrict__ bpack,
     float* __restrict__ bscale, int nb) {
     __shared__ alignas(16) float sO[256];
+    __shared__ float s_aw[32];
+    __shared__ float s_inv;
     const int block = blockIdx.x;  // t*16+h
     const int h = block % kHeads;
     const int t = block / kHeads;
     if (t >= T) return;
-    const int lane = threadIdx.x & 31;
-    const int dbase = lane * 8;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
     const size_t th_base = size_t(block) * splits;
-    float mg = -INFINITY;
-    for (int s = 0; s < splits; ++s) {
-        const float ms = partial[(th_base + s) * 258 + 0];
-        if (partial[(th_base + s) * 258 + 1] > 0.0f) mg = fmaxf(mg, ms);
+    if (tid == 0) {
+        float mg = -INFINITY;
+        for (int s = 0; s < splits; ++s) {
+            const float ms = partial[(th_base + s) * 258 + 0];
+            if (partial[(th_base + s) * 258 + 1] > 0.0f) mg = fmaxf(mg, ms);
+        }
+        float ltot = 0.0f;
+        for (int s = 0; s < splits; ++s) {
+            const float* ps = partial + (th_base + s) * 258;
+            float aw = 0.0f;
+            if (ps[1] > 0.0f) {
+                aw = __expf(ps[0] - mg);
+                ltot += ps[1] * aw;
+            }
+            s_aw[s] = aw;
+        }
+        s_inv = ltot > 0.0f ? 1.0f / ltot : 0.0f;
     }
-    float ltot = 0.0f;
-    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    for (int s = 0; s < splits; ++s) {
-        const float* ps = partial + (th_base + s) * 258;
-        if (ps[1] <= 0.0f) continue;
-        const float aw = __expf(ps[0] - mg);
-        ltot += ps[1] * aw;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) acc[k] = fmaf(ps[2 + dbase + k], aw, acc[k]);
+    __syncthreads();
+    if (tid < 256) {
+        float acc = 0.0f;
+        for (int s = 0; s < splits; ++s) {
+            const float* ps = partial + (th_base + s) * 258;
+            if (ps[1] <= 0.0f) continue;
+            acc = fmaf(ps[2 + tid], s_aw[s], acc);
+        }
+        sO[tid] = acc * s_inv;
     }
-    const float inv = ltot > 0.0f ? 1.0f / ltot : 0.0f;
-#pragma unroll
-    for (int k = 0; k < 8; ++k) sO[dbase + k] = acc[k] * inv;
-    __syncwarp();
+    __syncthreads();
+    if (tid >= 32) return;
     float v0[4], v1[4];
     qsa_load4(sO, lane, v0);
     qsa_load4(sO + 128, lane, v1);
@@ -4444,8 +4510,8 @@ qsa_attention_split_tree_mma_q4_kernel(
                      size_t(kv) * kKHead;
                 vp = reinterpret_cast<const uint8_t*>(v_pool) + cell * kVStride +
                      size_t(kv) * kVHead;
-                ksu = k_scale[cell * 16 + kv * 8 + (lane >> 2)];
-                vsu = v_scale[cell * 16 + kv * 8 + (lane >> 2)];
+                ksu = qsa_ld_nc_l2_16(&k_scale[cell * 16 + kv * 8 + (lane >> 2)]);
+                vsu = qsa_ld_nc_l2_16(&v_scale[cell * 16 + kv * 8 + (lane >> 2)]);
             } else {
                 const int u = tree_ancestor_at_depth(meta, t, cidx - start);
                 const size_t tnode = size_t(slot) * 16 + size_t(u);
@@ -4453,36 +4519,38 @@ qsa_attention_split_tree_mma_q4_kernel(
                      size_t(kv) * kKHead;
                 vp = reinterpret_cast<const uint8_t*>(v_tree) + tnode * kVStride +
                      size_t(kv) * kVHead;
-                ksu = k_tree_sc[tnode * 16 + kv * 8 + (lane >> 2)];
-                vsu = v_tree_sc[tnode * 16 + kv * 8 + (lane >> 2)];
+                ksu = qsa_ld_nc_l2_16(&k_tree_sc[tnode * 16 + kv * 8 + (lane >> 2)]);
+                vsu = qsa_ld_nc_l2_16(&v_tree_sc[tnode * 16 + kv * 8 + (lane >> 2)]);
             }
             if (!valid) { ksu = 0; vsu = 0; }
             ksc[j] = ksu;
             vsc[j] = vsu;
             if constexpr (KB == 4) {
-                kr0[j] = valid ? *reinterpret_cast<const uint32_t*>(kp + lane * 4) : 0u;
+                kr0[j] = valid ? qsa_ld_nc_l2_32(kp + lane * 4) : 0u;
                 kr1[j] = 0u;
             } else if constexpr (KB == 5) {
-                kr0[j] = valid ? *reinterpret_cast<const uint32_t*>(kp + lane * 4) : 0u;
-                kr1[j] = valid ? uint32_t(kp[128 + lane]) : 0u;
+                kr0[j] = valid ? qsa_ld_nc_l2_32(kp + lane * 4) : 0u;
+                kr1[j] = valid ? qsa_ld_nc_l2_8(kp + 128 + lane) : 0u;
             } else if constexpr (KB == 6) {
-                kr0[j] = valid ? *reinterpret_cast<const uint32_t*>(kp + lane * 4) : 0u;
-                kr1[j] = valid ? uint32_t(*reinterpret_cast<const uint16_t*>(
-                                    kp + 128 + lane * 2)) : 0u;
+                kr0[j] = valid ? qsa_ld_nc_l2_32(kp + lane * 4) : 0u;
+                kr1[j] = valid ? uint32_t(qsa_ld_nc_l2_16(kp + 128 + lane * 2)) : 0u;
             } else {
-                const uint2 kw = valid
-                    ? *reinterpret_cast<const uint2*>(kp + lane * 8) : make_uint2(0u, 0u);
+                uint2 kw = make_uint2(0u, 0u);
+                if (valid) {
+                    asm volatile("ld.global.nc.L2::256B.v2.u32 {%0,%1}, [%2];"
+                                 : "=r"(kw.x), "=r"(kw.y)
+                                 : "l"(kp + lane * 8));
+                }
                 kr0[j] = kw.x;
                 kr1[j] = kw.y;
             }
             if constexpr (VB == 4) {
-                vr[j] = valid ? *reinterpret_cast<const uint32_t*>(vp + lane * 4) : 0u;
+                vr[j] = valid ? qsa_ld_nc_l2_32(vp + lane * 4) : 0u;
             } else if constexpr (VB == 3) {
-                vr[j] = valid ? (uint32_t(*reinterpret_cast<const uint16_t*>(vp + lane * 2)) |
-                                 (uint32_t(vp[64 + lane]) << 16)) : 0u;
+                vr[j] = valid ? (uint32_t(qsa_ld_nc_l2_16(vp + lane * 2)) |
+                                 (qsa_ld_nc_l2_8(vp + 64 + lane) << 16)) : 0u;
             } else {
-                vr[j] = valid ? uint32_t(*reinterpret_cast<const uint16_t*>(vp + lane * 2))
-                              : 0u;
+                vr[j] = valid ? uint32_t(qsa_ld_nc_l2_16(vp + lane * 2)) : 0u;
             }
         }
         // ---- (1) K dequant -> sK ----
@@ -5123,8 +5191,9 @@ static void qsa_pool_score_tree_dispatch(int kv_mode, const float* qidx,
                                          int max_pools, const TreeMeta* meta, int slot, int T,
                                          cudaStream_t stream) {
     if (T <= 0) return;
-    int pgrid = kScoreMultiCtas;
-    while ((pgrid * 4) % T != 0) ++pgrid;
+    int pgrid = 480;
+    const int pairs = (T + 1) >> 1;
+    while ((pgrid * 4) % pairs != 0) ++pgrid;
     if (kv_mode == kQsaKvK8V2Rot || kv_mode == kQsaKvK6V2Rot)
         qsa_pool_score_tree_q4_multi_kernel<2><<<pgrid, 128, 0, stream>>>(
             qidx, idx_pool, idx_scale, pool_tree, pool_tree_sc, pool_scores, max_pools,
@@ -5566,7 +5635,7 @@ void qsa_forward_launch_dev(const QsaLayerGpu& W, const int32_t* page_table, int
         qsa_attn_split_dispatch(c.kv_mode, c.qn, c.kept_cells, c.kept_count, page_table,
                                 W.k_pool, W.k_scale, W.v_pool, W.v_scale, c.attn_partial,
                                 splits, T, stream);
-        qsa_attention_merge_q4_kernel<<<T * kHeads, 32, 0, stream>>>(
+        qsa_attention_merge_q4_kernel<<<T * kHeads, 256, 0, stream>>>(
             c.qg, c.attn_partial, c.gated, splits, T, dense.bpack, dense.bscale, W.o.I / 32);
     }
     subprof_end("qsa.attn_split", stream);
@@ -5660,7 +5729,7 @@ void qsa_forward_tree_launch_dev(const QsaLayerGpu& W, const int32_t* page_table
                                      page_table, W.k_pool, W.k_scale, W.v_pool, W.v_scale,
                                      c.k_tree, c.k_tree_sc, c.v_tree, c.v_tree_sc,
                                      c.attn_partial, splits, T, W.slot, meta_dev, stream);
-        qsa_attention_merge_q4_kernel<<<T * kHeads, 32, 0, stream>>>(
+        qsa_attention_merge_q4_kernel<<<T * kHeads, 256, 0, stream>>>(
             c.qg, c.attn_partial, c.gated, splits, T, dense.bpack, dense.bscale, W.o.I / 32);
     }
     subprof_end("qsa.attn_split", stream);
@@ -6325,6 +6394,22 @@ void qsa_forward_prefill_launch_dev(const QsaLayerGpu& W, const int32_t* page_ta
             c.sel_count_l + t0, c.kept_cells_l + size_t(t0) * 2052,
             c.kept_count_l + t0, c.max_pools, tb, c.pos_dev, t0);
         subprof_end("p.qsa.select", stream);
+    }
+    // Diagnostic kept-cell probe hook for the prefill path (env-gated; no-op
+    // when Q4_PROBE_KV_LRU is unset). Optional Q4_PROBE_MIN_POS samples later
+    // slices when the 64-round probe buffer would otherwise cover only the
+    // first calls.
+    if (c.probe_enabled) {
+        static const int probe_min_pos = []() {
+            const char* e = std::getenv("Q4_PROBE_MIN_POS");
+            return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        if (pos0 >= probe_min_pos) {
+            const int pT = T < 16 ? T : 16;
+            qsa_probe_record_kernel<<<pT, 128, 0, stream>>>(
+                W.slot, c.probe_round, c.probe_buf, c.probe_counts, c.probe_cap_rounds,
+                c.kept_cells_l, c.kept_count_l, pT);
+        }
     }
     subprof_begin("p.qsa.attn_split", stream);
     if (!q4) {

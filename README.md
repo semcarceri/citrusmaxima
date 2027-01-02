@@ -26,7 +26,7 @@
 
 | Model (16 GB GPU) | Max context | Decode @64K | Prefill @64K |
 |---|---:|---:|---:|
-| Qwen4-35B-A3B `Q3_K` | 256K | 148 tok/s | 2,792 tok/s |
+| Qwen4-35B-A3B `Q3_K` | 256K | 159 tok/s | 2,860 tok/s |
 | Mistral 5 Nano `IQ3_S` | 200K | 72 tok/s | 2,368 tok/s |
 | Muse Glimmer 1.5 30B `IQ3_XXS` | 256K *(64K def)* | 102 tok/s | 953 tok/s |
 
@@ -109,18 +109,20 @@ Locked paired profile: RTX A5000 Laptop 16 GB (`sm_86`), GPU 1,335 MHz / 115 W, 
 
 | Engine | 4K | 16K | 32K | 64K | 128K | 256K |
 |---|---:|---:|---:|---:|---:|---:|
-| CitrusMaxima v1.0 · Q3_K | **155.3** | **167.0** | **157.2** | 147.7 | **166.2** | **120.0** |
+| CitrusMaxima v1.1 · Q3_K | **167.8** | **179.9** | **170.1** | **159.1** | **179.2** | **150.2** |
 | CitrusMaxima v1.0 · EXL3 | 138.3 | 137.7 | 120.1 | 104.0 | 120.7 | — |
-| Stock Seppia v0.8.5 · DFlash2 | 153.4 | 137.3 | 149.0 | **158.5** | 138.3 | — |
+| Stock Seppia v0.8.5 · DFlash2 | 153.4 | 137.3 | 149.0 | 158.5 | 138.3 | — |
 | Basalt-Ampere v0.12.0 · `.basalt` | 91.6 | 99.3 | 101.1 | 88.1 | 83.4 | 99.3 |
 | QEngine 2.7.3 · A-KF best (MTP/DFlash2) | 77.8 | 93.6 | 73.2 | 78.3 | 62.9 | — |
 | Stock llama.cpp b13735 | 58.9 | 57.0 | 57.5 | 55.5 | 52.5 | — |
+
+*Q3_K 256K cell: locked CLI run (server 256K run peaked at 91.0 °C ThermalGuard: 2,527.3 / 137.7 tok/s).*
 
 **Prefill vs context (tok/s, same request as decode)**
 
 | Engine | 4K | 16K | 32K | 64K | 128K | 256K |
 |---|---:|---:|---:|---:|---:|---:|
-| CitrusMaxima v1.0 · Q3_K | 2,779.3 | 2,772.8 | 2,804.9 | 2,791.5 | 2,736.2 | 2,494.9 |
+| CitrusMaxima v1.1 · Q3_K | 2,922.3 | 2,908.0 | 2,880.3 | 2,860.3 | 2,794.9 | 2,532.5 |
 | CitrusMaxima v1.0 · EXL3 | 2,203.1 | 2,208.1 | 2,154.7 | 2,085.4 | 1,956.0 | — |
 | Stock Seppia v0.8.5 · DFlash2 | 3,565.2 | 3,566.9 | 2,169.4 | 914.8 | 669.4 | — |
 | Basalt-Ampere v0.12.0 · `.basalt` | 2,921.5 | 3,373.5 | 3,391.6 | **3,618.5** | **3,593.1** | **3,478.1** |
@@ -134,10 +136,10 @@ Locked paired profile: RTX A5000 Laptop 16 GB (`sm_86`), GPU 1,335 MHz / 115 W, 
   <img src="docs/assets/charts/track1_qwen4_prefill_ctx.png" alt="Qwen4-35B-A3B prefill throughput vs context" width="760">
 </p>
 
-**Roster &amp; short workloads @ 16 GB:** CitrusMaxima v1.0 `Q3_K` / `EXL3` (262,144 / 131,072 ctx, DFlash2+suffix, `k6v4rot`); QEngine 2.7.3 A-KF (131,072, own 4.125 bpw-routed checkpoint); Seppia v0.8.5 (131,072, DFlash2, `kv=seal2`); Strata 0.1.94 (131,072, UD-Q4_K_XL `.pack`, spec 4); Basalt-Ampere v0.12.0 (262,144, converted `.basalt`, DFlash2, `kv=int8`); llama.cpp b13735 (131,072, plain, `q8_0` KV). `essay512` / `code512` decode: 122.9 / 239.2 Q3_K, 91.7 / 221.7 EXL3; Seppia leads `essay512` decode (128.1), EXL3 leads both short prefill cells (823.8 / 960.9), Q3_K leads `code512` decode (239.2).
+**Roster &amp; short workloads @ 16 GB:** CitrusMaxima v1.1 `Q3_K` (Wave 8, 262,144 ctx, DFlash2+suffix, `k6v4rot`) / v1.0 `EXL3` (131,072 ctx, DFlash2+suffix, `k6v4rot`); QEngine 2.7.3 A-KF (131,072, own 4.125 bpw-routed checkpoint); Seppia v0.8.5 (131,072, DFlash2, `kv=seal2`); Strata 0.1.94 (131,072, UD-Q4_K_XL `.pack`, spec 4); Basalt-Ampere v0.12.0 (262,144, converted `.basalt`, DFlash2, `kv=int8`); llama.cpp b13735 (131,072, plain, `q8_0` KV). `essay512` / `code512` decode: 132.6 / 257.8 Q3_K, 91.7 / 221.7 EXL3; Q3_K leads short decode (`essay128` 136.1, `essay512` 132.6, `code512` 257.8), EXL3 leads both short prefill cells (823.8 / 960.9).
 
-- **QEngine A-KF** leads 4K–32K prefill (3,694.3 / 3,586.9 / 3,488.2) but is host-bound on decode (51.2–93.6); **Basalt-Ampere** leads 64K–256K prefill (3,618.5 / 3,593.1 / 3,478.1) on the converted pack.
-- **Seppia** leads 64K decode (158.5) but prefill collapses from 3,565.2 at 4K to 669.4 at 128K. Full retention, thermals and engine notes: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) §2–§6.
+- **QEngine A-KF** leads 4K–32K prefill (3,694.3 / 3,586.9 / 3,488.2) but is host-bound on decode (51.2–93.6); **Basalt-Ampere** leads 64K–256K prefill (3,618.5 / 3,593.1 / 3,478.1) on the converted pack (Q3_K edges Basalt at 4K: 2,922.3 vs 2,921.5).
+- **CitrusMaxima v1.1 Q3_K** leads decode at every context 4K–256K (167.8 / 179.9 / 170.1 / 159.1 / 179.2 / 150.2 tok/s; 64K beats Seppia 158.5), while Seppia prefill collapses from 3,565.2 at 4K to 669.4 at 128K. Q3_K 256K cell is the locked CLI run (150.19 / 2,532.5 tok/s); the locked server 256K run peaked at 91.0 °C ThermalGuard (2,527.3 / 137.7 tok/s). Full retention, thermals and engine notes: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) §2–§6.
 
 </details>
 

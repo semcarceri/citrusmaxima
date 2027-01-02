@@ -2,13 +2,19 @@
 
 **Release date:** 2027-01-02
 **Engine:** CitrusMaxima v1.1 — original C++20 + CUDA inference engine (no PyTorch, no cuBLAS, no Python in the inference path)
-**Focus:** Muse Glimmer 1.5 30B graduation (Track 3, M7) + M8 live-session pack + live dashboard telemetry + long-term Ampere roadmap
+**Focus:** Muse Glimmer 1.5 30B graduation (Track 3, M7) + M8 live-session pack + Qwen4-35B-A3B Q3_K Wave 8 update + live dashboard telemetry + long-term Ampere roadmap
 **Reference hardware:** NVIDIA RTX A5000 Laptop 16 GB (`sm_86`, 48 SMs) · Intel Xeon W-11955M (8C/16T, AVX-512 VNNI) · 128 GB DDR4-3200 · Ubuntu 24.04 · CUDA 12.8 runtime / 13.x driver
 **Benchmark profile:** paired thermal-locked laptop profile — GPU 1,335 MHz / 115 W, CPU 64% (RAPL 45/65 W), greedy `temperature=0`, `cached=0` verified, 12 s cooldown between engines — see [docs/BENCHMARKS_METHODOLOGY.md](docs/BENCHMARKS_METHODOLOGY.md).
 
-**Subject build:** Muse Glimmer 1.5 30B (`build/citrus_mg`, `build/citrus_mg_server`, server version `0.1.0-m8`) — final M8 clean build of all 7 MG targets, **1,542 ptxas records with 0 B stack frame / 0 B spill stores / 0 B spill loads**.
+**Subject build:** Muse Glimmer 1.5 30B (`build/citrus_mg`, `build/citrus_mg_server`, server version `0.1.0-m8`) — final M8 clean build of all 7 MG targets, **1,542 ptxas records with 0 B stack frame / 0 B spill stores / 0 B spill loads**. Qwen4-35B-A3B `Q3_K` Wave 8 build (`build/citrus_server`, `build/citrus_cli`, `citrus_gguf_test`, `citrus_qsa_g1_test`, `citrus_server_host_test`) — clean 5-target rebuild, **3,691 ptxas records with 0 B spill stores / 0 B spill loads**, `citrus_server` sha256 `0a1b4ddecb8c296e…`.
 
 ## Highlights
+
+- **Qwen4-35B-A3B `Q3_K` — Wave 8 update (v1.1)**
+  - **Decode (tok/s, locked server 4K–128K, 150.19 @256K locked CLI):** **167.8 / 179.9 / 170.1 / 159.1 / 179.2** (+7.7–8.2% vs v1.0; **#1 at every Track 1 decode context**, including 64K 159.1 vs Seppia 158.5) and **150.2 @256K** (+25.2% vs 120.0; the locked server 256K run peaked at 91.0 °C ThermalGuard and measured 2,527.3 / 137.7 tok/s).
+  - **Prefill (tok/s, same requests):** **2,922.3 / 2,908.0 / 2,880.3 / 2,860.3 / 2,794.9 / 2,532.5** at 4K / 16K / 32K / 64K / 128K / 256K (edges Basalt 2,921.5 at 4K; QEngine leads 4K–32K, Basalt leads 64K–256K). Short workloads `essay128` / `essay512` / `code512` decode **136.1 / 132.6 / 257.8**, prefill **759.6 / 754.5 / 766.4** tok/s.
+  - **Retained changes:** shared-expert prefill GEMMs on `aux_stream` (bit-identical fork/join), `--chunk 4096` runtime large-M arena sizing (≤128K), decode `ld.global.nc.L2::256B` weight/state load hints, two-row-pair MoE batch reuse, QSA tree/merge/pool updates, GDN tree per-warp ancestor table + WY L2 hints, fused `lm_head_forward_argmax_launch`, `kColdModeFp16Split` 7-worker cooperative FP16 cold-expert split (256K), SSE per-round buffering/flush + JSON escape fast path.
+  - **Quality:** WikiText-2 PPL **2.90975489** at chunk 2048 & 4096; EXL3 chunk-2048 PPL 2.90533049; `det_2x=True`; all four locked greedy SHAs bit-exact (`307140f1c4212912` / `b01f68a94156a24d` / `aaba81c399f9313b` / `2750866aedb9ffff`); NIAH 9/9; `citrus_gguf_test` 215/215; `citrus_qsa_g1_test` 0 failures; `citrus_server_host_test` PASS; 0 B ptxas spills. Updated Track 1 charts (`docs/assets/charts/track1_qwen4_{decode,prefill}_ctx.png`).
 
 - **Muse Glimmer 1.5 30B (`IQ3_XXS`, `3.00 bpw`, `src/mg/`) graduates in v1.1 (M7)**
   - Isolated dense 52-layer hybrid SWA/global engine: GSQ-RCO GGUF loader/quantization, W8A8 coarse-group `G=64` INT8-TC prefill default (`--prefill-fp16` exact blocked FP16 fallback), kvv2 token-shared `k8v4rot` GQA attention, zero-SMEM register-fed `fsr` verify GEMM, DFlash-2 + persistent suffix speculation, confidence-gated adaptive verify-T (`--no-adaptive-t` restores fixed `T=16`), and dynamic zero-idle-VRAM Q8_0 vision.
@@ -67,10 +73,10 @@ python3 scripts/check_public_hygiene.py            # markers + cmake-closure + m
 - `k8v4rot` teacher-forced 62/63 at one uncertain row (`fp16` protocol 63/63); W8A8 `G=256` / `G=512` and MAGIC candidates failed the 63/63 gate and are not shipped.
 - 128K wt2 near-tie drift (@125 adaptive verify-T, @185 FP64 RoPE draft); M=16 verify vs M=1 decode logits differ by FP reduction order (documented).
 - `--vision-resident` is a no-op (dynamic streaming always); `max_merged_tokens` 1024 (896×896); OPT-Tree (rank 3) and `fsr` UP=2 (rank 4) not implemented; commit-path CUDA-graph capture measured and not shipped (host enqueue 0.035 ms vs 1.13–1.40 ms GPU streaming).
-- Qwen4 and Mistral 5 v1.0 engines/tables are unchanged by v1.1; Track 3 measurements remain separate from the final v1.0 locks. See [RELEASE_NOTES_v1.0.md](RELEASE_NOTES_v1.0.md).
+- Mistral 5 v1.0 tables and the Qwen4 EXL3 v1.0 row are unchanged by v1.1; Qwen4 `Q3_K` is updated by the Wave 8 results above (Track 3 measurements remain separate from the Qwen4/Mistral 5 locks). The 256K Qwen4 `Q3_K` public cell uses the locked CLI run (server 256K run peaked at 91.0 °C ThermalGuard); 4K–32K prefill still trails QEngine and 64K–256K prefill trails Basalt-Ampere. See [RELEASE_NOTES_v1.0.md](RELEASE_NOTES_v1.0.md).
 
 ## Reproducibility and provenance
 
-Charts were generated by `scripts/make_track3_charts.py` from `logs/muse_glimmer/m7/track3_results.json` (locked CitrusMaxima rows + fresh M7 `llama.cpp b13735` baseline). Locked methodology and provenance: [docs/BENCHMARKS_METHODOLOGY.md](docs/BENCHMARKS_METHODOLOGY.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md) §8, and [docs/QUALITY.md](docs/QUALITY.md) §1.3. Values not measured are shown as `—` or `fail`, never estimated.
+Charts: Track 3 charts were generated by `scripts/make_track3_charts.py` from `logs/muse_glimmer/m7/track3_results.json` (locked CitrusMaxima rows + fresh M7 `llama.cpp b13735` baseline); Track 1 charts were regenerated for the Qwen4 Q3_K Wave 8 lock (only the `CitrusMaxima v1.1 · Q3_K` curve/data updated; all other engines unchanged), with the 256K point explicitly labeled as locked CLI. Locked methodology and provenance: [docs/BENCHMARKS_METHODOLOGY.md](docs/BENCHMARKS_METHODOLOGY.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md) §3/§8, and [docs/QUALITY.md](docs/QUALITY.md) §1.1/§1.3. Values not measured are shown as `—` or `fail`, never estimated.
 
 CitrusMaxima source code is licensed under Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)); third-party notices and model licenses are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [docs/MODELS.md](docs/MODELS.md).

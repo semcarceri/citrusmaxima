@@ -414,7 +414,7 @@ int main(int argc, char** argv) {
                         "  --spec-adaptive 0|1 (default 1 with spec-tree 1 + T=8: deterministic online T=4/T=8; 0 locks fixed T)\n"
                         "  --hot-cap N (default auto: VRAM-planned max hot experts)\n"
                         "  --window 2048 --stride 1024 --chunks 8  --rounds 16 --context 256\n"
-                        "  --chunk 1..2048 (default 2048) --ple-threads N (default auto: nproc-aware <=8) --profile --cuda-graph --json <path>\n"
+                        "  --chunk 1..4096 (default 2048) --ple-threads N (default auto: nproc-aware <=8) --profile --cuda-graph --json <path>\n"
                         "  --temperature F (<=0 greedy) --top-p F --top-k N --presence-penalty F\n"
                         "  --frequency-penalty F --repetition-penalty F --seed N\n"
                         "  --dynamic-hot 1|0 (default 1 for gen, 0 for static PPL)\n"
@@ -451,8 +451,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "--hot-cap must be 1..256\n");
         return 2;
     }
-    if (chunk < 1 || chunk > 2048) {
-        std::fprintf(stderr, "--chunk must be 1..2048\n");
+    if (chunk < 1 || chunk > 4096) {
+        std::fprintf(stderr, "--chunk must be 1..4096\n");
         return 2;
     }
     if (max_ctx < 1024 || max_ctx > 262144) {
