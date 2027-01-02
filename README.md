@@ -10,7 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="RELEASE_NOTES_v1.0.md"><img alt="Release v1.0" src="https://img.shields.io/badge/release-v1.0-e2ae48?style=flat-square"></a>
+  <a href="RELEASE_NOTES_v1.1.md"><img alt="Release v1.1" src="https://img.shields.io/badge/release-v1.1-e2ae48?style=flat-square"></a>
+  <a href="docs/ROADMAP.md"><img alt="Roadmap" src="https://img.shields.io/badge/roadmap-Ampere%20specialist-58a6ff?style=flat-square"></a>
   <a href="https://github.com/semcarceri/citrusmaxima/actions/workflows/host-tests.yml"><img alt="Host tests" src="https://github.com/semcarceri/citrusmaxima/actions/workflows/host-tests.yml/badge.svg"></a>
 </p>
 
@@ -32,10 +33,11 @@
 
 ## Why CitrusMaxima
 
-- **Three specialized engines, five checkpoints.** Qwen4-35B-A3B (GSQ-RCO `Q3_K`, EXL3 `4.17bpw_h5_ng8`), Mistral 5 Nano / NemoChonk-95B-A7B (GSQ-RCO `IQ3_S`, `IQ3_XXS`) and Muse Glimmer 1.5 30B (GSQ-RCO `IQ3_XXS`, graduated v1.1) — all text + vision, all served by one OpenAI-compatible stack.
-- **Native long context on 16 GB.** **262,144** context on Qwen4 `Q3_K` (256K prompt completed) and Muse Glimmer 1.5 30B (256K prompt completed, 65,536 default), **131,072** on EXL3, **204,800** on Mistral 5 `IQ3_S` and `IQ3_XXS` (200K prompt completed) using Elastic KV via CUDA VMM, rotated compressed KV and host-down expert tiers.
+- **Three specialized engines, five checkpoints.** `Qwen4-35B-A3B` (`Q3_K`, EXL3 `4.17bpw_h5_ng8`), `Mistral 5 Nano 95B-A7B` (`IQ3_S`, `IQ3_XXS`) and `Muse Glimmer 1.5 30B` (`IQ3_XXS`, graduated v1.1) — text + multimodal vision across all three on one OpenAI-compatible stack.
+- **Native long context on 16 GB.** **262,144** context on Qwen4 `Q3_K` and Muse Glimmer 1.5 30B (65,536 default, 256K measured), **204,800** on Mistral 5 `IQ3_S` / `IQ3_XXS`, and **131,072** on Qwen4 `EXL3` via CUDA VMM Elastic KV, rotated compressed KV (`k6v4rot` / `k8v4rot`), and host-down expert tiers.
+- **v1.1 live-session & speculative features.** Exact sparse `p/q` stochastic DFlash-2 plus greedy DFlash-2 / MTP-3 / persistent suffix drafting; zero-extra-VRAM host-RAM incremental prefix KV reuse (**35–40.7K effective tok/s** multi-turn TTFT on Muse Glimmer 1.5); dynamic **0-MiB-idle** vision streaming; and a concurrent live **Pomelo TUI cockpit dashboard**.
 - **Engine-built, not wrapped.** Original GGUF / EXL3 loaders, CUDA kernels for GDN / QSA / GDP / indexed attention / MoE / dense SWA-global / vision, W8A8 coarse-group INT8-TC prefill, lossless speculative decoding (Tree-DFlash2 + suffix, 5-layer DFlash-2 + suffix, MXFP4 MTP-3 + suffix) and built-in HTTP servers.
-- **Zero-spill CUDA discipline.** Every kernel in the final `sm_86` builds reports **0 bytes spill stores / 0 bytes spill loads** with `-Xptxas=-O3,-v`; verified on Waves 6B, 7A, 7B and the M7/M8 Muse Glimmer clean builds (1,542 ptxas records).
+- **Zero-spill CUDA discipline & Ampere specialist roadmap.** Every kernel in the final `sm_86` builds reports **0 B spill stores / 0 B spill loads** with `-Xptxas=-O3,-v` (1,542 ptxas records across the M7/M8 Muse Glimmer clean builds, verified on Waves 6B/7A/7B); long-term direction is in [docs/ROADMAP.md](docs/ROADMAP.md).
 - **Measured, not estimated.** All benchmark and quality numbers below are from the final locked **Wave 6B + Wave 7A + Wave 7B** runs plus the **M7 Track 3 graduation** and **M8 live-session pack** measurements, all under one reproducible thermal-locked profile.
 
 ---
@@ -76,6 +78,9 @@ Other checkpoints launch the same way:
 
 ./scripts/download_models.sh m5-iq3xxs m5-extras           # Mistral 5 IQ3_XXS
 M5_QUANT=iq3xxs ./scripts/start_m5_server.sh               # served id: nemochonk
+
+./scripts/download_models.sh mg                            # Muse Glimmer 1.5 30B IQ3_XXS + DFlash-2 + Q8_0 vision (~17 GB)
+./scripts/start_mg_server.sh                               # http://127.0.0.1:8090 · served id: muse-glimmer-1.5-30b
 ```
 
 All server launchers bind loopback `127.0.0.1` by default, wait for `/health`, and auto-attach the **Pomelo TUI dashboard** on interactive TTYs (press `q` to detach; `--no-dashboard` or `CITRUS_NO_DASHBOARD=1` to disable). Build **before** downloading so `build/m5_host_down_sidecar` exists and the Mistral 5 host-down sidecar is generated automatically.
@@ -113,13 +118,13 @@ Notes: the default build targets `sm_86`; pass `CITRUS_CUDA_ARCHS="80;86;89;90;1
 
 ---
 
-## Benchmarks — final locked v1.0 + Track 3 graduation (M7) + M8 live-session pack
+## Benchmarks — v1.1 (Tracks 1–3, locked 16 GB Ampere profile)
 
 > **Paired thermal-locked laptop profile.** NVIDIA RTX A5000 Laptop 16 GB (`sm_86`, 48 SMs), GPU capped at **1,335 MHz / 115 W**; Intel Xeon W-11955M (8C/16T, AVX-512 VNNI) at **64% performance cap** with RAPL **45 / 65 W**; Ubuntu 24.04, CUDA 12.8 runtime / 13.x driver, 128 GB DDR4-3200. Every cell is freshly measured with greedy decoding (`temperature=0`, `top_p=1`, streaming chat), `cached=0` verified on every task, batch 1, 0.5 s CPU/GPU/NVML telemetry, 12 s cooldown between engines. **Peak CPU stayed ≤ 87 °C across all four CitrusMaxima benchmark curves**; the CPU ≥ 91 °C-for-2 s abort never fired and the GPU SM clock never exceeded 1,335 MHz.
 >
 > Full tables, exact CLI commands for all 17 engine configs, per-task TTFT/thermals, provenance and caveats: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md#7-reproducing-measurements)** · **[docs/BENCHMARKS_METHODOLOGY.md](docs/BENCHMARKS_METHODOLOGY.md)**.
 >
-> Track 3 (**Muse Glimmer 1.5 30B `IQ3_XXS`**, graduated v1.1 / M7, M8 live-session pack `0.1.0-m8`) is reported separately in its own section below under the same locked profile, with two published charts, a measured **`llama.cpp b13735`** baseline across 4K–128K (fp16/q8_0/q4_0 KV, plain + DFlash-2), and the M8 stochastic DFlash + incremental prefix-reuse tables (§8.12).
+> **v1.1 benchmark suite (Tracks 1–3):** Track 1 (Qwen4-35B-A3B) and Track 2 (Mistral 5 Nano) rows are the locked Wave 6B / 7A / 7B measurements; Track 3 (**Muse Glimmer 1.5 30B `IQ3_XXS`**, graduated v1.1 / M7, M8 live-session pack `0.1.0-m8`) rows are locked M7 / M8 measurements under the same profile. Track 3 is reported in its own section below with two published charts, a measured **`llama.cpp b13735`** baseline across 4K–128K (fp16/q8_0/q4_0 KV, plain + DFlash-2), and the M8 stochastic DFlash + incremental prefix-reuse tables (§8.12).
 
 <details>
 <summary><strong>Benchmark fairness &amp; disclosure notes (setup symmetry + cross-engine nuances)</strong></summary>
@@ -127,7 +132,7 @@ Notes: the default build targets `sm_86`; pass `CITRUS_CUDA_ARCHS="80;86;89;90;1
 - **Vision loaded on CitrusMaxima, disabled on other engines:** CitrusMaxima kept full vision projectors loaded (`903 MB` Qwen4 BF16 `mmproj`; `1.83 GB` Mistral 5 Pixtral Q8_0 `mmproj`), while Seppia and Basalt-Ampere ran `--no-vision` on Track 1 and llama.cpp / NInfer-all / QEngine ran text-only.
 - **Larger allocated context pools:** CitrusMaxima initialized **262K** (`Q3_K`) and **204.8K** (`M5`) upfront on 16 GB VRAM, while Seppia, llama.cpp, QEngine, and NInfer-all allocated **131K** (and Strata sized `--max-context` tightly per task).
 - **Best verified flags per engine:** Every baseline engine ran its fastest working public setup (Seppia DFlash2 + `kv=seal2` / MTP; Basalt DFlash2 + `kv=int8`/`fp8`; NInfer `MTP-2 + lookup-8 + FP8 KV + chunk 4096`; QEngine `plain`/`MTP`/`DFlash2`; Strata native `.pack` + `--spec 4`; llama.cpp `-fa on --moe-cache-fit` + `q8_0` KV, plain on M5 after verifying llama.cpp MTP was slower).
-- **Disclosed nuances:** Engines that don't load GGUF use their own checkpoints (`QEngine A-KF 4.13 bpw` / `MXFP4`, `NInfer MXFP4 4.25 bpw`, `Strata UD-Q4_K_XL 5.51 bpw`, `CitrusMaxima EXL3 4.17 bpw`) — exact `bpw` and versions appear on every chart and table. Basalt-Ampere `.basalt` packs were converted from the identical `Q3_K` / `IQ3_S` GGUFs (Track 2 converted MTP accepted `0%` drafts, so plain `--spec 0` ran). KV compression (`k6v4rot` / `k8v4rot` vs `seal2` / `int8` / `fp8` / `q8_0`), lossless suffix lookup (0 hits on Q3_K 32K–128K), and Track 2 template token-count deltas (`4,111 vs 4,261`) are all disclosed verbatim in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [RELEASE_NOTES_v1.0.md](RELEASE_NOTES_v1.0.md).
+- **Disclosed nuances:** Engines that don't load GGUF use their own checkpoints (`QEngine A-KF 4.13 bpw` / `MXFP4`, `NInfer MXFP4 4.25 bpw`, `Strata UD-Q4_K_XL 5.51 bpw`, `CitrusMaxima EXL3 4.17 bpw`) — exact `bpw` and versions appear on every chart and table. Basalt-Ampere `.basalt` packs were converted from the identical `Q3_K` / `IQ3_S` GGUFs (Track 2 converted MTP accepted `0%` drafts, so plain `--spec 0` ran). KV compression (`k6v4rot` / `k8v4rot` vs `seal2` / `int8` / `fp8` / `q8_0`), lossless suffix lookup (0 hits on Q3_K 32K–128K), and Track 2 template token-count deltas (`4,111 vs 4,261`) are all disclosed verbatim in [docs/BENCHMARKS.md](docs/BENCHMARKS.md), [RELEASE_NOTES_v1.0.md](RELEASE_NOTES_v1.0.md) and [RELEASE_NOTES_v1.1.md](RELEASE_NOTES_v1.1.md).
 
 </details>
 
@@ -766,7 +771,7 @@ Full client guides (including Aider and Open WebUI): **[docs/SETUP.md](docs/SETU
 | [docs/SERVER.md](docs/SERVER.md) | Server flags, defaults, launchers, env knobs, auth/ports, feature behavior, dashboard, limits |
 | [docs/API.md](docs/API.md) | Full HTTP/OpenAI contract, streaming, tools, reasoning, vision, `/stats` and `/metrics` |
 | [docs/MODELS.md](docs/MODELS.md) | Exact checkpoint files/sizes/SHA-256, download layout, drafter/projector/sidecar details, licensing |
-| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Final locked v1.0 tables (Track 1 & Track 2) + graduated Track 3 Muse Glimmer 1.5 tables, llama.cpp baseline, charts and E2E |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | v1.1 locked benchmark tables across Tracks 1–3 (Qwen4, Mistral 5, Muse Glimmer 1.5), llama.cpp baseline, charts and E2E |
 | [docs/BENCHMARKS_METHODOLOGY.md](docs/BENCHMARKS_METHODOLOGY.md) | Profiles, prompt/fairness contract, bpw accounting, baseline versions, provenance rules |
 | [docs/QUALITY.md](docs/QUALITY.md) | Final PPL gates, determinism, NIAH, selftests, zero-spill audit, limitations |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Engine architecture, kernels, memory/Elastic KV, speculative decoding, vision, servers |

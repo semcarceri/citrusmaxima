@@ -400,33 +400,39 @@ def make_social_preview(out_path: Path = SOCIAL_PNG) -> None:
         fill="#c9bfb0",
     )
 
-    # Model capacity pills.
+    # Model capacity pills (2-row layout, clear of the pomelo emblem at x = 792).
     pill_font = _fnt(16, bold=True)
     gap_x = 12 * S
-    x = 96 * S
-    y = 330 * S
-    for label, dot_color in [
-        ("Qwen4-35B-A3B · 256K", "#c2a15f"),
-        ("Mistral 5 Nano 95B · 200K", "#8f9d70"),
-    ]:
-        w_box, _ = _rounded_pill(
-            d,
-            (x, y),
-            label,
-            pill_font,
-            "#ede5d8",
-            "#1f1a15",
-            border="#3b3229",
-            dot_color=dot_color,
-        )
-        x += w_box + gap_x
+    pill_rows = [
+        (314 * S, [
+            ("Qwen4-35B-A3B · 256K", "#c2a15f"),
+            ("Mistral 5 Nano 95B · 200K", "#8f9d70"),
+        ]),
+        (364 * S, [
+            ("Muse Glimmer 1.5 30B · 256K", "#c9956b"),
+        ]),
+    ]
+    for y, pills in pill_rows:
+        x = 96 * S
+        for label, dot_color in pills:
+            w_box, _ = _rounded_pill(
+                d,
+                (x, y),
+                label,
+                pill_font,
+                "#ede5d8",
+                "#1f1a15",
+                border="#3b3229",
+                dot_color=dot_color,
+            )
+            x += w_box + gap_x
 
     # Quiet capability line.
     cap_font = _fnt(17, bold=False)
-    cap_y = 400 * S
+    cap_y = 434 * S
     cap_x = 96 * S
     cap_gap = 18 * S
-    segments = ["Vision", "Zero-Spill Kernels", "Cockpit TUI"]
+    segments = ["Vision", "Zero-Spill Kernels", "DFlash-2 / MTP", "Cockpit TUI"]
     for i, seg in enumerate(segments):
         d.text((cap_x, cap_y), seg, font=cap_font, fill="#a89c8c")
         cap_x += int(round(d.textlength(seg, font=cap_font)))
