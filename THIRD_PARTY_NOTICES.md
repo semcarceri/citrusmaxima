@@ -56,7 +56,13 @@ Except for the generated Unicode range tables identified below (MIT-licensed dat
 - **Tokenizer** — Mistral 5's Tekken tokenizer is read from the model's GGUF metadata (`tokenizer.ggml.*`) at load time; it is not bundled in this repository. (`bench/tiktoken.model` is the Qwen4 tokenizer asset and is not used for Mistral 5.)
 - **Optional host-down sidecar** (`*.down_sidecar.bin`) — generated locally from the quantized GGUF weights by the included `m5_host_down_sidecar` host tool. Sidecars are not distributed in this repository and are derivative data of the model weights under the same license.
 
+### Muse Glimmer 1.5 30B
+
+- **Base model** — [meta-models/Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B), Apache License 2.0. Weights are not bundled in this repository.
+- **GSQ-RCO GGUF quantization, DFlash-2 drafter and vision projector** — [ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF). Files referenced by the downloader and server: `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf`, `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` and the optional Q8_0 vision projector `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`. See the repository for quantization and license details.
+- **Tokenizer** — read from the model's GGUF metadata at load time; it is not bundled in this repository.
+
 ## Benchmarks and evaluation data
 
 - **WikiText-2**, **HumanEval** and other public evaluation datasets are referenced by name only; dataset files are not bundled. Follow the respective upstream licenses when downloading or redistributing evaluation corpora.
-- Competitive benchmark comparisons reference unmodified third-party inference engines by name and version only for comparison; their code, weights and licenses remain with their respective authors.
+- Public benchmark comparisons reference unmodified third-party inference engines by name and version only for comparison; their code, weights and licenses remain with their respective authors.

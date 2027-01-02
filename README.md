@@ -2,20 +2,15 @@
   <img src="docs/assets/pomelo.png" alt="CitrusMaxima pixel-art pomelo emblem" width="96" height="96">
 </p>
 
-<h1 align="center">CitrusMaxima</h1>
+<h1 align="center">CitrusMaxima — C++20 / CUDA LLM Inference Engine</h1>
 
 <p align="center">
-  <strong>From-scratch C++20 + CUDA inference engine for Qwen4-35B-A3B and Mistral 5 Nano — 256K / 200K native context on 16 GB+ NVIDIA GPUs.</strong><br>
+  <strong>CitrusMaxima is a from-scratch C++20 + CUDA local LLM inference engine for Qwen4-35B-A3B (256K context), Mistral 5 Nano 95B-A7B (200K context) and Muse Glimmer 1.5 30B (256K measured) on 16 GB+ NVIDIA Ampere GPUs.</strong><br>
   Tuned &amp; verified on Ampere (<code>sm_86</code>), multi-arch buildable (<code>sm_80/86/89/90/120</code>) · No PyTorch · No cuBLAS · No Python in the inference path.
 </p>
 
 <p align="center">
   <a href="RELEASE_NOTES_v1.0.md"><img alt="Release v1.0" src="https://img.shields.io/badge/release-v1.0-e2ae48?style=flat-square"></a>
-  <img alt="C++20" src="https://img.shields.io/badge/C%2B%2B-20-00599C?style=flat-square">
-  <img alt="CUDA 12.8+" src="https://img.shields.io/badge/CUDA-12.8%2B%2F13.x-76B900?style=flat-square">
-  <img alt="16 GB+ Ampere+" src="https://img.shields.io/badge/GPU-16%20GB%2B%20sm__86%2B-3fb950?style=flat-square">
-  <img alt="Zero-spill kernels" src="https://img.shields.io/badge/ptxas-spills%200%20B-1F6FEB?style=flat-square">
-  <img alt="License Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square">
   <a href="https://github.com/semcarceri/citrusmaxima/actions/workflows/host-tests.yml"><img alt="Host tests" src="https://github.com/semcarceri/citrusmaxima/actions/workflows/host-tests.yml/badge.svg"></a>
 </p>
 
@@ -25,15 +20,23 @@
 
 <p align="center"><sub>Pomelo Terminal Cockpit Dashboard v2 — live telemetry, hot-expert residency and request flow, bundled as <code>tools/citrus_monitor.py</code> (stdlib-only).</sub></p>
 
+<p align="center">
+  <img alt="C++20" src="https://img.shields.io/badge/C%2B%2B-20-00599C?style=flat-square">
+  <img alt="CUDA 12.8+" src="https://img.shields.io/badge/CUDA-12.8%2B%2F13.x-76B900?style=flat-square">
+  <img alt="16 GB+ Ampere+" src="https://img.shields.io/badge/GPU-16%20GB%2B%20sm__86%2B-3fb950?style=flat-square">
+  <img alt="Zero-spill kernels" src="https://img.shields.io/badge/ptxas-spills%200%20B-1F6FEB?style=flat-square">
+  <img alt="License Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square">
+</p>
+
 ---
 
 ## Why CitrusMaxima
 
-- **Two flagship model families, four checkpoints.** Qwen4-35B-A3B (GSQ-RCO `Q3_K`, EXL3 `4.17bpw_h5_ng8`) and Mistral 5 Nano / NemoChonk-95B-A7B (GSQ-RCO `IQ3_S`, `IQ3_XXS`) — all text + vision, all served by one OpenAI-compatible stack.
-- **Native long context on 16 GB.** **262,144** context on Qwen4 `Q3_K` (256K prompt completed), **131,072** on EXL3, **204,800** on Mistral 5 `IQ3_S` and `IQ3_XXS` (200K prompt completed) using Elastic KV via CUDA VMM and host-down expert tiers.
-- **Engine-built, not wrapped.** Original GGUF / EXL3 loaders, CUDA kernels for GDN / QSA / GDP / indexed attention / MoE / vision, lossless speculative decoding (Tree-DFlash2 + suffix, MXFP4 MTP-3 + suffix) and built-in HTTP servers.
-- **Zero-spill CUDA discipline.** Every kernel in the final `sm_86` builds reports **0 bytes spill stores / 0 bytes spill loads** with `-Xptxas=-O3,-v`; verified on Waves 6B, 7A and 7B.
-- **Measured, not estimated.** All benchmark and quality numbers below are from the final locked **Wave 6B + Wave 7A + Wave 7B** runs under one reproducible thermal-locked profile.
+- **Three specialized engines, five checkpoints.** Qwen4-35B-A3B (GSQ-RCO `Q3_K`, EXL3 `4.17bpw_h5_ng8`), Mistral 5 Nano / NemoChonk-95B-A7B (GSQ-RCO `IQ3_S`, `IQ3_XXS`) and Muse Glimmer 1.5 30B (GSQ-RCO `IQ3_XXS`, graduated v1.1) — all text + vision, all served by one OpenAI-compatible stack.
+- **Native long context on 16 GB.** **262,144** context on Qwen4 `Q3_K` (256K prompt completed) and Muse Glimmer 1.5 30B (256K prompt completed, 65,536 default), **131,072** on EXL3, **204,800** on Mistral 5 `IQ3_S` and `IQ3_XXS` (200K prompt completed) using Elastic KV via CUDA VMM, rotated compressed KV and host-down expert tiers.
+- **Engine-built, not wrapped.** Original GGUF / EXL3 loaders, CUDA kernels for GDN / QSA / GDP / indexed attention / MoE / dense SWA-global / vision, W8A8 coarse-group INT8-TC prefill, lossless speculative decoding (Tree-DFlash2 + suffix, 5-layer DFlash-2 + suffix, MXFP4 MTP-3 + suffix) and built-in HTTP servers.
+- **Zero-spill CUDA discipline.** Every kernel in the final `sm_86` builds reports **0 bytes spill stores / 0 bytes spill loads** with `-Xptxas=-O3,-v`; verified on Waves 6B, 7A, 7B and the M7/M8 Muse Glimmer clean builds (1,542 ptxas records).
+- **Measured, not estimated.** All benchmark and quality numbers below are from the final locked **Wave 6B + Wave 7A + Wave 7B** runs plus the **M7 Track 3 graduation** and **M8 live-session pack** measurements, all under one reproducible thermal-locked profile.
 
 ---
 
@@ -75,7 +78,7 @@ Other checkpoints launch the same way:
 M5_QUANT=iq3xxs ./scripts/start_m5_server.sh               # served id: nemochonk
 ```
 
-Both launchers bind loopback `127.0.0.1` by default, wait for `/health`, and auto-attach the **Pomelo TUI dashboard** on interactive TTYs (press `q` to detach; `--no-dashboard` or `CITRUS_NO_DASHBOARD=1` to disable). Build **before** downloading so `build/m5_host_down_sidecar` exists and the Mistral 5 host-down sidecar is generated automatically.
+All server launchers bind loopback `127.0.0.1` by default, wait for `/health`, and auto-attach the **Pomelo TUI dashboard** on interactive TTYs (press `q` to detach; `--no-dashboard` or `CITRUS_NO_DASHBOARD=1` to disable). Build **before** downloading so `build/m5_host_down_sidecar` exists and the Mistral 5 host-down sidecar is generated automatically.
 
 Full setup, agent automation contract, dashboard keys and client configs: **[docs/SETUP.md](docs/SETUP.md)**.
 
@@ -85,7 +88,7 @@ Full setup, agent automation contract, dashboard keys and client configs: **[doc
 
 ### Minimum VRAM + Host RAM by context window (`64K / 128K / 200K / 256K`)
 
-Both engines intentionally fill available GPU VRAM with **hot routed experts** and use Elastic KV / pool borrowing as context grows — so measured peak VRAM stays near 15.3–15.95 GiB on a 16 GB card while KV grows smoothly (`k6v4rot` on Qwen4: `451 / 903 / 1,805 MiB` at `64K / 128K / 256K`; `k8v4rot` on Mistral 5: `277 / 514 / ~842 MiB` at `64K / 128K / 200K`). On 24 GB+ GPUs, extra VRAM automatically increases hot-expert and KV headroom.
+The two MoE engines intentionally fill available GPU VRAM with **hot routed experts** and use Elastic KV / pool borrowing as context grows — so measured peak VRAM stays near 15.3–15.95 GiB on a 16 GB card while KV grows smoothly (`k6v4rot` on Qwen4: `451 / 903 / 1,805 MiB` at `64K / 128K / 256K`; `k8v4rot` on Mistral 5: `277 / 514 / ~842 MiB` at `64K / 128K / 200K`). Muse Glimmer 1.5 is a dense 9.93 GB model with a 78 MiB SWA ring + `k8v4rot` global KV (5,408 B/token); its 256K DFlash-2+Suffix peak is **15,545 MiB (15.18 GiB)**. On 24 GB+ GPUs, extra VRAM automatically increases hot-expert and KV headroom.
 
 | Checkpoint | 64K (VRAM / RAM) | 128K (VRAM / RAM) | 200K (VRAM / RAM) | 256K (VRAM / RAM) | Primary Host RAM consumers |
 |---|---|---|---|---|---|
@@ -93,27 +96,30 @@ Both engines intentionally fill available GPU VRAM with **hot routed experts** a
 | **Qwen4-35B-A3B `EXL3 4.17bpw`** | **16 GB** *(15.95 GiB)* / **48 GB** min *(32 GB w/ `Q4_PLE_MLOCK=0` · 64 GB rec)* | **16 GB** *(15.95 GiB)* / **48 GB** min *(32 GB w/ `Q4_PLE_MLOCK=0` · 64 GB rec)* | **24 GB+** *(16 GB caps @ 128K; untested)* | **24 GB+** *(16 GB caps @ 128K; untested)* | `19.4 GiB` mlocked PLE table + `6.3 GiB` INT8 cold experts + runtime |
 | **Mistral 5 Nano `IQ3_S`** | **16 GB** *(15.27 GiB)* / **64 GB** min *(48 GB `--no-sidecar` · 96 GB rec)* | **16 GB** *(15.48 GiB)* / **64 GB** min *(48 GB `--no-sidecar` · 96–128 GB rec)* | **16 GB** *(15.80 GiB)* / **64 GB** min *(48 GB `--no-sidecar` · 128 GB rec)* | — *(204.8K max configured)* | `37.2 GiB` GGUF mmap + `22.6 GiB` prewarmed sidecar + snapshots (`0.8 / 1.3 / ≤10 GiB`) |
 | **Mistral 5 Nano `IQ3_XXS`** | **16 GB** *(15.26 GiB)* / **64 GB** min *(48 GB `--no-sidecar` · 96 GB rec)* | **16 GB** *(15.48 GiB)* / **64 GB** min *(48 GB `--no-sidecar` · 96–128 GB rec)* | **16 GB** *(15.79 GiB)* / **64 GB** min *(48 GB `--no-sidecar` · 128 GB rec)* | — *(204.8K max configured)* | `34.5 GiB` GGUF mmap + `22.6 GiB` prewarmed sidecar + snapshots (`0.8 / 1.3 / ≤10 GiB`) |
+| **Muse Glimmer 1.5 30B `IQ3_XXS`** | **16 GB** *(11.16 GiB prefill · 13.92 GiB DFlash-2+Suffix decode)* / **8 GB** min *(16 GB rec)* | **16 GB** *(11.57 GiB prefill · 14.33 GiB decode)* / **8 GB** min *(16 GB rec)* | — | **16 GB** *(12.41 GiB prefill · 15.18 GiB decode)* / **8 GB** min *(16 GB rec)* | `2.69 GB` host-mmap `token_embd` + `0.21 GB` DFlash selector codebooks (+ `2.06 GB` host-mmap `mmproj` when vision on; 0 MiB idle vision VRAM) |
 
 *VRAM figures in parentheses are exact measured `gpu_max_vram_mib` on the reference 16 GB RTX A5000 Laptop (`sm_86`) with full vision projectors and drafters loaded.*
 
 ### Disk & software stack
 
-| | Qwen4 `Q3_K` | Qwen4 `EXL3` 4.17bpw | Mistral 5 `IQ3_S` | Mistral 5 `IQ3_XXS` |
-|---|---|---|---|---|
-| **Disk (incl. aux)** | ~40 GB | ~42 GB | ~70 GB | ~67 GB |
-| **CPU SIMD** | AVX-512 VNNI optimal; AVX2+FMA+F16C and scalar fallbacks built in | same | same | same |
-| **OS / toolchain** | Linux x86-64 (Ubuntu 24.04 reference) · CUDA 12.8+/13.x · CMake ≥ 3.24 · Ninja · C++20 GCC/Clang | same | same | same |
-| **Runtime helpers** | `curl` or `python3` for launcher health; Python 3.10+ for the Pomelo dashboard (stdlib only); Hugging Face CLI (`hf`) for downloads | same | same | same |
+| | Qwen4 `Q3_K` | Qwen4 `EXL3` 4.17bpw | Mistral 5 `IQ3_S` | Mistral 5 `IQ3_XXS` | Muse Glimmer 1.5 `IQ3_XXS` |
+|---|---|---|---|---|---|
+| **Disk (incl. aux)** | ~40 GB | ~42 GB | ~70 GB | ~67 GB | ~17 GB |
+| **CPU SIMD** | AVX-512 VNNI optimal; AVX2+FMA+F16C and scalar fallbacks built in | same | same | same | same |
+| **OS / toolchain** | Linux x86-64 (Ubuntu 24.04 reference) · CUDA 12.8+/13.x · CMake ≥ 3.24 · Ninja · C++20 GCC/Clang | same | same | same | same |
+| **Runtime helpers** | `curl` or `python3` for launcher health; Python 3.10+ for the Pomelo dashboard (stdlib only); Hugging Face CLI (`hf`) for downloads | same | same | same | same |
 
 Notes: the default build targets `sm_86`; pass `CITRUS_CUDA_ARCHS="80;86;89;90;120"` for a multi-architecture fatbin. Hopper (`sm_90`) and Blackwell (`sm_120`) are build-supported but untested; 8–12 GB GPUs are not primary targets. The reference build/benchmark machine is an RTX A5000 Laptop 16 GB with a Xeon W-11955M and 128 GB DDR4-3200.
 
 ---
 
-## Benchmarks — final locked v1.0 (Wave 6B + Wave 7A + Wave 7B)
+## Benchmarks — final locked v1.0 + Track 3 graduation (M7) + M8 live-session pack
 
 > **Paired thermal-locked laptop profile.** NVIDIA RTX A5000 Laptop 16 GB (`sm_86`, 48 SMs), GPU capped at **1,335 MHz / 115 W**; Intel Xeon W-11955M (8C/16T, AVX-512 VNNI) at **64% performance cap** with RAPL **45 / 65 W**; Ubuntu 24.04, CUDA 12.8 runtime / 13.x driver, 128 GB DDR4-3200. Every cell is freshly measured with greedy decoding (`temperature=0`, `top_p=1`, streaming chat), `cached=0` verified on every task, batch 1, 0.5 s CPU/GPU/NVML telemetry, 12 s cooldown between engines. **Peak CPU stayed ≤ 87 °C across all four CitrusMaxima benchmark curves**; the CPU ≥ 91 °C-for-2 s abort never fired and the GPU SM clock never exceeded 1,335 MHz.
 >
 > Full tables, exact CLI commands for all 17 engine configs, per-task TTFT/thermals, provenance and caveats: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md#7-reproducing-measurements)** · **[docs/BENCHMARKS_METHODOLOGY.md](docs/BENCHMARKS_METHODOLOGY.md)**.
+>
+> Track 3 (**Muse Glimmer 1.5 30B `IQ3_XXS`**, graduated v1.1 / M7, M8 live-session pack `0.1.0-m8`) is reported separately in its own section below under the same locked profile, with two published charts, a measured **`llama.cpp b13735`** baseline across 4K–128K (fp16/q8_0/q4_0 KV, plain + DFlash-2), and the M8 stochastic DFlash + incremental prefix-reuse tables (§8.12).
 
 <details>
 <summary><strong>Benchmark fairness &amp; disclosure notes (setup symmetry + cross-engine nuances)</strong></summary>
@@ -133,10 +139,11 @@ Notes: the default build targets `sm_86`; pass `CITRUS_CUDA_ARCHS="80;86;89;90;1
 | **Qwen4 `EXL3`** (`4.17 bpw`) | 131,072 | **2,203.1** @4K · **2,085.4** @64K · **1,956.0** @128K | **138.3** @4K · **104.0** @64K · **120.7** @128K · **221.7** `code512` | **KLD 0.0471** · PPL `1.4637` vs BF16 `1.43985` ([turboderp](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3)) | PPL **2.910977** (≤ 2.9196) · `det_2x=True` · 0 spills |
 | **Mistral 5 `IQ3_S`** (`3.36 bpw`) | 204,800 | **2,368.0** @64K · **2,248.0** @128K · **2,046.5** @200K | **76.8** @4K · **72.2** @64K · **70.4** @128K · **67.8** @200K · **107.2** `essay128` | **99.9%** 5-bench avg vs original MXFP4 ([ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF)) | PPL **6.046352** (≤ 6.050) · eval7 **2.832519** · NIAH **9/9** · 0 spills |
 | **Mistral 5 `IQ3_XXS`** (`3.11 bpw`) | 204,800 | **2,372.4** @64K · **2,256.6** @128K · **2,062.1** @200K | **91.1** @1K · **73.6** @64K · **67.1** @128K · **63.2** @200K · **107.2** `essay128` | **99.8%** 5-bench avg vs original MXFP4 ([ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF)) | PPL **6.080535** (≤ 6.0806) · 0 spills |
+| **Muse Glimmer 1.5 `IQ3_XXS`** (`3.00 bpw`, graduated v1.1) | 262,144 *(default 65,536)* | **1,185.6** @4K · **953.0** @64K · **797.5** @128K · **602.4** @256K | **111.1** @4K code · **111.7** @32K · **101.8** @64K · **35.9** @128K · **27.7** @256K · plain **28.0** @4K | **99.7%** AIME25/GPQA-D/LCB-v6 task avg vs BF16 ([ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)) | PPL **6.9860** (`fp16`) / **6.9929** (`k8v4rot`) ≤ 7.0091 · teacher **63/63** · NIAH **9/9** · 0 spills |
 
 ### Context-window advantage
 
-**256K native context on Qwen4 `Q3_K` and 200K on both Mistral 5 checkpoints, on one 16 GB laptop GPU.** In the locked benchmark CitrusMaxima completed the full **261,760-token** Qwen4 prompt (+128 generated) and the **200,015-token** Mistral 5 prompt (+128 generated). Most stock engines cap at **≤ 128K**; stock Seppia v0.8.5 refuses the Mistral 5 128K prompt outright (`prompt exceeds KV pool capacity after growth refusal`). Basalt-Ampere v0.12.0 also reached 256K/200K using converted `.basalt` packs. Full 256K/200K cells and failures are reported verbatim in the tables below.
+**256K native context on Qwen4 `Q3_K` and Muse Glimmer 1.5 30B, and 200K on both Mistral 5 checkpoints, on one 16 GB laptop GPU.** In the locked benchmark CitrusMaxima completed the full **261,760-token** Qwen4 prompt (+128 generated), the **261,760-token** Muse Glimmer 1.5 prompt (256K prefill table) and the **200,015-token** Mistral 5 prompt (+128 generated). Most stock engines cap at **≤ 128K** (including `llama.cpp b13735`'s 128K Track 3 baseline); stock Seppia v0.8.5 refuses the Mistral 5 128K prompt outright (`prompt exceeds KV pool capacity after growth refusal`). Basalt-Ampere v0.12.0 also reached 256K/200K using converted `.basalt` packs. Full 256K/200K cells and failures are reported verbatim in the tables below.
 
 ---
 
@@ -371,9 +378,76 @@ Notes: the default build targets `sm_86`; pass `CITRUS_CUDA_ARCHS="80;86;89;90;1
 
 ---
 
+### Track 3 — Muse Glimmer 1.5 30B (`IQ3_XXS`) — graduated v1.1 (M7 final build; M8 live-session pack)
+
+<p align="center">
+  <img src="docs/assets/charts/track3_mg_decode_ctx.png" alt="Muse Glimmer 1.5 30B decode throughput vs context" width="49%">
+  <img src="docs/assets/charts/track3_mg_prefill_ctx.png" alt="Muse Glimmer 1.5 30B prefill throughput vs context" width="49%">
+</p>
+
+**Engine roster, bpw and maximum context @ 16 GB**
+
+| Engine / version | Checkpoint and KV | Max context | Drafting / spec config |
+|---|---|---:|---|
+| **CitrusMaxima v1.1 (M7/M8)** | GSQ-RCO `IQ3_XXS`, **3.00 bpw**; `k8v4rot` KV; W8A8 G=64 exact prefill | **262,144** (default 65,536) | DFlash-2 (M8 stochastic exact p/q + greedy) + persistent suffix (default on); host-RAM incremental prefix reuse; confidence-gated adaptive verify-T |
+| Stock llama.cpp b13735 | identical GSQ-RCO `IQ3_XXS` GGUF; fp16 / q8_0 / q4_0 KV | 128K fits 16 GB | plain; DFlash-2 (`-md dflash-…-Q4_K.gguf --spec-type draft-dflash2 --spec-draft-n-max 15`) |
+
+**Prefill throughput vs context (tok/s, identical WikiText-2 token slices, fresh server per cell)**
+
+| Engine / config | 4K | 16K | 32K | 64K | 128K | 256K |
+|---|---:|---:|---:|---:|---:|---:|
+| **CitrusMaxima v1.1 · W8A8 G=64 · `k8v4rot`** | **1,185.6** | **1,125.7** | **1,059.3** | **953.0** | **797.5** | **602.4** |
+| llama.cpp b13735 · plain · fp16 KV | 795.3 | 784.5 | 751.0 | 704.0 | 626.1 | — |
+| llama.cpp b13735 · plain · q8_0 KV | 781.3 | 767.7 | 739.9 | 694.8 | 618.1 | — |
+| llama.cpp b13735 · plain · q4_0 KV | 784.7 | 768.3 | 741.4 | 695.6 | 618.6 | — |
+| llama.cpp b13735 · DFlash-2 · fp16 KV | 773.5 | 764.1 | 737.7 | 691.9 | 616.6 | — |
+| llama.cpp b13735 · DFlash-2 · q8_0 KV | 772.8 | 758.6 | 730.8 | 684.1 | 609.2 | — |
+
+*CitrusMaxima prefill peaks (no head SoA): 11,073 / 11,145 / 11,239 / 11,423 / 11,845 / 12,713 MiB at 4K–256K. llama.cpp peak VRAM 4K→128K: plain fp16 10,233→11,969 MiB; plain q8_0 10,167→11,215; plain q4_0 10,129→10,775; DFlash fp16 12,717→14,329; DFlash q8_0 12,653→13,509 MiB.*
+
+**Decode throughput — CitrusMaxima v1.1 locked matrix (tok/s, greedy, gen 256, `k8v4rot`)**
+
+| Mode | 4K prose | 4K code | 32K wt2 | 64K wt2 | 128K wt2 | 256K wt2 |
+|---|---:|---:|---:|---:|---:|---:|
+| **DFlash-2 + Suffix (std prose/wt2)** | **82.75** | **111.10** | **111.69** | **101.78** | **35.94** | **27.73** |
+| **DFlash-2 + Suffix (same-tail code)** | — | 111.10 | **116.78** | **115.83** | **95.27** | **82.82** |
+| **Plain `M=1`** | 28.04 | 27.68 | 26.66 | 25.87 | 24.82 | 23.05 |
+
+**Decode throughput — `llama.cpp b13735` baseline (tok/s, greedy, gen 128, identical prompts)**
+
+| Config | 4K wt2 | 16K wt2 | 32K wt2 | 64K wt2 | 128K wt2 | 4K prose / code |
+|---|---:|---:|---:|---:|---:|---:|
+| plain · fp16 KV | 25.34 | 24.63 | 24.08 | 23.50 | 22.37 | 24.66 / 24.69 |
+| plain · q8_0 KV | 23.61 | 22.26 | 20.75 | 18.32 | 14.84 | 23.58 / 23.45 |
+| plain · q4_0 KV | 23.60 | 22.25 | 20.78 | 18.33 | 14.81 | 23.57 / 23.52 |
+| DFlash-2 · fp16 KV | 29.93 | 35.07 | 27.19 | 32.84 | 29.23 | 59.80 / **151.81** |
+| DFlash-2 · q8_0 KV | 34.26 | 35.20 | 25.57 | 31.37 | 25.52 | 59.22 / 135.58 |
+
+**Quality and graduation gates (final M8 clean build; greedy locks unchanged from M7; details in [docs/QUALITY.md](docs/QUALITY.md) / [docs/BENCHMARKS.md](docs/BENCHMARKS.md) §8)**
+
+| Gate | Measured | Requirement / oracle | Status |
+|---|---:|---|---|
+| WikiText-2 PPL `fp16` / `k8v4rot` (W8A8 G=64) | **6.986003** / **6.992948** | ≤ 7.0091 (oracle `llama.cpp b13735` 6.9891) | PASS |
+| Teacher-forced prose128 `fp16` / `k8v4rot` | **63/63** / 62/63 (one uncertain row) | 63/63 (`fp16` protocol) | PASS (documented) |
+| Greedy determinism `det_2x` / NIAH `k8v4rot` | **True** / **9/9** | True / 9/9 | PASS |
+| MG test suites (loader/s8/dflash/suffix/vision CPU+GPU; all 7 MG targets linked) | **PASS** (15/15 types, 95 checks, 22 checks, 73 checks, 92 checks + GPU) | PASS | PASS |
+| Live `:8090` UX E2E (multi-turn, 4 efforts + invalid 400, cancel, stop/max_tokens/include_usage, vision MISS/HIT + `--no-vision`, monitor) | **54/54 checks PASS** | PASS | PASS |
+| ptxas spills (final M8 clean build, 7 targets) | **1,542 records — 0 B stack / 0 B spill stores / 0 B spill loads** | 0 B | PASS |
+| M8 stochastic DFlash exact sparse `p/q` (T=0.7/1.0, 100k draws) | TVD **0.00516** / **0.00514** | TVD < 0.01 | PASS |
+| M8 incremental prefix reuse (host 118 MiB, 0 MiB VRAM) | selftest `partial_swa` logits bit-identical max_abs 0 / tokens equal; `warm` tokens equal; live greedy warm/partial response text byte-identical to cold; 5-turn 18.3–18.9K T=1.0 TTFT 16.68 s → 0.455–0.538 s (34,957–40,705 effective tok/s), idle VRAM constant 14,249 MiB | 0 MiB extra VRAM; bit-identical greedy | PASS |
+| 256K fit (16 GB) | plain 13,401 MiB; M=16 verify 13,423 MiB; DFlash-2+Suffix **15,545 MiB (15.18 GiB)** | ≤ 15.6 GiB | PASS |
+
+**Caveats & limitations (measured / open):**
+- **llama.cpp DFlash-2 comparison is prompt-dependent:** on the 4K code prompt llama.cpp's DFlash-2 is faster (151.81 vs 111.10 tok/s), while CitrusMaxima leads the 4K prose prompt (82.75 vs 59.80) and every wt2 context 32K–128K (e.g. 128K 35.94 vs 29.23 tok/s fp16 KV); llama.cpp's wt2 draft acceptance is 11–15%.
+- **Single-slot host-RAM incremental prefix reuse (M8)** is active (no multi-slot named prefix anchors or disk session snapshots yet); default `max_ctx` is 65,536 (128K/256K measured); 128K wt2 near-tie drift (@125 adaptive verify-T, @185 FP64 RoPE draft change); `k8v4rot` teacher-forced 62/63 at one uncertain row (`fp16` 63/63); `--vision-resident` is a no-op (dynamic streaming always); `max_merged_tokens` 1024 (896×896).
+- Commit-path CUDA-graph capture was evaluated and **not shipped** (host enqueue 0.035 ms vs 1.13–1.40 ms GPU streaming per call, far below the 0.4 ms target); the dead M5 Way-2 / M6 fv16 verify headers were removed in M7 (1,758 → 1,542 ptxas records, ptxas compile-time sum −41%).
+- Exact Track 3 baseline commands, KV modes, peak VRAM, commit-timing breakdown and E2E details: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) §8.10–§8.11; methodology: [docs/BENCHMARKS_METHODOLOGY.md](docs/BENCHMARKS_METHODOLOGY.md).
+
+---
+
 ## Supported models & downloads
 
-All four checkpoints are downloaded by [`scripts/download_models.sh`](scripts/download_models.sh) (use `--list` for exact repositories, byte sizes and SHA-256, no network). Exact file tables and licenses: **[docs/MODELS.md](docs/MODELS.md)**.
+All five checkpoints are downloaded by [`scripts/download_models.sh`](scripts/download_models.sh) (use `--list` for exact repositories, byte sizes and SHA-256, no network). Exact file tables and licenses: **[docs/MODELS.md](docs/MODELS.md)**.
 
 <details>
 <summary><strong>Qwen4-35B-A3B — GSQ-RCO Q3_K</strong> · 256K context · 3.700 bpw · recommended Qwen4 default</summary>
@@ -438,6 +512,23 @@ M5_QUANT=iq3xxs ./scripts/start_m5_server.sh   # http://127.0.0.1:8080 · nemoch
 ```
 
 Disk ≈ 67 GB (shares MTP + Pixtral with IQ3_S) · served model id `nemochonk`.
+</details>
+
+<details>
+<summary><strong>Muse Glimmer 1.5 30B — GSQ-RCO IQ3_XXS</strong> · 256K measured (65,536 default) · 3.00 bpw · graduated v1.1</summary>
+
+- **Base model:** [meta-models/Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (Apache-2.0)
+- **Quantized GGUF:** [ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)
+- **Files:** `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf` (12,627,774,976 B) · `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (1,883,988,992 B) · optional `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` (2,055,298,080 B, dynamic 0 MiB idle)
+- **Direct files:** [IQ3_XXS GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/resolve/main/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf) · [DFlash-2 Q4_K](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/resolve/main/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf) · [Q8_0 mmproj](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/resolve/main/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf)
+
+```bash
+./scripts/download_models.sh mg mg-vision
+./scripts/start_mg_server.sh              # http://127.0.0.1:8090 · muse-glimmer-1.5-30b · 65,536 default ctx
+./scripts/start_mg_server.sh --no-vision  # text-only (0 MiB / 0 host RAM vision)
+```
+
+Disk ≈ 17 GB · served model id `muse-glimmer-1.5-30b` · launcher passes `--kv-mode k8v4rot --max-ctx 65536`, W8A8 G=64 prefill default, DFlash-2 + suffix auto-discovered (`--no-dflash` / `--no-suffix` disable), optional dynamic Q8_0 `mmproj`, confidence-gated adaptive verify-T default (`--no-adaptive-t` restores fixed T=16). Server build `0.1.0-m8`.
 </details>
 
 > **Build first:** `./scripts/build.sh` creates `build/m5_host_down_sidecar`. If it is missing, the downloader warns and the Mistral 5 server falls back to `--no-sidecar` (slower host offload). `download_models.sh all` fetches every bundle once; `HF_TOKEN` and `HF_ENDPOINT` are supported.
@@ -518,7 +609,7 @@ Both servers are dependency-free OpenAI-compatible HTTP endpoints on `/v1`:
 }
 ```
 
-Qwen4 accepts `reasoning_effort` `off|low|high|xhigh`; Mistral 5 accepts `low|high|max` only. Keep `limit.output` ≤ 16,384 (reasoning tokens count toward it) and `limit.input` below `limit.context`. For Mistral 5 with `M5_API_KEY`, set `apiKey` to that key. Long agent sessions on Mistral 5: `"compaction": { "background": false }` avoids overlapping long prefills.
+Qwen4 accepts `reasoning_effort` `off|low|high|xhigh`; Mistral 5 accepts `low|high|max` only; Muse Glimmer 1.5 30B (`http://127.0.0.1:8090/v1`, model `muse-glimmer-1.5-30b`) accepts `low|medium|high|xhigh` (default `xhigh`, reasoning rendered as `assistant to=self` and streamed as `reasoning_content`). Keep `limit.output` ≤ 16,384 (reasoning tokens count toward it) and `limit.input` below `limit.context` (Muse Glimmer default context 65,536). For Mistral 5 with `M5_API_KEY` or Muse Glimmer with `MG_API_KEY`, set `apiKey` to that key. Long agent sessions on Mistral 5: `"compaction": { "background": false }` avoids overlapping long prefills.
 </details>
 
 <details>
@@ -675,13 +766,15 @@ Full client guides (including Aider and Open WebUI): **[docs/SETUP.md](docs/SETU
 | [docs/SERVER.md](docs/SERVER.md) | Server flags, defaults, launchers, env knobs, auth/ports, feature behavior, dashboard, limits |
 | [docs/API.md](docs/API.md) | Full HTTP/OpenAI contract, streaming, tools, reasoning, vision, `/stats` and `/metrics` |
 | [docs/MODELS.md](docs/MODELS.md) | Exact checkpoint files/sizes/SHA-256, download layout, drafter/projector/sidecar details, licensing |
-| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Final locked v1.0 tables: Track 1 & Track 2 decode/prefill/TTFT/workloads/thermals + engine roster |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Final locked v1.0 tables (Track 1 & Track 2) + graduated Track 3 Muse Glimmer 1.5 tables, llama.cpp baseline, charts and E2E |
 | [docs/BENCHMARKS_METHODOLOGY.md](docs/BENCHMARKS_METHODOLOGY.md) | Profiles, prompt/fairness contract, bpw accounting, baseline versions, provenance rules |
 | [docs/QUALITY.md](docs/QUALITY.md) | Final PPL gates, determinism, NIAH, selftests, zero-spill audit, limitations |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Engine architecture, kernels, memory/Elastic KV, speculative decoding, vision, servers |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Product roadmap: current release status, phased milestones and planned work |
 | [AGENTS.md](AGENTS.md) | Contributor & coding-agent contract: build/test commands, acceptance gates, clean-room and hygiene rules |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Contribution rules, PR expectations, clean-room and zero-spill policy |
 | [SECURITY.md](SECURITY.md) | Security model, loopback defaults, API keys, private vulnerability reporting |
+| [RELEASE_NOTES_v1.1.md](RELEASE_NOTES_v1.1.md) | v1.1 release notes: Muse Glimmer 1.5 30B graduation (M7), M8 live-session pack, dashboard telemetry and Ampere roadmap |
 | [RELEASE_NOTES_v1.0.md](RELEASE_NOTES_v1.0.md) | v1.0 release notes with measured results, provenance and known limitations |
 | [LICENSE](LICENSE) · [NOTICE](NOTICE) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | Apache-2.0 license and third-party attributions |
 
@@ -690,13 +783,13 @@ Full client guides (including Aider and Open WebUI): **[docs/SETUP.md](docs/SETU
 ## Repository layout
 
 ```text
-src/                     C++20/CUDA engine: Qwen4 runtime, Mistral 5 engine, kernels, loaders, vision, servers
+src/                     C++20/CUDA engine: Qwen4 runtime, Mistral 5 (src/m5/), Muse Glimmer 1.5 (src/mg/), kernels, loaders, vision, servers
 configs/                 Calibrated expert placement profile (expert_freq_balanced.bin — read-only asset)
 bench/                   Unit tests, self-checks, bundled Qwen4 tokenizer and eval sample
-scripts/                 Build, model download, server launchers, hygiene checks, smoke test
+scripts/                 Build, model download, server launchers, hygiene checks, smoke test, Track 3 chart generator
 tools/                   Pomelo Terminal Cockpit Dashboard v2 + brand-asset generators
 docs/                    Setup, architecture, benchmark, quality, model, server and API guides
-docs/assets/             Pomelo brand assets, dashboard preview, benchmark charts
+docs/assets/             Pomelo brand assets, dashboard preview, Track 1/2/3 benchmark charts
 CMakeLists.txt           CMake build (CLI, servers, tests)
 ```
 
@@ -714,7 +807,8 @@ Brand assets (`docs/assets/pomelo.png`, [docs/assets/social_preview.png](docs/as
 - **Vision cache:** RAM-only, bounded at 16 entries / 256 MiB, not persisted across restarts. Remote `http(s)` image URLs are rejected; use data URIs or local paths.
 - **Mistral 5 host-down sidecar:** generated locally (~24–26 GB); without it the launcher warns and runs `--no-sidecar` (slower host offload). Session snapshots default to 8 slots / 10 GiB host RAM; 128 GB RAM recommended at 200K context.
 - **Platform scope:** reference and verified on Ampere `sm_86` 16 GB (RTX A5000 Laptop). Hopper (`sm_90`) and Blackwell (`sm_120`) are untested; 8–12 GB cards are not primary targets. 24 GB+ Ampere cards add KV headroom and are not separately benchmarked.
-- **API scope:** no Anthropic `/v1/messages` endpoint (Claude Code needs an OpenAI-compatible bridge); Qwen4 has no built-in auth (loopback default); Mistral 5 requires `M5_API_KEY` for non-loopback binds.
+- **API scope:** no Anthropic `/v1/messages` endpoint (Claude Code needs an OpenAI-compatible bridge); Qwen4 has no built-in auth (loopback default); Mistral 5 requires `M5_API_KEY` for non-loopback binds; Muse Glimmer 1.5 requires `MG_API_KEY` for non-loopback binds.
+- **Muse Glimmer 1.5 30B (graduated v1.1 / M7; M8 live-session pack, server `0.1.0-m8`):** default `max_ctx` 65,536 (128K/256K measured; 256K DFlash-2+Suffix peak 15,545 MiB / 15.18 GiB); M8 adds exact stochastic DFlash-2 top-16 proposal + sparse `p/q` rejection (`T>0`; `T=0` greedy chain bit-identical, 128/128 oracle 5.2917/12.7000) and single prompt-end host-RAM prefix reuse (`warm`/`partial_swa`/`cold`; 118 MiB host / 0 MiB VRAM; `partial_swa` logits bit-identical max_abs 0, `warm` greedy output tokens bit-identical with final-logit caveat) + persistent order-16 suffix ring; `/stats` reports `temperature/top_p/top_k`, `cached_tokens`, `prefix_hit_pct`, `prefill_mode`, `effective_prefill_tok_s`. Measured 5-turn 18.3–18.9K T=1.0 session TTFT 16.68 s → 0.455–0.538 s (34,957–40,705 effective tok/s); Rank 2 A/B T=1.0 4K prose 20.77→29.95, 4K code 99.08, ~19K chat 26.79→31.42 tok/s (general prose/chat remains below 60 tok/s; no projection claimed). Remaining limits: single-slot host anchor only (no multi-anchor/disk/session snapshot ring), `k8v4rot` teacher-forced 62/63 (`fp16` protocol 63/63), 128K wt2 near-tie drift (@125 adaptive verify-T, @185 FP64 RoPE draft change), M=16 verify vs M=1 decode logits differ by FP reduction order (documented), `--vision-resident` is a no-op (dynamic streaming), `max_merged_tokens` 1024 (896×896), OPT-Tree and fsr UP=2 not implemented. Commit-path CUDA-graph capture was measured and not shipped (host enqueue 0.035 ms vs 1.13–1.40 ms GPU streaming).
 - **Strategy coverage:** Qwen4 `Q3_K` uses DFlash2+suffix; native MTP (`--drafter mtp`) is available for EXL3 weights. `configs/expert_freq_balanced.bin` is a calibrated placement asset — keep it read-only.
 
 ---
@@ -727,6 +821,7 @@ Built from scratch in C++20 and CUDA. Thanks to the open model and tooling commu
 - [ISTA-DASLab Qwen4 GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) and [turboderp Qwen4 EXL3](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3)
 - [RadixArk Qwen4 DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
 - [Mistral 5 Nano / NemoChonk-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) and [ISTA-DASLab NemoChonk GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF)
+- [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) and [ISTA-DASLab Muse Glimmer GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)
 - [stb_image](https://github.com/nothings/stb) (public domain / MIT) for image decoding
 
 ## License

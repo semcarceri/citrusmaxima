@@ -13,12 +13,13 @@
 - CUDA Toolkit **12.8+ / 13.x** (`nvcc`; set `CUDA_HOME` if it is not on `PATH`)
 - CMake **3.24+**, Ninja (recommended) or Make, and a C++20-capable GCC/Clang
 - Python **3.10+** (model downloader + `tools/citrus_monitor.py` dashboard; dashboard and helper scripts are stdlib-only; `tools/make_brand_assets.py` optionally requires Pillow + NumPy for asset regeneration)
-- Host RAM: **32 GB+ for Qwen4 Q3_K**; **64 GB+ recommended for EXL3 and Mistral 5** (PLE table + host-mapped weights/host-down sidecar); **128 GB recommended for Mistral 5 at 200K context** (default session snapshot ring is 8 slots / 10 GiB)
+- Host RAM: **32 GB+ for Qwen4 Q3_K**; **64 GB+ recommended for EXL3 and Mistral 5** (PLE table + host-mapped weights/host-down sidecar); **128 GB recommended for Mistral 5 at 200K context** (default session snapshot ring is 8 slots / 10 GiB); **16 GB+ recommended (8 GB minimum) for Muse Glimmer 1.5 30B** (host-mmap embedding/selector tables + optional 2.06 GB vision projector; 118 MiB prompt-end prefix anchor)
 - Disk space (see [MODELS.md](MODELS.md)):
   - Qwen4 Q3_K: ~40 GB (incl. BF16 mmproj + DFlash2)
   - Qwen4 EXL3: ~42 GB
   - Mistral 5 Nano IQ3_S: ~70 GB (incl. host-down sidecar, MTP, Pixtral mmproj)
   - Mistral 5 Nano IQ3_XXS: ~67 GB (incl. generated sidecar + shared MTP/mmproj)
+  - Muse Glimmer 1.5 30B IQ3_XXS: ~17 GB (incl. DFlash-2 Q4_K + optional Q8_0 mmproj)
 
 ## Quick build
 
@@ -57,6 +58,13 @@ cmake --build build -j "$(nproc)"
 | `build/citrus_m5_sampler_test` | Host-only Mistral 5 sampler/rejection self-test |
 | `build/citrus_m5_vision_test` | Mistral 5 Pixtral vision validation/parity/benchmark |
 | `build/m5_prefill_bench` | Mistral 5 prefill `--selftest` / micro / profile |
+| `build/citrus_mg` | Muse Glimmer 1.5 30B CLI: prefill/decode benchmarks, PPL, NLL, verify parity, DFlash-2 |
+| `build/citrus_mg_server` | Muse Glimmer 1.5 30B OpenAI-compatible HTTP server (`:8090`, `0.1.0-m8`) |
+| `build/citrus_mg_loader_test` | Muse Glimmer GGUF loader / 15-type dequant parity test |
+| `build/citrus_mg_s8_test` | Muse Glimmer W8A8 coarse-group prefill and verify-GEMM self-test / benchmark |
+| `build/citrus_mg_dflash_test` | Muse Glimmer DFlash-2 drafter parity, latency and commit benchmark |
+| `build/citrus_mg_suffix_test` | Host-only Muse Glimmer suffix drafter / exact rejection-sampling test |
+| `build/citrus_mg_vision_test` | Muse Glimmer dynamic vision parity / 0-MiB-idle gate |
 | `build/citrus_elastic_kv_test` | Elastic KV VMM allocator tests (GPU) |
 | `build/citrus_portability_test` | CPU dispatch / digest parity checks |
 | `build/citrus_gguf_test` | GGUF loader/dequant/parity integration test |
@@ -70,11 +78,12 @@ cmake --build build -j "$(nproc)"
 For a minimal build of the primary deliverables only:
 
 ```bash
-cmake --build build --target citrus_server citrus_m5_server -j "$(nproc)"
+cmake --build build --target citrus_server citrus_m5_server citrus_mg_server -j "$(nproc)"
 ```
 
-> Building the full target set compiles Qwen4 and Mistral 5 binaries plus all
-> self-test tools. A fresh clone configures with no externally supplied files.
+> Building the full target set compiles Qwen4, Mistral 5 and Muse Glimmer 1.5
+> binaries plus all self-test tools. A fresh clone configures with no
+> externally supplied files.
 
 ## Build flags and options
 
@@ -107,8 +116,11 @@ frame, 0 bytes spill stores, 0 bytes spill loads** in `ptxas -v` output
 treat any non-zero spill entry as a regression; do not silence the check by
 removing `-v` or lowering optimization flags.
 
-Final locked v1.0 builds (Wave 6B / 7A / 7B) all passed this audit with **0
-nonzero spill records** (details in [QUALITY.md](QUALITY.md)).
+Final locked v1.0 builds (Wave 6B / 7A / 7B) and the final M7/M8 Muse Glimmer 1.5
+clean builds all passed this audit with **0 nonzero spill records** — the final
+M7/M8 Muse Glimmer builds report **1,542 ptxas records with 0 B stack frame /
+0 B spill stores / 0 B spill loads across all 7 MG targets** (details in
+[QUALITY.md](QUALITY.md)).
 
 ## Tests
 
@@ -180,6 +192,34 @@ Final locked M5 quality gates (see [QUALITY.md](QUALITY.md)):
   --nll-window 2048 --nll-stride 1024 --nll-chunks 32 \
   --kv-mode k8v4rot --nll-out nll_iq3s.json
 ```
+
+### Muse Glimmer 1.5 GPU self-checks
+
+Run on an idle GPU from the repository root (five test binaries; `vision` takes
+`--cpu-only` or a Q8_0 `mmproj` for GPU mode):
+
+```bash
+./build/citrus_mg_loader_test \
+  --model models/muse-glimmer-1.5-30b-gsq-rco-iq3-xxs/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf
+./build/citrus_mg_s8_test \
+  --model models/muse-glimmer-1.5-30b-gsq-rco-iq3-xxs/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf
+./build/citrus_mg_dflash_test \
+  --gguf models/muse-glimmer-1.5-30b-gsq-rco-iq3-xxs/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf \
+  --main-gguf models/muse-glimmer-1.5-30b-gsq-rco-iq3-xxs/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf \
+  --context-rows 48 --bench-iters 10 --window-test
+./build/citrus_mg_suffix_test
+./build/citrus_mg_vision_test --cpu-only
+./build/citrus_mg_vision_test \
+  --gguf models/muse-glimmer-1.5-30b-gsq-rco-iq3-xxs/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf
+```
+
+Final locked Muse Glimmer 1.5 quality gates (see [QUALITY.md](QUALITY.md)):
+WikiText-2 PPL `6.986003` (`fp16`) / `6.992948` (`k8v4rot`) ≤ `7.0091`
+(oracle `llama.cpp b13735` 6.9891), teacher-forced `63/63` (`fp16` protocol;
+`k8v4rot` 62/63 at one uncertain row), NIAH `k8v4rot` `9/9`, `det_2x=True`,
+M8 stochastic DFlash exact sparse `p/q` TVD `0.00516` (`T=0.7`) / `0.00514`
+(`T=1.0`) (< 0.01), 54/54 live `:8090` UX E2E checks PASS, and 0 ptxas spills
+(1,542 records across 7 targets).
 
 ### Qwen4 GPU and model-dependent tests
 
@@ -266,6 +306,24 @@ g++ -std=c++20 -O2 -Wall -Wextra -pthread -Isrc \
 - If the MTP model is missing, the launcher falls back to `--drafter none`.
 - If the Pixtral mmproj is missing, the server starts text-only (vision
   requests return HTTP 400 `unsupported_content`).
+
+### Muse Glimmer 1.5 fails to start or vision/prefix notes
+
+- Model files live in `models/muse-glimmer-1.5-30b-gsq-rco-iq3-xxs/`
+  (`Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf` + optional DFlash-2
+  `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` + optional vision
+  `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`); download with
+  `./scripts/download_models.sh mg` (add `mg-vision` for the projector).
+- `./scripts/start_mg_server.sh` serves `http://127.0.0.1:8090` with default
+  `--max-ctx 65536` (up to `--max-ctx 262144` on 16 GB; 256K DFlash-2+Suffix
+  peak 15,545 MiB / 15.18 GiB) and `--kv-mode k8v4rot`.
+- Pass `--no-vision` for text-only serving: 0 MiB vision VRAM and 0 host RAM
+  vision allocation (the Q8_0 `mmproj` is otherwise host-mapped and streamed
+  dynamically with 0 MiB idle VRAM).
+- Prefix reuse is a single prompt-end host-RAM anchor snapshot (M8; 118 MiB
+  host / 0 MiB VRAM); there are no named multi-slot prefix anchors or disk
+  session snapshots yet. `MG_PREFIX_FORCE_ANCHOR=1` forces the bit-identical
+  `partial_swa` logits path.
 
 ### Tokenizer not found (Qwen4)
 

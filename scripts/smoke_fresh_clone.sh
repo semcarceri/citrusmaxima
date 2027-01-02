@@ -59,24 +59,29 @@ step "python3 -m py_compile"
 python3 -m py_compile \
   tools/citrus_monitor.py \
   scripts/check_public_hygiene.py \
-  scripts/make_social_preview.py
-pass "py_compile (tools/citrus_monitor.py, scripts/check_public_hygiene.py, scripts/make_social_preview.py)"
+  scripts/make_social_preview.py \
+  scripts/make_track3_charts.py
+pass "py_compile (tools/citrus_monitor.py, scripts/check_public_hygiene.py, scripts/make_social_preview.py, scripts/make_track3_charts.py)"
 
 step "launcher and downloader dry-runs"
 bash scripts/download_models.sh --help >/dev/null
 bash scripts/download_models.sh --list >/dev/null
 bash scripts/start_citrus_server.sh --help >/dev/null
 bash scripts/start_m5_server.sh --help >/dev/null
+bash scripts/start_mg_server.sh --help >/dev/null
 bash scripts/stop_m5_server.sh --help >/dev/null
-pass "dry-runs (download_models --help/--list, start_citrus_server/start_m5_server/stop_m5_server --help)"
+pass "dry-runs (download_models --help/--list, start_citrus_server/start_m5_server/start_mg_server/stop_m5_server --help)"
 
 step "--no-dashboard contract"
 citrus_help="$(bash scripts/start_citrus_server.sh --help)"
 m5_help="$(bash scripts/start_m5_server.sh --help)"
+mg_help="$(bash scripts/start_mg_server.sh --help)"
 grep -q -- '--no-dashboard' <<<"$citrus_help"
 grep -q -- 'CITRUS_NO_DASHBOARD=1' <<<"$citrus_help"
 grep -q -- '--no-dashboard' <<<"$m5_help"
 grep -q -- 'CITRUS_NO_DASHBOARD=1' <<<"$m5_help"
+grep -q -- '--no-dashboard' <<<"$mg_help"
+grep -q -- 'CITRUS_NO_DASHBOARD=1' <<<"$mg_help"
 pass "--no-dashboard contract"
 
 if command -v shellcheck >/dev/null 2>&1; then

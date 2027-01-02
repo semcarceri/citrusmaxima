@@ -398,3 +398,125 @@ target_compile_options(citrus_m5_vision_test PRIVATE
 )
 target_link_libraries(citrus_m5_vision_test PRIVATE CUDA::cudart Threads::Threads)
 target_link_options(citrus_m5_vision_test PRIVATE -pthread -fopenmp)
+
+# ---- Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS (src/mg, isolated additive targets) ----
+set(CITRUS_MG_HOST_SOURCES
+  src/mg/mg_loader.cpp
+  src/mg/mg_quant.cpp
+  src/mg/mg_model.cpp
+  src/mg/mg_tokenizer.cpp
+)
+set(CITRUS_MG_CUDA_SOURCES
+  src/mg/mg_gpu.cu
+)
+
+add_executable(citrus_mg_loader_test
+  bench/test_mg_loader.cpp
+  ${CITRUS_MG_HOST_SOURCES}
+  ${CITRUS_MG_CUDA_SOURCES}
+)
+set_target_properties(citrus_mg_loader_test PROPERTIES CUDA_ARCHITECTURES "${CITRUS_CUDA_ARCHS}")
+target_include_directories(citrus_mg_loader_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(citrus_mg_loader_test PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Xptxas=-O3,-v --expt-relaxed-constexpr
+    -Xcompiler=-O3,-mavx2,-mfma,-mf16c,-fno-math-errno,-pthread>
+  $<$<COMPILE_LANGUAGE:CXX>:${CITRUS_HOST_CPU_FLAGS}>
+)
+target_link_libraries(citrus_mg_loader_test PRIVATE CUDA::cudart CUDA::cuda_driver Threads::Threads)
+target_link_options(citrus_mg_loader_test PRIVATE -pthread)
+
+add_executable(citrus_mg
+  src/mg/citrus_mg_main.cpp
+  src/mg/mg_dflash.cu
+  ${CITRUS_MG_HOST_SOURCES}
+  ${CITRUS_MG_CUDA_SOURCES}
+)
+set_target_properties(citrus_mg PROPERTIES CUDA_ARCHITECTURES "${CITRUS_CUDA_ARCHS}")
+target_include_directories(citrus_mg PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src ${CUDAToolkit_INCLUDE_DIRS})
+target_compile_options(citrus_mg PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Xptxas=-O3,-v --expt-relaxed-constexpr
+    -Xcompiler=-O3,-mavx2,-mfma,-mf16c,-fno-math-errno,-pthread>
+  $<$<COMPILE_LANGUAGE:CXX>:${CITRUS_HOST_CPU_FLAGS}>
+)
+target_link_libraries(citrus_mg PRIVATE CUDA::cudart CUDA::cuda_driver Threads::Threads)
+target_link_options(citrus_mg PRIVATE -pthread)
+
+add_executable(citrus_mg_s8_test
+  bench/test_mg_s8.cpp
+  ${CITRUS_MG_HOST_SOURCES}
+  ${CITRUS_MG_CUDA_SOURCES}
+)
+set_target_properties(citrus_mg_s8_test PROPERTIES CUDA_ARCHITECTURES "${CITRUS_CUDA_ARCHS}")
+target_include_directories(citrus_mg_s8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(citrus_mg_s8_test PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Xptxas=-O3,-v --expt-relaxed-constexpr
+    -Xcompiler=-O3,-mavx2,-mfma,-mf16c,-fno-math-errno,-pthread>
+  $<$<COMPILE_LANGUAGE:CXX>:${CITRUS_HOST_CPU_FLAGS}>
+)
+target_link_libraries(citrus_mg_s8_test PRIVATE CUDA::cudart CUDA::cuda_driver Threads::Threads)
+target_link_options(citrus_mg_s8_test PRIVATE -pthread)
+
+# ---- M3: DFlash-2 drafter self-test / latency benchmark ----
+set_source_files_properties(bench/test_mg_dflash.cpp PROPERTIES LANGUAGE CUDA)
+add_executable(citrus_mg_dflash_test
+  bench/test_mg_dflash.cpp
+  src/mg/mg_dflash.cu
+  ${CITRUS_MG_HOST_SOURCES}
+)
+set_target_properties(citrus_mg_dflash_test PROPERTIES CUDA_ARCHITECTURES "${CITRUS_CUDA_ARCHS}")
+target_include_directories(citrus_mg_dflash_test PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src ${CUDAToolkit_INCLUDE_DIRS})
+target_compile_options(citrus_mg_dflash_test PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Xptxas=-O3,-v --expt-relaxed-constexpr
+    -Xcompiler=-O3,-mavx2,-mfma,-mf16c,-fno-math-errno,-pthread>
+  $<$<COMPILE_LANGUAGE:CXX>:${CITRUS_HOST_CPU_FLAGS}>
+)
+target_link_libraries(citrus_mg_dflash_test PRIVATE CUDA::cudart CUDA::cuda_driver Threads::Threads)
+target_link_options(citrus_mg_dflash_test PRIVATE -pthread)
+
+# ---- M3/M4: DFlash-2 + Suffix + dynamic vision OpenAI-compatible server ----
+add_executable(citrus_mg_server
+  src/mg/mg_server.cpp
+  src/mg/mg_dflash.cu
+  src/mg/mg_vision.cu
+  src/vision/image_io.cpp
+  ${CITRUS_MG_HOST_SOURCES}
+  ${CITRUS_MG_CUDA_SOURCES}
+)
+set_target_properties(citrus_mg_server PROPERTIES CUDA_ARCHITECTURES "${CITRUS_CUDA_ARCHS}")
+target_include_directories(citrus_mg_server PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src ${CUDAToolkit_INCLUDE_DIRS})
+target_compile_options(citrus_mg_server PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Xptxas=-O3,-v --expt-relaxed-constexpr
+    -Xcompiler=-O3,-mavx2,-mfma,-mf16c,-fno-math-errno,-pthread>
+  $<$<COMPILE_LANGUAGE:CXX>:${CITRUS_HOST_CPU_FLAGS}>
+)
+target_link_libraries(citrus_mg_server PRIVATE CUDA::cudart CUDA::cuda_driver Threads::Threads)
+target_link_options(citrus_mg_server PRIVATE -pthread)
+
+# ---- M4: Muse Glimmer dynamic vision encoder test / 0-MiB-idle-VRAM gate ----
+set_source_files_properties(bench/test_mg_vision.cpp PROPERTIES LANGUAGE CUDA)
+add_executable(citrus_mg_vision_test
+  bench/test_mg_vision.cpp
+  src/mg/mg_vision.cu
+  src/vision/image_io.cpp
+)
+set_target_properties(citrus_mg_vision_test PROPERTIES CUDA_ARCHITECTURES "${CITRUS_CUDA_ARCHS}")
+target_include_directories(citrus_mg_vision_test PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src ${CUDAToolkit_INCLUDE_DIRS})
+target_compile_options(citrus_mg_vision_test PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Xptxas=-O3,-v --expt-relaxed-constexpr
+    -Xcompiler=-O3,-mavx2,-mfma,-mf16c,-fno-math-errno,-pthread>
+  $<$<COMPILE_LANGUAGE:CXX>:${CITRUS_HOST_CPU_FLAGS}>
+)
+target_link_libraries(citrus_mg_vision_test PRIVATE CUDA::cudart CUDA::cuda_driver Threads::Threads)
+target_link_options(citrus_mg_vision_test PRIVATE -pthread)
+
+# ---- M3: pure-host suffix drafter / selector / rejection-sampling test ----
+add_executable(citrus_mg_suffix_test bench/test_mg_suffix.cpp)
+target_include_directories(citrus_mg_suffix_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(citrus_mg_suffix_test PRIVATE ${CITRUS_HOST_CPU_FLAGS})
+target_link_libraries(citrus_mg_suffix_test PRIVATE Threads::Threads)
+target_link_options(citrus_mg_suffix_test PRIVATE -pthread)
+

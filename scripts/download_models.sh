@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Download model files for CitrusMaxima (Qwen4-35B-A3B and Mistral 5 Nano /
-# NemoChonk-Nano-95B-A7B-Preview).
+# Download model files for CitrusMaxima (Qwen4-35B-A3B, Mistral 5 Nano /
+# NemoChonk-Nano-95B-A7B-Preview, and Muse Glimmer 1.5 30B).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -33,6 +33,12 @@ Modes:
       Shared M5 MTP MXFP4 drafter and Pixtral Q8_0 vision mmproj; also
       generates the optional host-down sidecar for any downloaded M5 GGUF
       when the m5_host_down_sidecar generator has been built.
+  mg
+      Muse-Glimmer-1.5-30B GSQ-RCO IQ3_XXS GGUF and its Q4_K DFlash-2
+      drafter (graduated v1.1; served model id muse-glimmer-1.5-30b).
+  mg-vision
+      Muse-Glimmer-1.5-30B Q8_0 vision mmproj (dynamic 0 MiB-idle streaming;
+      optional, pass --no-vision to run text-only).
   all
       Everything above, once.
 
@@ -66,6 +72,9 @@ Notes:
     automatically inside models/gsq-rco-q3-k/.
   * M5 shared extras (MTP + Pixtral mmproj) live in models/nemochonk-iq3s/;
     start_m5_server.sh auto-discovers them for both IQ3_S and IQ3_XXS.
+  * Muse Glimmer 1.5 files live in
+    models/muse-glimmer-1.5-30b-gsq-rco-iq3-xxs/; start_mg_server.sh
+    auto-discovers the DFlash-2 drafter and optional Q8_0 vision mmproj.
   * The host-down sidecar (*.down_sidecar.bin) is generated locally from the
     quantized GGUF (it is not hosted on Hugging Face). If the generator is
     missing, start_m5_server.sh falls back to --no-sidecar with a warning.
@@ -98,6 +107,11 @@ ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF
   mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf          3530486464  sha256 4942af977da20f2b75220d138f9bbbf43196831cc9ce42111c9b803b9dc879fd
   mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf        1827190720  sha256 fb2f2b7bd583683da7ed12e3db68cc5c8ce62071a074860758d26be878e9beac
   mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf        3375478720  sha256 73afb1538d1e1d8a46d317aab9096f86b02ca5f00cb0146cf77f840000cd74cf  (optional, not downloaded by default)
+
+[mg / mg-vision] ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF
+  Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf              12627774976  (sha256 not recorded locally; hf CLI verifies LFS objects)
+  dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf                   1883988992  (sha256 not recorded locally; hf CLI verifies LFS objects)
+  mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf                   2055298080  sha256 8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107
 
 M5 host-down sidecar (not hosted; generated locally from each GGUF by the
 m5_host_down_sidecar tool built by ./scripts/build.sh; ~24-26 GB on disk,
@@ -141,7 +155,7 @@ while [[ $# -gt 0 ]]; do
       MODELS_DIR="${1#*=}"
       shift
       ;;
-    q3k|qwen4-q3k|exl3|qwen4-exl3|dflash2|m5-iq3s|m5-iq3xxs|m5-extras|all)
+    q3k|qwen4-q3k|exl3|qwen4-exl3|dflash2|m5-iq3s|m5-iq3xxs|m5-extras|mg|mg-vision|all)
       MODES+=("$1")
       shift
       ;;
@@ -191,6 +205,11 @@ M5_IQ3XXS_DIR="$MODELS_DIR/nemochonk-iq3xxs"
 M5_EXTRAS_DIR="$M5_IQ3S_DIR"
 M5_MMPROJ_FILE="mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
 M5_MTP_FILE="mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"
+MG_REPO="ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF"
+MG_DIR="$MODELS_DIR/muse-glimmer-1.5-30b-gsq-rco-iq3-xxs"
+MG_MODEL_FILE="Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf"
+MG_DFLASH_FILE="dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"
+MG_MMPROJ_FILE="mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"
 
 have_exact_file() {
   local path="$1" expected="$2" actual
@@ -351,6 +370,30 @@ download_m5_extras() {
   maybe_generate_sidecar "IQ3_XXS" "$M5_IQ3XXS_DIR" 37009231456
 }
 
+download_mg_core() {
+  mkdir -p "$MG_DIR"
+  local need=()
+  have_exact_file "$MG_DIR/$MG_MODEL_FILE" 12627774976 || need+=("$MG_MODEL_FILE")
+  have_exact_file "$MG_DIR/$MG_DFLASH_FILE" 1883988992 || need+=("$MG_DFLASH_FILE")
+  if ((${#need[@]} > 0)); then
+    echo "==> Downloading Muse-Glimmer-1.5-30B GSQ-RCO IQ3_XXS + DFlash-2 drafter to $MG_DIR"
+    "${HF[@]}" "$MG_REPO" "${need[@]}" --local-dir "$MG_DIR"
+  else
+    echo "==> Muse Glimmer 1.5 main GGUF and DFlash-2 drafter already present: $MG_DIR"
+  fi
+}
+
+download_mg_vision() {
+  mkdir -p "$MG_DIR"
+  local mm="$MG_DIR/$MG_MMPROJ_FILE"
+  if have_exact_file "$mm" 2055298080; then
+    echo "==> Muse Glimmer 1.5 Q8_0 vision mmproj already present: $mm"
+    return 0
+  fi
+  echo "==> Downloading Muse Glimmer 1.5 Q8_0 vision mmproj to $MG_DIR"
+  "${HF[@]}" "$MG_REPO" "$MG_MMPROJ_FILE" --local-dir "$MG_DIR"
+}
+
 download_all() {
   download_q3k_core
   download_qwen4_mmproj
@@ -362,6 +405,8 @@ download_all() {
   download_m5_mmproj
   maybe_generate_sidecar "IQ3_S" "$M5_IQ3S_DIR" 39965122144
   maybe_generate_sidecar "IQ3_XXS" "$M5_IQ3XXS_DIR" 37009231456
+  download_mg_core
+  download_mg_vision
 }
 
 for mode in "${MODES[@]}"; do
@@ -372,6 +417,8 @@ for mode in "${MODES[@]}"; do
     m5-iq3s) download_m5_iq3s ;;
     m5-iq3xxs) download_m5_iq3xxs ;;
     m5-extras) download_m5_extras ;;
+    mg) download_mg_core ;;
+    mg-vision) download_mg_vision ;;
     all) download_all ;;
   esac
 done

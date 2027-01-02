@@ -4,11 +4,13 @@ CitrusMaxima is a from-scratch C++20 + CUDA inference engine specialized for
 **NVIDIA Ampere (`sm_86`, 16 GB+) GPUs**. It is built and verified on an
 RTX A5000 Laptop 16 GB. The v1.0 release ships four first-class checkpoints:
 Qwen4-35B-A3B (`Q3_K`, EXL3 `4.17bpw_h5_ng8`) and Mistral 5 Nano /
-NemoChonk-95B-A7B (`IQ3_S`, `IQ3_XXS`).
+NemoChonk-95B-A7B (`IQ3_S`, `IQ3_XXS`). A third engine, **Muse Glimmer 1.5 30B**
+(GSQ-RCO `IQ3_XXS`, served id `muse-glimmer-1.5-30b`, default `:8090`), is
+graduated in **v1.1** (M7 final build; M8 live-session pack, server `0.1.0-m8`) (`start_mg_server.sh`).
 
-This guide covers installation, model downloads, both servers, the **Pomelo
-Terminal Cockpit Dashboard v2**, copy-paste client configurations, and a
-machine-friendly **agent setup contract**.
+This guide covers installation, model downloads, all three servers, the
+**Pomelo Terminal Cockpit Dashboard v2**, copy-paste client configurations,
+and a machine-friendly **agent setup contract**.
 
 ---
 
@@ -18,7 +20,7 @@ machine-friendly **agent setup contract**.
 |---|---|
 | GPU | NVIDIA Ampere `sm_86` or newer, **16 GB VRAM minimum**. Reference: RTX A5000 Laptop 16 GB. 24 GB+ Ampere cards (RTX 3090 / RTX A5000 Desktop) add KV headroom and are not separately benchmarked; Qwen4 Q3_K with speculative decoding + `k6v4rot` keeps 256/256 hot experts resident on 16 GB. Blackwell (`sm_120`) and Hopper (`sm_90`) are untested. |
 | OS / CPU | Linux x86-64 (developed on Ubuntu 24.04); AVX-512 VNNI auto-selected when available, AVX2+FMA+F16C baseline and scalar fallback built in. |
-| Host RAM | **32 GB+ for Qwen4 Q3_K**; **64 GB+ recommended for EXL3 and Mistral 5** (PLE n-gram table + host-mapped weights/host-down sidecar); **128 GB recommended for Mistral 5 at 200K context** (session snapshot ring defaults to 8 slots / 10 GiB host RAM). |
+| Host RAM | **32 GB+ for Qwen4 Q3_K**; **64 GB+ recommended for EXL3 and Mistral 5** (PLE n-gram table + host-mapped weights/host-down sidecar); **128 GB recommended for Mistral 5 at 200K context** (session snapshot ring defaults to 8 slots / 10 GiB host RAM); **8 GB+ for Muse Glimmer 1.5 30B** (16 GB recommended; 16 GB VRAM min; M8 prefix anchor uses 118 MiB pinned host RAM). |
 | CUDA | CUDA Toolkit **12.8+ / 13.x** (`nvcc`; export `CUDA_HOME` if not on `PATH`). |
 | Build tools | CMake **3.24+**, Ninja (recommended), a C++20-capable GCC/Clang. |
 | Runtime helpers | Python **3.10+** for the Pomelo dashboard (stdlib only) and helper scripts; `curl` or `python3` for launcher health checks; `ss` (iproute2) optional. |
@@ -32,6 +34,7 @@ machine-friendly **agent setup contract**.
 | **Qwen4 `EXL3`** | **16 GB** *(15.95 GiB)* / **48 GB** min *(32 GB `Q4_PLE_MLOCK=0` · 64 GB rec)* | **16 GB** *(15.95 GiB)* / **48 GB** min *(32 GB `Q4_PLE_MLOCK=0` · 64 GB rec)* | **24 GB+** *(16 GB caps @ 128K)* | **24 GB+** *(16 GB caps @ 128K)* |
 | **Mistral 5 `IQ3_S`** | **16 GB** *(15.27 GiB)* / **64 GB** min *(48 GB `--no-sidecar` · 96 GB rec)* | **16 GB** *(15.48 GiB)* / **64 GB** min *(48 GB `--no-sidecar` · 96–128 GB rec)* | **16 GB** *(15.80 GiB)* / **64 GB** min *(48 GB `--no-sidecar` · 128 GB rec)* | — *(204.8K max)* |
 | **Mistral 5 `IQ3_XXS`** | **16 GB** *(15.26 GiB)* / **64 GB** min *(48 GB `--no-sidecar` · 96 GB rec)* | **16 GB** *(15.48 GiB)* / **64 GB** min *(48 GB `--no-sidecar` · 96–128 GB rec)* | **16 GB** *(15.79 GiB)* / **64 GB** min *(48 GB `--no-sidecar` · 128 GB rec)* | — *(204.8K max)* |
+| **Muse Glimmer 1.5 `IQ3_XXS`** *(graduated v1.1)* | **16 GB** *(11.16 GiB prefill peak; 13.92 GiB DFlash-2+Suffix decode peak, `k8v4rot`)* / **8 GB** min *(16 GB rec)* | **16 GB** *(11.57 GiB prefill peak; 14.33 GiB DFlash-2+Suffix decode peak)* / **8 GB** min *(16 GB rec)* | — | **16 GB** *(12.41 GiB prefill peak; 15,545 MiB / 15.18 GiB DFlash-2+Suffix peak)* / **8 GB** min *(16 GB rec)* |
 
 ### Disk footprint per checkpoint
 
@@ -41,6 +44,7 @@ machine-friendly **agent setup contract**.
 | Qwen4-35B-A3B EXL3 4.17bpw_h5_ng8 | `qwen4-35b-a3b-exl3` | ~41 GB snapshot + shared 0.9 GB mmproj + 0.79 GB DFlash2 ≈ **42 GB** |
 | Mistral 5 Nano IQ3_S | `nemochonk` | 40.0 GB GGUF + ~24 GB (22.6 GiB) generated host-down sidecar + 3.5 GB MTP + 1.8 GB Pixtral mmproj ≈ **70 GB** |
 | Mistral 5 Nano IQ3_XXS | `nemochonk` | 37.0 GB GGUF + locally generated host-down sidecar (~24–26 GB) + shared 3.5 GB MTP + 1.8 GB Pixtral mmproj ≈ **67 GB** |
+| Muse Glimmer 1.5 30B *(graduated v1.1)* | `muse-glimmer-1.5-30b` | 12.63 GB `IQ3_XXS` GGUF + 1.88 GB DFlash-2 drafter + 2.06 GB Q8_0 mmproj ≈ **17 GB** |
 
 ---
 
@@ -97,6 +101,10 @@ repository resolve URLs (`https://huggingface.co/<repo>/resolve/main/<file>`).
 # Shared Mistral 5 extras: MXFP4 MTP drafter + Pixtral Q8_0 mmproj
 ./scripts/download_models.sh m5-extras
 
+# Muse Glimmer 1.5 30B (IQ3_XXS main + DFlash-2 drafter; optional vision)
+./scripts/download_models.sh mg
+./scripts/download_models.sh mg-vision
+
 # Everything above
 ./scripts/download_models.sh all
 ```
@@ -145,25 +153,39 @@ Notes:
 
 # Mistral 5 Nano IQ3_XXS on http://127.0.0.1:8080 (204,800 ctx)
 M5_QUANT=iq3xxs ./scripts/start_m5_server.sh
+
+# Muse Glimmer 1.5 30B on http://127.0.0.1:8090 (65,536 default ctx)
+./scripts/start_mg_server.sh --no-vision
 ```
 
-Both launchers:
+Muse Glimmer 1.5 launcher options:
+
+```bash
+./scripts/start_mg_server.sh --no-vision          # text-only, 0 MiB vision VRAM
+./scripts/start_mg_server.sh --no-dflash          # exact single-token decode
+./scripts/start_mg_server.sh --kv-mode k8v4rot    # default; fp16 also available
+./scripts/start_mg_server.sh --max-ctx 131072     # 64K default; 128K/256K measured
+./scripts/start_mg_server.sh --prefill-fp16       # exact M2A blocked FP16 prefill
+./scripts/start_mg_server.sh --mmproj models/muse-glimmer-1.5-30b-gsq-rco-iq3-xxs/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf
+```
+
+The three launchers:
 
 - Resolve the repository root from the script location (runnable from any directory).
 - Bind **loopback `127.0.0.1` by default** (`--host 0.0.0.0` opts into LAN exposure).
 - Wait for `GET /health` to return HTTP 200 before returning.
 - Write logs/PIDs under `<repo>/logs/` and auto-attach the **Pomelo TUI dashboard** only on an interactive TTY (press `q` to detach while the server keeps running; `--no-dashboard` or `CITRUS_NO_DASHBOARD=1` disables it).
-- Gracefully fall back when optional artifacts are missing (DFlash2 → `--drafter none`, M5 MTP → `--drafter none`, M5 mmproj → text-only, M5 sidecar → `--no-sidecar`).
+- Gracefully fall back when optional artifacts are missing (DFlash2 → `--drafter none`, M5 MTP → `--drafter none`, M5 mmproj → text-only, M5 sidecar → `--no-sidecar`; Muse Glimmer missing DFlash → `--no-dflash`, missing mmproj or `--no-vision` → text-only).
 
 **Final locked defaults wired by the launchers:**
 
-| | Qwen4 (`q3k` / `exl3`) | Mistral 5 (`IQ3_S` / `IQ3_XXS`) |
-|---|---|---|
-| KV mode | `--kv-mode k6v4rot` | `--kv-mode k8v4rot` (env `M5_KV_MODE`) |
-| Context | `--max-seq-len 262144` (`q3k`) / `131072` (`exl3`) | `--max-ctx 204800` |
-| Drafting | `--drafter dflash2+suffix --dflash2-dir models/dflash2` | `--drafter mtp --draft-tokens 3 --draft-p-min 0.5 --gpu-suffix-max 64` |
-| Other | `--hybrid-mode int8 --cuda-graph --dynamic-hot 0 --chunk 2048 --elastic-kv 1 --prefix-anchors 8 --expert-profile configs/expert_freq_balanced.bin` | `--batch-prefill-max 256 --default-max-tokens 16384`, int8 host-down sidecar, `OMP_NUM_THREADS=8 M5_HOST_POOL=0 M5_TWO_STREAM=1` |
-| Auth | None (loopback default; do not expose untrusted) | Optional Bearer via `M5_API_KEY`; **required for non-loopback `--host`** |
+| | Qwen4 (`q3k` / `exl3`) | Mistral 5 (`IQ3_S` / `IQ3_XXS`) | Muse Glimmer 1.5 |
+|---|---|---|---|
+| KV mode | `--kv-mode k6v4rot` | `--kv-mode k8v4rot` (env `M5_KV_MODE`) | `--kv-mode k8v4rot` (env `MG_KV_MODE`) |
+| Context | `--max-seq-len 262144` (`q3k`) / `131072` (`exl3`) | `--max-ctx 204800` | `--max-ctx 65536` (default; 128K/256K measured) |
+| Drafting | `--drafter dflash2+suffix --dflash2-dir models/dflash2` | `--drafter mtp --draft-tokens 3 --draft-p-min 0.5 --gpu-suffix-max 64` | `--dflash-model <DFlash-2 GGUF>` (auto-discovered; DFlash-2 + suffix live, `--no-dflash`/`--no-suffix` disable) |
+| Other | `--hybrid-mode int8 --cuda-graph --dynamic-hot 0 --chunk 2048 --elastic-kv 1 --prefix-anchors 8 --expert-profile configs/expert_freq_balanced.bin` | `--batch-prefill-max 256 --default-max-tokens 16384`, int8 host-down sidecar, `OMP_NUM_THREADS=8 M5_HOST_POOL=0 M5_TWO_STREAM=1` | `--default-max-tokens 4096`, W8A8 G=64 prefill default (`--prefill-fp16` fallback), `--no-vision` or dynamic `--mmproj`, CUDA graphs on by default |
+| Auth | None (loopback default; do not expose untrusted) | Optional Bearer via `M5_API_KEY`; **required for non-loopback `--host`** | Optional Bearer via `MG_API_KEY`; **required for non-loopback `--host`** |
 
 Stop commands:
 
@@ -174,6 +196,9 @@ Stop commands:
 
 # Qwen4 (the launcher replaces a previous citrus_server on the same port automatically)
 kill "$(cat logs/citrus_server_live.pid)"
+
+# Muse Glimmer 1.5
+kill "$(cat logs/mg_server.pid)"
 ```
 
 ### Step 4 — Verify in 30 seconds
@@ -206,9 +231,24 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
   }'
 ```
 
+```bash
+# Muse Glimmer 1.5 30B (:8090; served model id muse-glimmer-1.5-30b)
+curl -fsS http://127.0.0.1:8090/health && echo
+curl -fsS http://127.0.0.1:8090/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "muse-glimmer-1.5-30b",
+    "messages": [{"role": "user", "content": "Say hello in five words."}],
+    "max_tokens": 64,
+    "reasoning_effort": "low",
+    "temperature": 0
+  }'
+```
+
 If the Mistral 5 server was started with `M5_API_KEY`, add
-`-H "Authorization: Bearer $M5_API_KEY"` to `/v1/*` requests. `/health` and
-`/stats` stay unauthenticated. Full endpoint reference: [API.md](API.md).
+`-H "Authorization: Bearer $M5_API_KEY"` to `/v1/*` requests (Muse Glimmer
+uses `MG_API_KEY` on the same pattern). `/health` and `/stats` stay
+unauthenticated. Full endpoint reference: [API.md](API.md).
 
 For a zero-GPU verification of a fresh checkout (shell/Python syntax,
 launcher dry-runs, CMake/include closure, private-marker and Markdown-link
@@ -234,7 +274,7 @@ cd <repo-root>
 
 ./scripts/build.sh
 ./scripts/download_models.sh --list
-./scripts/download_models.sh q3k            # or: exl3 | m5-iq3s m5-extras | m5-iq3xxs m5-extras
+./scripts/download_models.sh q3k            # or: exl3 | m5-iq3s m5-extras | m5-iq3xxs m5-extras | mg mg-vision
 
 # Start a server non-interactively (dashboard disabled automatically on non-TTY;
 # pass --no-dashboard explicitly to guarantee it)
@@ -244,6 +284,10 @@ curl -fsS http://127.0.0.1:8088/health
 # Or Mistral 5 (requires M5_API_KEY for non-loopback --host)
 ./scripts/start_m5_server.sh --no-dashboard
 curl -fsS http://127.0.0.1:8080/health
+
+# Or Muse Glimmer 1.5 30B (requires MG_API_KEY for non-loopback --host)
+./scripts/start_mg_server.sh --no-vision --no-dashboard
+curl -fsS http://127.0.0.1:8090/health
 ```
 
 **Order matters:** build before downloading so `build/m5_host_down_sidecar`
@@ -261,6 +305,8 @@ exit non-zero and print the log tail.
 | `m5-iq3s` | `nemochonk-iq3s/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf`, `...-IQ3_S.down_sidecar.bin`, `mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` |
 | `m5-iq3xxs` | `nemochonk-iq3xxs/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf`, `...-IQ3_XXS.down_sidecar.bin`, shared mmproj |
 | `m5-extras` | `nemochonk-iq3s/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`, shared Pixtral Q8_0 mmproj, sidecars for downloaded M5 GGUFs |
+| `mg` | `muse-glimmer-1.5-30b-gsq-rco-iq3-xxs/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf`, `.../dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` |
+| `mg-vision` | `muse-glimmer-1.5-30b-gsq-rco-iq3-xxs/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` |
 | `all` | all of the above |
 
 Environment knobs for downloads: `CITRUS_MODELS_DIR`, `CITRUS_BUILD_DIR`,
@@ -277,6 +323,7 @@ network-free and machine-parseable.
 | Qwen4 EXL3 | `scripts/start_citrus_server.sh exl3` | `http://127.0.0.1:8088/health` | `http://127.0.0.1:8088/v1` | `qwen4-35b-a3b-exl3` | same as above (port replacement) | None |
 | Mistral 5 IQ3_S | `scripts/start_m5_server.sh` | `http://127.0.0.1:8080/health` | `http://127.0.0.1:8080/v1` | `nemochonk` | `citrus_m5_server` · `logs/m5_server.log` · `.pid` | Optional `M5_API_KEY` Bearer; **required for non-loopback** |
 | Mistral 5 IQ3_XXS | `M5_QUANT=iq3xxs scripts/start_m5_server.sh` | `http://127.0.0.1:8080/health` | `http://127.0.0.1:8080/v1` | `nemochonk` | same as above | same as above |
+| Muse Glimmer 1.5 30B *(graduated v1.1)* | `scripts/start_mg_server.sh --no-vision` | `http://127.0.0.1:8090/health` | `http://127.0.0.1:8090/v1` | `muse-glimmer-1.5-30b` | `citrus_mg_server` · `logs/mg_server.log` · `.pid` | Optional `MG_API_KEY` Bearer; **required for non-loopback** |
 
 - **Health response:** Qwen4 returns JSON with `status: "ok"`, `ready: true`, `model`, `max_seq_len`, queue fields (`max_queue: 1`); Mistral 5 returns `{"status":"ok","model":"nemochonk"}`.
 - **Non-interactive automation:** always pass `--no-dashboard` or set `CITRUS_NO_DASHBOARD=1`. Launchers also skip the dashboard automatically when stdin/stdout are not TTYs; startup is non-blocking after `/health`.
@@ -310,7 +357,16 @@ python3 scripts/check_public_hygiene.py                     # all three checks P
 Final locked quality expectations (see [QUALITY.md](QUALITY.md)): Qwen4 Q3_K
 PPL `2.90975489` (`det_2x=True`), EXL3 PPL `2.91097674` (`det_2x=True`), M5 IQ3_S
 PPL `6.0463524317`, eval7 `2.8325186403`, IQ3_XXS PPL `6.0805354221`, NIAH
-`k8v4rot` `9/9`, and **0 ptxas spill bytes** for every CUDA kernel.
+`k8v4rot` `9/9`, and **0 ptxas spill bytes** for every CUDA kernel. Muse
+Glimmer 1.5 30B (Track 3, graduated v1.1 / M7 final build, M8 live-session
+pack `0.1.0-m8`): W8A8 G=64 default prefill PPL `6.986003` (`fp16`) /
+`6.992948` (`k8v4rot`) vs oracle `6.9891` (`--prefill-fp16` fallback
+`6.988018` / `6.993212`), teacher-forced `63/63` (`fp16` protocol),
+`det_2x=True`, NIAH `9/9`, 0 spills; DFlash-2 + suffix (M8 exact stochastic
+top-16 `p/q` + greedy bit-identical path), dynamic zero-idle vision, 256K
+context and incremental prefix reuse (single 118 MiB host-RAM prompt-end
+anchor, 0 MiB VRAM) are measured; Track 3 charts, the `llama.cpp b13735`
+baseline and M8 A/B/live tables are published in BENCHMARKS.md §8.
 
 ### 3.5 Agent safety rules
 
@@ -332,11 +388,14 @@ TUI with live throughput, hot-expert residency, request pipeline and telemetry.
 
 ![CitrusMaxima Pomelo Terminal Cockpit Dashboard v2 — Overview view](assets/dashboard_v2_overview.png)
 
-- **Auto-attach:** `scripts/start_citrus_server.sh` and
-  `scripts/start_m5_server.sh` attach the dashboard after `/health` succeeds,
-  **only when stdin and stdout are interactive TTYs**. On non-TTY sessions
-  (CI, Docker, pipes) the launchers return immediately with the server ready
-  and no dashboard.
+- **Auto-attach:** `scripts/start_citrus_server.sh`,
+  `scripts/start_m5_server.sh` and `scripts/start_mg_server.sh` attach the
+  dashboard after `/health` succeeds, **only when stdin and stdout are
+  interactive TTYs**. On non-TTY sessions (CI, Docker, pipes) the launchers
+  return immediately with the server ready and no dashboard.
+- **Auto-detect:** when no `--url`, `--host`, `--port` or `CITRUS_*` target is
+  given, the monitor probes localhost `/health` in order **8080 → 8088 → 8090**
+  (Mistral 5 → Qwen4 → Muse Glimmer 1.5) and falls back to `:8080`.
 - **Disable:** pass `--no-dashboard` or set `CITRUS_NO_DASHBOARD=1`.
 - **Detach:** press **`q`** (or `Ctrl+C`) to detach cleanly; **the server keeps
   running**. Re-attach at any time with the commands below.
@@ -349,6 +408,7 @@ TUI with live throughput, hot-expert residency, request pipeline and telemetry.
 # Local servers
 python3 tools/citrus_monitor.py --port 8088                       # Qwen4
 python3 tools/citrus_monitor.py --port 8080 --log logs/m5_server.log
+python3 tools/citrus_monitor.py --port 8090 --log logs/mg_server.log  # Muse Glimmer 1.5
 
 # Remote / LAN server (server exposed with --host 0.0.0.0; M5 with M5_API_KEY)
 python3 tools/citrus_monitor.py --host <server-lan-ip> --port 8088
@@ -383,6 +443,7 @@ All clients below talk to the OpenAI-compatible `/v1` surface. Defaults:
 |---|---|---|---|
 | Qwen4 | `http://127.0.0.1:8088/v1` | `qwen4-35b-a3b` (Q3_K, 262,144), `qwen4-35b-a3b-exl3` (EXL3, 131,072) | None (loopback default) |
 | Mistral 5 Nano | `http://127.0.0.1:8080/v1` | `nemochonk` (IQ3_S / IQ3_XXS, 204,800) | Optional Bearer if `M5_API_KEY`/`--api-key` is set; required for non-loopback binds |
+| Muse Glimmer 1.5 30B *(graduated v1.1)* | `http://127.0.0.1:8090/v1` | `muse-glimmer-1.5-30b` (IQ3_XXS, 65,536 default; measured to 256K) | Optional Bearer if `MG_API_KEY`/`--api-key` is set; required for non-loopback binds |
 
 For LAN clients, start the server with `--host 0.0.0.0` and replace
 `127.0.0.1` with the server's LAN address. For Mistral 5 Nano, non-loopback
@@ -392,7 +453,7 @@ built-in authentication, so expose it only on trusted networks (see
 
 ### 5.1 OpenCode (recommended)
 
-Register both servers in `opencode.json` (project file or
+Register the servers in `opencode.json` (project file or
 `~/.config/opencode/opencode.json`). The provider uses
 `@ai-sdk/openai-compatible`.
 
@@ -469,16 +530,24 @@ or `"model": "nemochonk/nemochonk"`.
 Notes and tips:
 
 - `attachment: true` plus `modalities.input: ["text", "image"]` enables image
-  attachments (all four checkpoints support vision).
+  attachments (all four checkpoints support vision; Muse Glimmer 1.5 uses
+  dynamic host-mmap vision with 0 MiB idle VRAM and a RAM embedding cache).
 - Recommended `limit.output` is **16384**. Reasoning tokens count toward the
   output budget; higher `reasoning_effort` variants need more output headroom.
 - **Reasoning effort variants:**
   - Qwen4 accepts `off`, `low`, `high`, `xhigh`.
   - Mistral 5 Nano accepts `low`, `high`, `max` only (`minimal`/`medium`/`xhigh` return HTTP 400).
-- Keep `limit.context` within the served context (262144 / 131072 / 204800) and
-  set `limit.input` below it so output tokens fit.
+  - Muse Glimmer 1.5 accepts `low`, `medium`, `high`, `xhigh` (default `xhigh`); reasoning is rendered/parsed in the GGUF template's `assistant to=self` block and streamed as `reasoning_content`.
+- Keep `limit.context` within the served context (262144 / 131072 / 204800;
+  Muse Glimmer 1.5 default 65536) and set `limit.input` below it so output
+  tokens fit.
+- **Muse Glimmer 1.5 provider:** `baseURL: "http://127.0.0.1:8090/v1"`,
+  model id `muse-glimmer-1.5-30b`, `limit.context` 65536 (raise `--max-ctx`
+  to 131072 or 262144 when needed), `limit.output` 4096–16384, reasoning
+  variants `low`/`medium`/`high`/`xhigh`.
 - `apiKey`: Qwen4 ignores the Authorization header (any placeholder works).
-  If the Mistral 5 server was started with `M5_API_KEY`, put that key here.
+  If the Mistral 5 server was started with `M5_API_KEY` (or Muse Glimmer with
+  `MG_API_KEY`), put that key here.
 - For long agent sessions on Mistral 5 Nano, OpenCode's background compaction
   can trigger repeated long prefills; setting `"compaction": { "background": false }`
   keeps a single in-flight request.
@@ -531,10 +600,10 @@ Open the provider settings and choose **OpenAI Compatible**:
 
 | Field | Value |
 |---|---|
-| Base URL | `http://127.0.0.1:8088/v1` (Qwen4) or `http://127.0.0.1:8080/v1` (Mistral 5) |
-| API Key | `not-needed` (Qwen4) or your `M5_API_KEY` if set (Mistral 5) |
-| Model ID | `qwen4-35b-a3b`, `qwen4-35b-a3b-exl3`, or `nemochonk` |
-| Context window | `262144` (Q3_K) / `131072` (EXL3) / `204800` (Mistral 5) |
+| Base URL | `http://127.0.0.1:8088/v1` (Qwen4), `http://127.0.0.1:8080/v1` (Mistral 5), or `http://127.0.0.1:8090/v1` (Muse Glimmer 1.5) |
+| API Key | `not-needed` (Qwen4) or your `M5_API_KEY` / `MG_API_KEY` if set |
+| Model ID | `qwen4-35b-a3b`, `qwen4-35b-a3b-exl3`, `nemochonk`, or `muse-glimmer-1.5-30b` |
+| Context window | `262144` (Q3_K) / `131072` (EXL3) / `204800` (Mistral 5) / `65536` default (Muse Glimmer 1.5) |
 | Max output tokens | `16384` |
 | Image support | Enable (Cline: "Supports Images"; Roo Code: model info → Image Support) |
 | Streaming | Keep enabled |
@@ -774,6 +843,8 @@ server; use a data URI, a server-side local path, `file://`, or raw base64.
 | `citrus_server binary not executable` | Run `./scripts/build.sh` first, or pass `--build-dir` / set `CITRUS_BUILD_DIR`. |
 | `required Q3_K model file missing` / `EXL3 model directory missing` | Run `./scripts/download_models.sh q3k` or `./scripts/download_models.sh exl3`. |
 | `M5 model file missing` | Run `./scripts/download_models.sh m5-iq3s` or `m5-iq3xxs` (plus `m5-extras`). |
+| `Muse Glimmer model file missing` | Run `./scripts/download_models.sh mg` (main GGUF + DFlash-2 drafter) and `./scripts/download_models.sh mg-vision` for the optional Q8_0 mmproj. |
+| Muse Glimmer DFlash-2 / vision not active | The DFlash-2 drafter must be present (auto-discovered or `--dflash-model`); `--no-dflash` disables drafting and `--no-vision` / a missing mmproj starts text-only (image requests return HTTP 400 `unsupported_content`). Prefill defaults to W8A8 G=64; use `--prefill-fp16` for the exact M2A blocked FP16 path. |
 | Q3_K shard 2 missing | Let the downloader create the symlink, or manually: `ln -sfn ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf models/gsq-rco-q3-k/Qwen4-35B-A3B-GSQ-RCO-Q3_K-00002-of-00002.gguf`. |
 | Port already in use | The Qwen4 launcher stops a previous CitrusMaxima server on that port; a non-Citrus process holding the port errors out. For M5, stop the existing server with `./scripts/stop_m5_server.sh` or choose another `--port` / `CITRUS_PORT` / `M5_PORT`. |
 | OOM / CUDA allocation failure at long context | Lower `--max-seq-len` (Qwen4) or `M5_MAX_CTX`, close other GPU processes. Keep Qwen4 Elastic KV enabled (default). |
@@ -782,7 +853,7 @@ server; use a data URI, a server-side local path, `file://`, or raw base64.
 | M5 200K context slow or host OOM | 128 GB host RAM is recommended at 200K. Reduce `M5_SESSION_SLOTS` (default 8) or `M5_SESSION_MAX_GB` (default 10). |
 | `401 invalid api key` on Mistral 5 `/v1/*` | Send `Authorization: Bearer <M5_API_KEY>`. `/health` and `/stats` stay unauthenticated. |
 | Mistral 5 launcher refuses `--host 0.0.0.0` | Set `M5_API_KEY=<secret>`; non-loopback binds require an API key by design. |
-| `reasoning_effort` rejected with HTTP 400 | Mistral 5 accepts `low\|high\|max`; Qwen4 accepts `off\|low\|high\|xhigh`. |
+| `reasoning_effort` rejected with HTTP 400 | Mistral 5 accepts `low\|high\|max`; Qwen4 accepts `off\|low\|high\|xhigh`; Muse Glimmer accepts `low\|medium\|high\|xhigh`. |
 | Dashboard did not attach | Non-TTY shell, `--no-dashboard`, or `CITRUS_NO_DASHBOARD=1`. Attach manually with `python3 tools/citrus_monitor.py --port <port>`. |
 | `dashboard unavailable` | `python3` (3.10+) is missing (or `tools/citrus_monitor.py` is unavailable). |
 | `'ss' not available; skipping port ownership scan` | Optional warning; install `iproute2` or rely on the PID files. |

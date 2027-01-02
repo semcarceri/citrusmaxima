@@ -2,10 +2,11 @@
 """CitrusMaxima v2–Asymmetric Instrument Cockpit.
 
 Zero-dependency Python 3 (stdlib only) terminal cockpit for CitrusMaxima
-servers (Mistral / NemoChonk :8080 and Qwen4 :8088). Polls `GET /stats`,
-enriches optional fields from local /proc & nvidia-smi when the target is on
-this host, tails an optional server log, and renders a full-screen 24-bit
-Truecolor TUI with a flicker-free double-buffered redraw.
+servers: Mistral / NemoChonk (:8080), Qwen4 (:8088) and Muse Glimmer 1.5
+(:8090). Polls `GET /stats`, enriches optional fields from local
+/proc & nvidia-smi when the target is on this host, tails an optional server
+log, and renders a full-screen 24-bit Truecolor TUI with a flicker-free
+double-buffered redraw.
 
 Layout: an asymmetric two-column editorial instrument panel — persistent left
 rail (pomelo emblem, hero speed + 3-row Braille curve, borderless residency
@@ -77,6 +78,9 @@ MIN_ROWS = 28
 EMBLEM_COLS = 14
 EMBLEM_ROWS = 6
 DEFAULT_URL = "http://127.0.0.1:8080"
+# Auto-detection order when no --url/--host/--port (and no env override) is
+# given: Mistral 5 (:8080), Qwen4 (:8088), Muse Glimmer 1.5 (:8090).
+AUTODETECT_PORTS = (8080, 8088, 8090)
 DEFAULT_DIM_COLS = 126
 DEFAULT_DIM_ROWS = 36
 GUTTER_WIDTH = 1
@@ -835,7 +839,7 @@ class LocalProbe:
 # ---------------------------------------------------------------------------
 def derive_state(raw: dict) -> str:
     st = str(raw.get("state") or "").strip().lower()
-    if st in ("decoding", "decode", "generating", "generate"):
+    if st in ("decoding", "decode", "generating", "generate", "thinking", "reasoning"):
         return "decoding"
     if st in ("prefilling", "prefill"):
         return "prefilling"
@@ -849,6 +853,17 @@ def derive_state(raw: dict) -> str:
     if run > 0.0:
         return "prefilling"
     return "idle"
+
+
+def engine_id(raw: dict) -> str:
+    return str((raw or {}).get("engine") or "").strip().lower()
+
+
+def drafter_label(raw: dict) -> str:
+    label = str(dig(raw, "drafter", "label", default="") or "—")
+    if label == "dflash2(configured)":
+        return "DFlash-2 (configured)"
+    return label
 
 
 def model_badge(raw: dict) -> str:
@@ -877,10 +892,18 @@ def model_badge(raw: dict) -> str:
             quant = label
             break
     ml = model.lower()
+    is_muse_glimmer = (
+        "muse-glimmer" in ml
+        or "muse glimmer" in ml
+        or "muse_glimmer" in ml
+        or eng == "mg"
+    )
     if "nemochonk" in ml:
         base = "NemoChonk 95B"
     elif "qwen4" in ml:
         base = "Qwen4 35B"
+    elif is_muse_glimmer:
+        base = "Muse Glimmer 30B"
     else:
         base = model
     if not quant:
@@ -888,6 +911,8 @@ def model_badge(raw: dict) -> str:
             quant = "IQ3_S"
         elif "qwen4" in ml:
             quant = "Q3_K"
+        elif is_muse_glimmer:
+            quant = "IQ3_XXS"
     if quant:
         return f"{base} · {quant}"
     return base
@@ -1577,7 +1602,7 @@ class Dashboard:
 
     def _drafter_line(self, width: int, bg=BG) -> Line:
         raw = self.stats or {}
-        drafter = str(dig(raw, "drafter", "label", default="") or "—")
+        drafter = drafter_label(raw)
         if not self.stats:
             drafter = "—"
         acc_pct = as_pct(dig(raw, "live", "spec_accept_rate", default=0.0)) if self.stats else 0.0
@@ -1776,7 +1801,10 @@ class Dashboard:
         etot = int(fnum(dig(raw, "experts", "total", default=0.0)))
         cache_gb = fmt_gb(dig(raw, "experts", "cache_bytes", default=0.0))
         ehit = as_pct(dig(raw, "experts", "hit_rate", default=0.0))
-        if self.stats is None or etot <= 0:
+        if self.stats is not None and engine_id(raw) == "mg":
+            exp_frac = 0.0
+            exp_cands = [Line(bg).add("dense · no MoE", SECOND, bg)]
+        elif self.stats is None or etot <= 0:
             exp_frac = 0.0
             exp_cands = [Line(bg).add("—", PRIMARY, bg)]
         else:
@@ -1816,7 +1844,9 @@ class Dashboard:
         sm = int(fnum(dig(raw, "prefix_cache", "snapshots_max", default=0.0)))
         lookups = hits + misses
         pre_frac = (hits / lookups) if lookups > 0 else 0.0
-        if self.stats is None:
+        if self.stats is not None and engine_id(raw) == "mg":
+            pre_cands = [Line(bg).add("—", PRIMARY, bg)]
+        elif self.stats is None:
             pre_cands = [Line(bg).add("—", PRIMARY, bg)]
         else:
             saved_c = fmt_compact(saved)
@@ -2455,7 +2485,7 @@ class Dashboard:
         model_txt = _sanitize(str(raw.get("model") or "—")) if self.stats else "—"
         served_txt = _sanitize(str(raw.get("served_model") or "—")) if self.stats else "—"
         eng_txt = _sanitize(str(raw.get("engine") or "—")) if self.stats else "—"
-        drafter_txt = _sanitize(str(dig(raw, "drafter", "label", default="—") or "—")) if self.stats else "—"
+        drafter_txt = _sanitize(drafter_label(raw)) if self.stats else "—"
         acc_pct = as_pct(dig(raw, "live", "spec_accept_rate", default=0.0)) if self.stats else 0.0
         acc_txt = f"{acc_pct:.1f}%" if (self.stats and acc_pct > 0) else "—"
         block0.append((self._kv_row(width, "Model", Line(bg).add(model_txt, PRIMARY, bg), bg), 0))
@@ -3397,6 +3427,28 @@ def run_interactive(dash: Dashboard, quiet_detach_note: bool = False) -> int:
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+def probe_health(url: str, timeout: float = 0.4) -> bool:
+    try:
+        req = urllib.request.Request(
+            url.rstrip("/") + "/health",
+            headers={"Accept": "application/json", "User-Agent": "citrus-monitor/2.0"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 0)
+            return 200 <= int(status) < 300
+    except Exception:  # noqa: BLE001 - any transport error means "not this server"
+        return False
+
+
+def autodetect_local_url() -> str:
+    """Probe localhost ports in order 8080 -> 8088 -> 8090; fall back to 8080."""
+    for port in AUTODETECT_PORTS:
+        base = f"http://127.0.0.1:{port}"
+        if probe_health(base):
+            return base
+    return DEFAULT_URL
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="citrus_monitor.py",
@@ -3404,12 +3456,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--url", default=None, help="Server base URL (e.g. http://127.0.0.1:8080)")
     p.add_argument("--host", default=None, help="Server host (with --port, builds http://HOST:PORT)")
-    p.add_argument("--port", type=int, default=None, help="Server port (default 8080)")
+    p.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Server port (default 8080; when no target/env is set, auto-probes 8080 -> 8088 -> 8090)",
+    )
     p.add_argument("--log", default=os.environ.get("CITRUS_LOG", ""), help="Server log file path to tail")
     p.add_argument("--interval", type=float, default=0.5, help="Polling interval seconds (default 0.5)")
     p.add_argument("--view", type=int, choices=[1, 2, 3, 4, 5], default=1, help="Initial view (1-5)")
     p.add_argument("--snapshot-ansi", dest="snapshot_ansi", default=None,
                    help="Write one ANSI frame to PATH (or '-' for stdout) and exit")
+    p.add_argument("--once", action="store_true",
+                   help="One-shot ANSI snapshot to stdout and exit (same as --snapshot-ansi -)")
     p.add_argument("--cols", type=int, default=None, help="Snapshot width override")
     p.add_argument("--rows", type=int, default=None, help="Snapshot height override")
     return p
@@ -3433,13 +3492,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     if args.interval <= 0:
         parser.error("--interval must be > 0")
-    url = resolve_url(args)
+    explicit_target = bool(
+        args.url
+        or args.host
+        or args.port is not None
+        or os.environ.get("CITRUS_URL")
+        or os.environ.get("CITRUS_HOST")
+        or os.environ.get("CITRUS_PORT")
+    )
+    url = resolve_url(args) if explicit_target else autodetect_local_url()
     dash = Dashboard(
         url=url,
         log_path=args.log or "",
         view=args.view,
         interval=args.interval,
     )
+    if args.once and args.snapshot_ansi is None:
+        args.snapshot_ansi = "-"
 
     if args.snapshot_ansi is not None:
         if args.cols is not None or args.rows is not None:

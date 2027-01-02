@@ -2,7 +2,7 @@
 
 This page defines how CitrusMaxima v1.0 benchmarks were measured, labeled and compared. Every published table in [BENCHMARKS.md](BENCHMARKS.md) and every published number in the top-level [README.md](../README.md) comes from the **final locked Wave 6B + Wave 7A + Wave 7B run** under a single paired thermal-locked profile. **Projected or estimated values are never mixed with measured values, and capped and uncapped profiles are never mixed in the same table.**
 
-Related references: [BENCHMARKS.md](BENCHMARKS.md) (result tables), [QUALITY.md](QUALITY.md) (quality gates), [MODELS.md](MODELS.md) (checkpoints/downloads), [SETUP.md](SETUP.md) (setup), [RELEASE_NOTES_v1.0.md](../RELEASE_NOTES_v1.0.md) (release summary) and `docs/assets/charts/` (four context-scaling charts).
+Related references: [BENCHMARKS.md](BENCHMARKS.md) (result tables), [QUALITY.md](QUALITY.md) (quality gates), [MODELS.md](MODELS.md) (checkpoints/downloads), [SETUP.md](SETUP.md) (setup), [RELEASE_NOTES_v1.0.md](../RELEASE_NOTES_v1.0.md) (release summary) and `docs/assets/charts/` (six context-scaling charts: Track 1/2 v1.0 + Track 3 Muse Glimmer 1.5 M7 graduation).
 
 ## 1. Reference hardware and software
 
@@ -16,11 +16,11 @@ Related references: [BENCHMARKS.md](BENCHMARKS.md) (result tables), [QUALITY.md]
 | Concurrency | Batch 1; single sequence; queue `max_queue: 1` |
 | Telemetry | Continuous 0.5 s CPU/GPU/NVML sampling during every run |
 | Thermal discipline | 12 s cooldown between engines, 2 s between sessions; hard abort at CPU ≥ 91 °C for ≥ 2 s (never fired in the final recorded runs) |
-| Result timestamp | `generated_utc 2026-12-31T22:36:22Z` |
+| Result timestamp | Track 1/2 `generated_utc 2026-12-31T22:36:22Z`; Track 3 M7 graduation `generated_utc 2027-01-02` (measurements 2027-01-01/02) |
 
 ## 2. Measurement profile (single profile for the final release)
 
-All tables and all four charts in `docs/assets/charts/` use one **paired thermal-locked profile**:
+All tables and all six charts in `docs/assets/charts/` (Track 1, Track 2 and Track 3 M7) use one **paired thermal-locked profile**:
 
 > **Paired thermal-locked profile: GPU 1,335 MHz / 115 W, CPU 64% (RAPL 45/65 W) · RTX A5000 Laptop 16 GB `sm_86`**
 
@@ -50,6 +50,7 @@ Each result table carries exactly one profile label. If future releases add anot
 - **Greedy timing:** `temperature=0`, `top_p=1`, streaming chat completions, single sequence, batch 1.
 - **Cache discipline:** every task has a unique prompt; `cached_tokens=0` / `cache_zero_ok=true` is verified on every recorded cell; no prefix-anchor or session-cache reuse is counted in a timed measurement. `essay512` runs in a fresh server session so it cannot reuse `essay128`; llama.cpp uses `cache_prompt=false`; QEngine uses `--no-prefix-share`.
 - **Disjoint prompts:** prompts are unique per task/engine/session and never shared across engines; the benchmark manifest records the SHA-256 of every rendered prompt and token stream.
+- **Track 3 (Muse Glimmer 1.5 30B `IQ3_XXS`, M7):** CitrusMaxima and the `llama.cpp b13735` baseline consume the **exact same raw token-id sequences** (WikiText-2 slices 4,096 / 16,384 / 32,768 / 65,536 / 131,072 / 262,144 for CitrusMaxima; 4K–128K for llama.cpp; plus the 4K prose 3,950 / code 5,062 prompts). CitrusMaxima uses `--tokens-file`; llama.cpp uses `/completion` with the token-id array, a **fresh `llama-server` per cell** (`-np 1`, `--no-warmup`, `cache_prompt=false`, `temperature=0`, `seed=0`, `ignore_eos=true`, `n_predict=128`, `prompt_n` = expected, `predicted_n` = 128, `cache_n=0` verified on all 35 cells). CitrusMaxima prefill = `prompt_n / prefill_s`; CitrusMaxima decode = `emitted / decode_s` (gen 256); llama.cpp uses its server timing fields (`prompt_per_second`, and `predicted_per_second = (predicted_n−1)/predicted_ms`). Every cell records 0.5 s nvidia-smi peak VRAM and telemetry; exact commands, KV modes and peak VRAM are in BENCHMARKS.md §8.11.
 - **Track 1 context prompts:** Qwen4 chat-template-rendered, disjoint WikiText-2 slices (`reasoning_effort=off`) at **4,096 / 16,384 / 32,768 / 65,536 / 130,560 / 261,760** prompt tokens; 128 generated tokens are produced in the same request. The 256K task is only defined for engines that can admit 262,144 context under their own configuration; engines without a 256K cell are marked `—`.
 - **Track 2 context prompts:** canonical Mistral 5 prompt set at nominal **1K / 4K / 8K / 16K / 32K / 64K / 128K / 200K**. The canonical 128K prompt is 122,000 Tekken tokens so it fits every 131,072-context engine under each engine's own tokenizer/template; the 200K prompt is a disjoint 200,000-raw-token slice. Actual prefilled prompt counts are recorded per engine (CitrusMaxima/llama.cpp render 4,111 at the 4K task while Seppia/NInfer/Basalt/QEngine render 4,261; at 128K the counts are 122,014 vs 128,133).
 - **Short/medium workloads:** canonical `essay.txt` (`essay128` = 128 generated, `essay512` = 512 generated) and `code.txt` (`code512` = 512 generated), sent as one user message with `temperature=0`, `top_p=1`, `ignore_eos=true`.
@@ -104,6 +105,8 @@ Public baselines are unmodified stock upstream releases (or source builds of the
 | QEngine | 2.7.3 (git `f5d940ad8a86535e42a49d8abb2c9e17c1a83ccd`), CUDA 13.1 build | 1 & 2 | Track 1 A-KF plain/MTP/DFlash2; Track 2 official Mistral MXFP4 rev `8b1fcd46` |
 | Basalt-Ampere | v0.12.0 (git `e3d51bc9c5e3d0c938d11771b758807db5c4d583`, `sm_86` source build, CUDA 13.1; binary sha256 `75253db8c226cf3f…`) | 1 & 2 | `.basalt` packs converted from identical GSQ-RCO Q3_K / IQ3_S GGUFs |
 | Public NInfer-all | `2026-12-22.4+212fa94` (`ninfer-linux-x64-cuda13.4-sm75-80-86-89-120a`) | 2 | MXFP4 layout; MTP-2 + lookup-8, host experts, FP8 KV |
+| CitrusMaxima Muse Glimmer 1.5 (Track 3) | v1.1 / M7 final build, M8 live-session pack (`citrus_mg_server` `0.1.0-m8`; clean rebuild 7 MG targets, 1,542 ptxas records, 0 spills) | 3 | GSQ-RCO `IQ3_XXS` (3.00 bpw); W8A8 G=64 exact prefill; `k8v4rot` KV; DFlash-2 (M8 exact stochastic top-16 p/q + greedy) + persistent suffix; host-RAM incremental prefix anchor; confidence-gated adaptive verify-T |
+| Stock llama.cpp (Track 3) | 1.2.0-dev build `13735` (commit `fd36a77cf`), stock Linux CUDA 12.8 x64 | 3 | Identical GSQ-RCO `IQ3_XXS` GGUF; plain fp16 / q8_0 / q4_0 KV; DFlash-2 draft (`-md dflash-…-Q4_K.gguf --spec-type draft-dflash2 --spec-draft-n-max 15`); 4K–128K fits 16 GB |
 
 **Required provenance before publishing any table:**
 
@@ -127,8 +130,11 @@ Final quality results are recorded in [QUALITY.md](QUALITY.md) and summarized he
 | M5 IQ3_S eval7 PPL | **2.8325186403** | exact | PASS |
 | M5 IQ3_XXS WikiText-2 PPL (32×2048) | **6.0805354221** | ≤ 6.0806 | PASS |
 | M5 NIAH `k8v4rot` (4K/64K/128K × d10/50/90) | **9/9 PASS** | 9/9 | PASS |
-| Zero-spill CUDA kernels (all final builds) | **0 bytes spill stores/loads** | 0 B | PASS |
+| Muse Glimmer 1.5 Track 3 WikiText-2 PPL `fp16` / `k8v4rot` | **6.986003** / **6.992948** (oracle 6.9891) | ≤ 7.0091 | PASS |
+| Muse Glimmer 1.5 Track 3 teacher-forced (prose128) | **63/63** (`fp16` protocol; `k8v4rot` 62/63 at one uncertain row) | 63/63 | PASS (documented) |
+| Muse Glimmer 1.5 Track 3 `det_2x` / NIAH `k8v4rot` | **True** / **9/9 PASS** | True / 9/9 | PASS |
+| Zero-spill CUDA kernels (all final builds) | **0 bytes spill stores/loads** (Track 3 M7/M8: 1,542 records, 7 targets) | 0 B | PASS |
 
 ## 8. Reproducing a table
 
-Run the benchmark scripts/client against the same hardware and paired thermal-locked profile, verify the prompt manifest and `cached=0` checks, then render charts with the repository chart generator so subtitles are computed from the results JSON rather than hand-edited. For deterministic quality gates (PPL, NIAH, determinism, vision parity, anchor/snapshot parity), follow [QUALITY.md](QUALITY.md) and [BUILDING.md](BUILDING.md). Values that were not measured are written `—` (or `fail` for a recorded engine failure), never estimated.
+Run the benchmark scripts/client against the same hardware and paired thermal-locked profile, verify the prompt manifest and `cached=0` checks, then render charts with the repository chart generator so subtitles are computed from the results JSON rather than hand-edited (`experiments/launch_bench_.../scripts/make_charts.py` for Track 1/2; `scripts/make_track3_charts.py --results <track3_results.json>` for Track 3). For deterministic quality gates (PPL, NIAH, determinism, vision parity, anchor/snapshot parity), follow [QUALITY.md](QUALITY.md) and [BUILDING.md](BUILDING.md). Values that were not measured are written `—` (or `fail` for a recorded engine failure), never estimated. Track 3 baseline commands, KV modes and peak VRAM: BENCHMARKS.md §8.11; M7 UX E2E: BENCHMARKS.md §8.10; M8 live-session A/B, prefix-reuse and 5-turn live tables: BENCHMARKS.md §8.12 (cold-forced unique prefixes for Rank 2 A/B; warm/partial tables use the prefix cache deliberately and report `cached_tokens`/`prefill_mode`).

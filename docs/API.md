@@ -1,39 +1,41 @@
 # HTTP API Reference
 
-CitrusMaxima ships two dependency-free OpenAI-compatible HTTP servers:
+CitrusMaxima ships three dependency-free OpenAI-compatible HTTP servers:
 
-| | Qwen4 server | Mistral 5 Nano server |
-|---|---|---|
-| Binary | `build/citrus_server` | `build/citrus_m5_server` |
-| Launcher | `scripts/start_citrus_server.sh [q3k\|exl3]` | `scripts/start_m5_server.sh` |
-| Default endpoint | `http://127.0.0.1:8088` | `http://127.0.0.1:8080` |
-| Served model id(s) | `qwen4-35b-a3b` (Q3_K, 262,144 ctx), `qwen4-35b-a3b-exl3` (EXL3, 131,072 ctx) | `nemochonk` (IQ3_S / IQ3_XXS, 204,800 ctx) |
-| Default KV mode | `k6v4rot` | `k8v4rot` |
-| Default bind / auth | `127.0.0.1`, no built-in auth | `127.0.0.1`, optional Bearer `M5_API_KEY` (required for non-loopback) |
-| `/stats` `engine` value | `"qwen4"` | `"m5"` |
+| | Qwen4 server | Mistral 5 Nano server | Muse Glimmer 1.5 |
+|---|---|---|---|
+| Binary | `build/citrus_server` | `build/citrus_m5_server` | `build/citrus_mg_server` |
+| Launcher | `scripts/start_citrus_server.sh [q3k\|exl3]` | `scripts/start_m5_server.sh` | `scripts/start_mg_server.sh` |
+| Default endpoint | `http://127.0.0.1:8088` | `http://127.0.0.1:8080` | `http://127.0.0.1:8090` |
+| Served model id(s) | `qwen4-35b-a3b` (Q3_K, 262,144 ctx), `qwen4-35b-a3b-exl3` (EXL3, 131,072 ctx) | `nemochonk` (IQ3_S / IQ3_XXS, 204,800 ctx) | `muse-glimmer-1.5-30b` (IQ3_XXS, 65,536 default ctx; measured to 256K) |
+| Default KV mode | `k6v4rot` | `k8v4rot` | `k8v4rot` |
+| Default bind / auth | `127.0.0.1`, no built-in auth | `127.0.0.1`, optional Bearer `M5_API_KEY` (required for non-loopback) | `127.0.0.1`, optional Bearer `MG_API_KEY` (required for non-loopback) |
+| `/stats` `engine` value | `"qwen4"` | `"m5"` | `"mg"` |
 
-Both servers implement the same OpenAI-compatible surface for chat,
+All three servers implement the same OpenAI-compatible surface for chat,
 completions, streaming, tool calling, reasoning output, vision input and
-telemetry. The final locked v1.0 defaults are wired by the launchers in
-[SERVER.md](SERVER.md); the surface has no Anthropic `/v1/messages` endpoint.
+telemetry. Muse Glimmer 1.5 vision is **dynamic zero-idle-VRAM** (host-mmap
+Q8_0 mmproj, transient workspace freed per image, RAM embedding cache). The
+final locked v1.0 defaults are wired by the launchers in [SERVER.md](SERVER.md);
+the surface has no Anthropic `/v1/messages` endpoint.
 
 ---
 
 ## 1. Endpoints
 
-| Method | Path | Qwen4 | Mistral 5 | Notes |
-|---|---|---|---|---|
-| `GET` | `/health` | yes | yes | Readiness + model info |
-| `GET` | `/v1/models` | yes | yes | OpenAI model list |
-| `POST` | `/v1/chat/completions` | yes | yes | JSON or SSE streaming |
-| `POST` | `/v1/completions` | yes | yes | Raw prompt / token ids |
-| `GET` | `/stats`, `/v1/stats` | yes | yes | Telemetry JSON (dashboard source) |
-| `GET` | `/metrics` | yes | no (404) | Prometheus text (Qwen4 only) |
-| `OPTIONS` | any path | yes | yes | CORS preflight (`204 No Content`, no auth required) |
+| Method | Path | Qwen4 | Mistral 5 | Muse Glimmer 1.5 | Notes |
+|---|---|---|---|---|---|
+| `GET` | `/health` | yes | yes | yes | Readiness + model info |
+| `GET` | `/v1/models` | yes | yes | yes | OpenAI model list |
+| `POST` | `/v1/chat/completions` | yes | yes | yes | JSON or SSE streaming |
+| `POST` | `/v1/completions` | yes | yes | yes | Raw prompt / token ids |
+| `GET` | `/stats`, `/v1/stats` | yes | yes | yes | Telemetry JSON (dashboard source) |
+| `GET` | `/metrics` | yes | no (404) | yes (subset) | Prometheus text (Qwen4 full set; Muse Glimmer request/token/stop/queue counters + spec/kv gauges) |
+| `OPTIONS` | any path | yes | yes | yes | CORS preflight (`204 No Content`, no auth required) |
 
 ### Authentication & network exposure
 
-- **Default bind is loopback `127.0.0.1`** for both servers.
+- **Default bind is loopback `127.0.0.1`** for all three servers.
 - **Qwen4** has no built-in authentication. `--host 0.0.0.0` exposes an
   unauthenticated OpenAI-compatible endpoint — only use it on a trusted
   network (or put an authenticating reverse proxy in front).
@@ -46,12 +48,17 @@ telemetry. The final locked v1.0 defaults are wired by the launchers in
   - The launcher refuses a non-loopback `--host` unless `M5_API_KEY` is set.
     Starting `citrus_m5_server` directly on a non-loopback address without
     `--api-key` prints a warning.
+- **Muse Glimmer 1.5** uses the same pattern with `MG_API_KEY` /
+  `--api-key` on `citrus_mg_server`; `/health`, `/stats`, `/v1/stats`,
+  `/metrics` and `/v1/models` remain unauthenticated. The launcher refuses a
+  non-loopback `--host` without `MG_API_KEY`.
 - LAN example (Mistral 5): `M5_API_KEY=<secret> ./scripts/start_m5_server.sh --host 0.0.0.0`
-  then clients send `Authorization: Bearer <secret>`.
+  then clients send `Authorization: Bearer <secret>` (Muse Glimmer:
+  `MG_API_KEY=<secret> ./scripts/start_mg_server.sh --host 0.0.0.0`).
 
 ### CORS
 
-Both servers natively support browser cross-origin requests and preflight:
+All servers natively support browser cross-origin requests and preflight:
 
 - Every HTTP response (JSON, SSE streams, errors) includes:
   - `Access-Control-Allow-Origin: *`
@@ -98,19 +105,45 @@ an `error` string may be included while not ready). Always HTTP 200.
 { "status": "ok", "model": "nemochonk" }
 ```
 
+### Muse Glimmer 1.5 (`citrus_mg_server`)
+
+```json
+{
+  "status": "ok",
+  "engine": "mg",
+  "model": "muse-glimmer-1.5-30b",
+  "max_ctx": 65536,
+  "kv_mode": "k8v4rot",
+  "dflash_configured": true,
+  "dflash_loaded": true,
+  "suffix_enabled": true,
+  "spec_active": true,
+  "adaptive_t": true,
+  "drafter": "dflash2+suffix",
+  "prefill": "w8a8-g64-exact",
+  "vision": true,
+  "vision_mode": "dynamic",
+  "vision_cache": { "hits": 1, "misses": 1, "evictions": 0, "entries": 1, "bytes": 27262976 },
+  "version": "0.1.0-m8"
+}
+```
+
 ---
 
 ## 3. `GET /v1/models`
 
-OpenAI list format. Both return `object: "list"` and a single model entry with
-`owned_by: "citrusmaxima"`.
+OpenAI list format. All servers return `object: "list"` and a single model
+entry with `owned_by: "citrusmaxima"`.
 
 - Qwen4 entry: `id` (`qwen4-35b-a3b` or `qwen4-35b-a3b-exl3`), `object`,
   `created`, `owned_by`, `max_model_len`.
 - Mistral 5 entry: `id` (`nemochonk`), `object`, `created`, `owned_by`,
   `context_length`, `max_model_len` (both equal `--max-ctx`, default 204800).
+- Muse Glimmer 1.5 entry: `id` (`muse-glimmer-1.5-30b`), `object`, `created`,
+  `owned_by` (no `context_length` field).
 
-On Mistral 5 this endpoint requires the Bearer key when `--api-key` is set.
+On Mistral 5 this endpoint requires the Bearer key when `--api-key` is set;
+on Muse Glimmer it remains unauthenticated.
 
 ---
 
@@ -123,25 +156,25 @@ OpenAI Chat Completions-compatible. Streaming use
 
 | Field | Type | Notes |
 |---|---|---|
-| `model` | string | Optional; defaults to the served model id. Echoed in the response. |
+| `model` | string | Optional; defaults to the served model id (`qwen4-35b-a3b`, `qwen4-35b-a3b-exl3`, `nemochonk`, `muse-glimmer-1.5-30b`). Echoed in the response. |
 | `messages` | array | Required, non-empty. Roles: `system` (`developer` is mapped to `system`), `user`, `assistant`, `tool`. `content` is a string or an array of content parts (`text`, `image_url`, `image`). Assistant messages may include `reasoning_content` and `tool_calls`; tool messages use `tool_call_id`. |
 | `tools` | array | OpenAI function tools (`{"type":"function","function":{...}}`). |
-| `tool_choice` | string/object | `"auto"`, `"none"`, `"required"`, or `{"type":"function","function":{"name":"..."}}` (Qwen4); Mistral 5 supports `auto`, `none`, `required` (other string/object values behave like `auto`). |
-| `reasoning_effort` | string | Qwen4: `off\|low\|high\|xhigh` (default from server `--reasoning-effort`, default `high`). Mistral 5: `low\|high\|max` (default `high`; other values are HTTP 400). Mistral 5 also accepts `reasoningEffort`, `reasoning` (string or `{effort}`), and `chat_template_kwargs.reasoning_effort`. |
-| `temperature` | number | Qwen4 default `0.6`; Mistral 5 default `0.0` (greedy). `0` forces exact greedy decoding on both. |
-| `top_p` | number | Qwen4 default `0.95`; Mistral 5 default `1.0`. |
-| `top_k` | integer | Qwen4 default `20` (`0` disables); Mistral 5 default `0` (disabled). |
+| `tool_choice` | string/object | `"auto"`, `"none"`, `"required"`, or `{"type":"function","function":{"name":"..."}}` (Qwen4); Mistral 5 supports `auto`, `none`, `required` (other string/object values behave like `auto`); Muse Glimmer 1.5 does not interpret `tool_choice` (tool definitions are rendered into the template). |
+| `reasoning_effort` | string | Qwen4: `off\|low\|high\|xhigh` (default from server `--reasoning-effort`, default `high`). Mistral 5: `low\|high\|max` (default `high`; other values are HTTP 400). Muse Glimmer 1.5: `low\|medium\|high\|xhigh` (default `xhigh`; other values are HTTP 400; also accepts `reasoningEffort` and `reasoning.effort`; no `chat_template_kwargs`). Mistral 5 also accepts `chat_template_kwargs.reasoning_effort`. |
+| `temperature` | number | Qwen4 default `0.6`; Mistral 5 default `0.0` (greedy); Muse Glimmer 1.5 default `1.0`. `0` forces exact greedy decoding on all three. |
+| `top_p` | number | Qwen4 default `0.95`; Mistral 5 default `1.0`; Muse Glimmer 1.5 default `0.95`. |
+| `top_k` | integer | Qwen4 default `20` (`0` disables); Mistral 5 default `0` (disabled); Muse Glimmer 1.5 default `64`. |
 | `presence_penalty` | number | Default `0.0`. |
 | `frequency_penalty` | number | Default `0.0`. |
 | `repetition_penalty` | number | Default `1.0`. |
 | `seed` | integer | Fixed seed for reproducible sampling (`<0` / omitted: clock + counter). |
 | `stop` | string/array | Stop string or list of stop strings; stopped streams finish with `"stop"`. |
-| `max_tokens` | integer | Qwen4 default `512` (must be `>= 1`, capped to fit context). Mistral 5 binary default `8192`; the launcher passes `16384` (`M5_DEFAULT_MAX_TOKENS`). |
+| `max_tokens` | integer | Qwen4 default `512` (must be `>= 1`, capped to fit context). Mistral 5 binary default `8192`; the launcher passes `16384` (`M5_DEFAULT_MAX_TOKENS`). Muse Glimmer 1.5 default `4096` (`MG_DEFAULT_MAX_TOKENS`; capped below `--max-ctx`). |
 | `max_completion_tokens` | integer | Takes precedence over `max_tokens` when present. |
 | `stream` | boolean | `true` → SSE stream. |
-| `stream_options` | object | `{"include_usage": true}`. Qwen4 emits the final streaming usage chunk only when `stream_options.include_usage` is `true` (default `false`); clients that account token usage from streams must send it. Mistral 5 always emits a final usage chunk. |
-| `response_format` | object | Mistral 5 only: `{"type":"json_schema","json_schema":{"schema":{...}}}` (or the schema directly) is rendered into the chat template. Qwen4 currently ignores this field (structured output is not enforced; prose may be returned). |
-| `parallel_tool_calls` | boolean | Accepted but ignored by both servers; tool-call output follows the model's own formatting rather than forcing parallel calls. |
+| `stream_options` | object | `{"include_usage": true}`. Qwen4 and Muse Glimmer 1.5 emit the final streaming usage chunk only when `stream_options.include_usage` is `true` (default `false`); clients that account token usage from streams must send it. Mistral 5 always emits a final usage chunk. |
+| `response_format` | object | Mistral 5 and Muse Glimmer 1.5: `{"type":"json_schema","json_schema":{"schema":{...}}}` (or the schema directly) is rendered into the chat template. Qwen4 currently ignores this field (structured output is not enforced; prose may be returned). |
+| `parallel_tool_calls` | boolean | Accepted but ignored by all servers; tool-call output follows the model's own formatting rather than forcing parallel calls. |
 
 Defaults can be changed at server start with `--default-temperature`,
 `--default-top-p`, `--default-top-k`, `--default-max-tokens`,
@@ -150,14 +183,18 @@ Defaults can be changed at server start with `--default-temperature`,
 
 ### Reasoning output
 
-Both servers return model reasoning separately from visible content:
+All three servers return model reasoning separately from visible content:
 
 - Non-streaming: `choices[0].message.reasoning_content` (omitted/empty when
   no reasoning).
 - Streaming: `choices[0].delta.reasoning_content` deltas before/alongside
   `delta.content`.
 - `usage.completion_tokens_details.reasoning_tokens` reports the reasoning
-  token count.
+  token count (Muse Glimmer 1.5 currently reports a space-count proxy).
+- **Muse Glimmer 1.5** renders reasoning as the GGUF template's
+  `assistant to=self` block and parses it back out; `reasoning_effort`
+  selects the reasoning-strength instruction (`low=8, medium=32, high=256,
+  xhigh=512`).
 
 ### Tool calling
 
@@ -174,7 +211,11 @@ Both servers return model reasoning separately from visible content:
   yield an empty HTTP 200: the server falls back to readable content with
   `finish_reason: "stop"`. `tool_choice: "required"` with no valid tool call
   returns an error.
-- **Both servers:** `parallel_tool_calls` is accepted but ignored; there is no
+- **Muse Glimmer 1.5:** renders tool definitions via the GGUF chat
+  template and parses `<atem:function_calls>` XML into OpenAI `tool_calls`
+  (`finish_reason: "tool_calls"`); reasoning uses `assistant to=self`,
+  visible text uses `assistant`/recipient blocks.
+- **All servers:** `parallel_tool_calls` is accepted but ignored; there is no
   forced parallel-call mode.
 
 ### Vision input
@@ -204,16 +245,28 @@ Model requirements:
 - Qwen4 EXL3: native `model.visual.*` weights loaded from the EXL3 directory.
 - Mistral 5: Pixtral `--mmproj` Q8_0 (preferred) or BF16 mmproj. Without it,
   image requests return HTTP 400 with error type `unsupported_content`.
+- Muse Glimmer 1.5: Q8_0 `mmproj` via `--mmproj` (or `--no-vision`,
+  text-only). Dynamic host-mmap encoder: **0 MiB idle VRAM**, one bounded
+  transient workspace (82.23 MiB peak at 896×896 / 1,024 merged tokens; 27.92
+  MiB at 448×336) freed before returning; image requests without `--mmproj`
+  return HTTP 400 `unsupported_content`. `<|patch|>` placeholders expand into
+  `n_merged` consecutive `200092` tokens and the encoded rows replace the
+  normalized text embeddings in both plain and speculative prefill.
 
-Behavior shared by both engines:
+Behavior shared by the vision-capable servers:
 
-- Vision weights are loaded lazily; temporary CUDA working memory is released
-  after encoding (no permanent VRAM growth).
+- Vision weights are loaded lazily / host-side; temporary CUDA working memory
+  is released after encoding (no permanent VRAM growth).
 - A bounded RAM-only content-hash vision embedding cache (16 entries / 256 MiB)
-  reuses encoded images across requests; identical image bytes hit the cache.
-- Multimodal requests participate in prefix anchors/snapshots: Qwen4 uses the
-  same anchor machinery as text; Mistral 5 replaces image spans with
-  content-hash synthetic token ids so different images never collide.
+  reuses encoded images across requests; identical image bytes hit the cache
+  with bit-identical embeddings (`vision_cache` in `/stats`, `vision_cache_hit`
+  in `timings`/`last_request`).
+- Multimodal requests participate in prefix anchors/snapshots where the engine
+  has them: Qwen4 uses the same anchor machinery as text; Mistral 5 replaces
+  image spans with content-hash synthetic token ids so different images never
+  collide; Muse Glimmer 1.5 invalidates its single-slot text KV anchor on
+  multimodal requests and re-prefills them cold against the RAM embedding
+  cache (multimodal turns never reuse a text/vision KV prefix).
 
 ### Non-streaming response
 
@@ -273,22 +326,23 @@ data: [DONE]
 - Tool-call deltas use `delta.tool_calls` entries with `index`, `id`,
   `type: "function"`, and `function.name` / `function.arguments`.
 - The final choice chunk carries `finish_reason` and `timings`.
-- A usage chunk with empty `choices` follows: **Qwen4 emits it only when the
-  request includes `stream_options: {"include_usage": true}`** (default is
-  `false`; add it if you need streaming usage accounting); **Mistral 5 always
-  emits it**.
+- A usage chunk with empty `choices` follows: **Qwen4 and Muse Glimmer 1.5
+  emit it only when the request includes `stream_options: {"include_usage":
+  true}`** (default is `false`; add it if you need streaming usage
+  accounting); **Mistral 5 always emits it**.
 - The stream ends with `data: [DONE]`.
 - On a generation error after the stream started, an SSE `data: {...error...}`
   event is sent followed by `data: [DONE]`.
 
 ### Client-disconnect cancellation
 
-Both servers poll the client socket during queued wait, prefill and decode. If
+All servers poll the client socket during queued wait, prefill and decode. If
 the client disconnects, generation stops promptly and the partial result is
 not published as a reusable prefix anchor (Mistral 5 explicitly discards
 cancelled partial caches and reports `finish_reason: "cancelled"`; Qwen4
-records `status: "cancelled"`). `counters.cancelled_total` is incremented in
-`/stats`.
+records `status: "cancelled"`; Muse Glimmer 1.5 reports
+`finish_reason: "cancelled"` and increments `cancellations_total`).
+`counters.cancelled_total` is incremented in Qwen4/Mistral 5 `/stats`.
 
 ### `timings` object
 
@@ -320,6 +374,11 @@ records `status: "cancelled"`). `counters.cancelled_total` is incremented in
 | `draft_ms`, `verify_ms`, `plain_ms` | Speculative decode phase times |
 | `images`, `image_rows`, `image_tokens`, `vision_decode_ms`, `vision_encode_ms`, `vision_preprocess_ms`, `vision_cuda_ms`, `vision_total_ms`, `vision_peak_mib`, `vision_vram_delta_bytes`, `vision_cache_hits`, `vision_cache_misses`, `vision_cache_hit` | Present when the request included images |
 
+**Muse Glimmer 1.5 (`citrus_mg_server`):** non-streaming chat
+responses carry a compact `timings` object — `prefill_ms`, `decode_ms`,
+`decode_tok_s` (spec/vision timing fields live in `/stats` `last_request`).
+Non-streaming `/v1/completions` responses return `usage` without `timings`.
+
 ---
 
 ## 5. `POST /v1/completions`
@@ -327,10 +386,13 @@ records `status: "cancelled"`). `counters.cancelled_total` is incremented in
 Raw (non-chat) completion endpoint; the chat template is **not** applied.
 
 - `prompt`: string, a token-id array, or a single-element string array
-  (Qwen4); Mistral 5 accepts a string or token-id array (also a first-string
-  array).
+  (Qwen4); Mistral 5 and Muse Glimmer 1.5 accept a string or token-id array
+  (also a first-string array).
 - Supports the same sampling parameters, `stop`, `max_tokens`,
-  `stream`, and `stop` handling as chat.
+  `stream`, and `stop` handling as chat. Muse Glimmer 1.5 currently
+  applies `temperature`, `top_p`, `top_k`, `seed`, `ignore_eos`, `stop` /
+  `stop_token_ids` and `max_tokens` / `max_completion_tokens` (penalty fields
+  are accepted but ignored).
 - Non-streaming response: `object: "text_completion"` with
   `choices[0].text`, `finish_reason`, `usage`, and `timings`.
 - Streaming: `text_completion` chunks with incrementing `choices[0].text`.
@@ -344,10 +406,10 @@ Raw (non-chat) completion endpoint; the chat template is **not** applied.
 
 ## 6. `GET /stats` and `GET /v1/stats`
 
-Both servers expose a rich JSON telemetry document (identical route, aliases
+All three servers expose a JSON telemetry document (identical route, aliases
 `/stats` and `/v1/stats`) that powers `tools/citrus_monitor.py` and the
 Terminal Cockpit Dashboard v2. The top-level discriminator is
-`engine: "qwen4"` or `engine: "m5"`.
+`engine: "qwen4"`, `engine: "m5"` or `engine: "mg"`.
 
 ### Top-level fields (common)
 
@@ -355,12 +417,12 @@ Terminal Cockpit Dashboard v2. The top-level discriminator is
 |---|---|
 | `object` | `"citrusmaxima.stats"` |
 | `status` | `"ok"` |
-| `engine` | `"qwen4"` or `"m5"` |
-| `model` | Display model name (`"Qwen4-35B-A3B"` / `"NemoChonk-95B-A7B"`) |
-| `served_model` | Served model id (`qwen4-35b-a3b`, `qwen4-35b-a3b-exl3`, `nemochonk`) |
-| `model_dir` / `model_path` | Loaded model path (`model_dir` Qwen4; `model_path` Mistral 5) |
+| `engine` | `"qwen4"`, `"m5"` or `"mg"` |
+| `model` | Display model name (`"Qwen4-35B-A3B"` / `"NemoChonk-95B-A7B"` / `"Muse-Glimmer-1.5-30B"`) |
+| `served_model` | Served model id (`qwen4-35b-a3b`, `qwen4-35b-a3b-exl3`, `nemochonk`, `muse-glimmer-1.5-30b`) |
+| `model_dir` / `model_path` | Loaded model path (`model_dir` Qwen4; `model_path` Mistral 5 and Muse Glimmer) |
 | `uptime_s`, `uptime_seconds` | Server uptime |
-| `state` | `"idle"`, `"prefilling"` or `"decoding"` |
+| `state` | `"idle"`, `"prefilling"` or `"decoding"` (Muse Glimmer reports `"decoding"` while generating, else `"idle"`) |
 | `live_gen_tokens`, `live_prompt_tokens` | Current/last request token counters |
 
 ### `gpu`
@@ -439,6 +501,40 @@ and the hot-expert domain fields (`domain`, `domain_id`, `hit_rate`,
 - `tokens`: `committed_decode`, `computed_prefill`.
 - `throughput_tokens_per_second`: `decode`, `prefill`, `effective_prefill`.
 
+### Muse Glimmer 1.5 (`engine: "mg"`) subset
+
+`citrus_mg_server` returns a `citrusmaxima.stats` subset: `object`, `status`,
+`engine: "mg"`, `model`, `served_model`, `model_path`, `prefill`, `uptime_s`,
+`state`, `live_gen_tokens`, `live_prompt_tokens`, `live` (`prefill_tok_s`,
+`effective_prefill_tok_s`, `decode_tok_s`, `spec_accept_rate`,
+`prefix_hit_pct`, `tps_history`), `recent_requests` (incl. `cached`,
+`prefix_hit_pct`, `prefill_mode`), `last_request` (`prefill_mode` =
+`warm|partial_swa|cold`, `cached_tokens`, `prefix_hit_pct`, `prefill_s`,
+`prefill_tok_s`, `effective_prefill_tok_s`, `decode_s`, `decode_tok_s`,
+`ttft_s`, `duration_s`, `temperature`, `top_p`, `top_k`, `reasoning_tokens`,
+`prefix_hit`, `prefix_hit_tokens`, `spec_active`, `spec_accept_rate`,
+`spec_rounds`, `spec_proposed`, `spec_accepted`, `spec_mean_accepted_len`,
+`spec_draft_ms`, `spec_verify_ms`, `spec_commit_ms`, `vision_ms`,
+`vision_cache_hit`, `vision_tokens`), `spec`
+(`active`, `adaptive_t`, `configured_dflash`, `configured_suffix`,
+round/proposal/acceptance counters, `verify_tokens` and `*_total`), `gpu`
+(name, VRAM used/total, util/temp/power),
+`system` (CPU model/cores/threads, RAM), `kv` (`used_tokens`, `max_tokens`),
+`queue`, `drafter` (`label` in `dflash2+suffix` / `dflash2` / `suffix` /
+`none`), `vision`, `vision_mode` (`dynamic` / `disabled`), `vision_cache`
+(`hits`, `misses`, `evictions`, `entries`, `bytes`, `max_entries`, `max_bytes`),
+and the flat counters `requests_total`, `errors_total`, `prompt_tokens_total`,
+`completion_tokens_total`, `reasoning_tokens_total`, `stop_hits_total`,
+`cancellations_total`. `prefix_cache`, `experts`, `counters`, `tokens` and
+`throughput_tokens_per_second` are not populated (the dashboard renders missing
+fields as `—`; its badge shows `Muse Glimmer 30B · IQ3_XXS`).
+`/metrics` exposes request/token/stop/cancel/queue counters plus
+`citrusmaxima_spec_accept_rate`, `citrusmaxima_decode_tok_s`,
+`citrusmaxima_prefix_hit_pct`, `citrusmaxima_kv_used_tokens` and
+`citrusmaxima_kv_max_tokens` gauges. M8 adds incremental prefix reuse
+(`warm`/`partial_swa`/`cold`, single 118 MiB prompt-end host anchor, 0 MiB
+extra VRAM) and records the request sampling parameters in `last_request`.
+
 ### Minimal examples
 
 Qwen4:
@@ -482,23 +578,59 @@ Mistral 5:
 }
 ```
 
+Muse Glimmer 1.5 (subset):
+
+```json
+{
+  "object": "citrusmaxima.stats",
+  "status": "ok",
+  "engine": "mg",
+  "model": "Muse-Glimmer-1.5-30B",
+  "served_model": "muse-glimmer-1.5-30b",
+  "model_path": "models/muse-glimmer-1.5-30b-gsq-rco-iq3-xxs/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+  "prefill": "w8a8-g64-exact",
+  "uptime_s": 42.5,
+  "state": "idle",
+  "live": { "prefill_tok_s": 950.0, "effective_prefill_tok_s": 950.0, "decode_tok_s": 27.8, "spec_accept_rate": 0.5, "prefix_hit_pct": 0, "tps_history": [] },
+  "spec": { "active": true, "configured_dflash": true, "configured_suffix": true, "rounds": 32, "dflash_rounds": 20, "suffix_rounds": 8, "hybrid_rounds": 4, "proposed_drafts": 468, "accepted_drafts": 223, "acceptance_rate": 0.4765, "mean_accepted_len": 7.969, "rounds_total": 32, "proposed_drafts_total": 468, "accepted_drafts_total": 223 },
+  "gpu": { "name": "NVIDIA RTX A5000 Laptop GPU", "vram_used_bytes": 14665768960, "vram_total_bytes": 17171480576, "util_pct": 0, "temp_c": 52, "power_w": 17.2, "power_limit_w": 115.0 },
+  "system": { "cpu_cores": 8, "cpu_threads": 16, "ram_used_bytes": 6200000000, "ram_total_bytes": 135000000000 },
+  "kv": { "used_tokens": 4206, "max_tokens": 65536 },
+  "queue": { "running": 0, "waiting": 0, "max_queue": 1, "depth": 0 },
+  "drafter": { "label": "dflash2+suffix", "dflash_loaded": true, "suffix_enabled": true },
+  "vision": true,
+  "vision_mode": "dynamic",
+  "vision_cache": { "hits": 1, "misses": 1, "evictions": 0, "entries": 1, "bytes": 27262976, "max_entries": 16, "max_bytes": 268435456 },
+  "requests_total": 3,
+  "errors_total": 0,
+  "prompt_tokens_total": 640,
+  "completion_tokens_total": 96,
+  "reasoning_tokens_total": 0,
+  "stop_hits_total": 3,
+  "cancellations_total": 0
+}
+```
+
 ### Dashboard telemetry notes
 
 `tools/citrus_monitor.py` (the Pomelo Terminal Cockpit Dashboard v2) derives
 the cockpit state from `state`, `live`, `last_request`, `recent_requests`,
 `prefix_cache`, `vision_cache`, `queue`, `drafter`, `kv`, `gpu`, `system` and
-`experts`. When running on the same host as the server, it enriches missing
-fields (CPU cores/threads, disk rates, PCIe link, compute capability) from
-`/proc` and `nvidia-smi`. `/stats` is sufficient on its own for remote
-monitoring. See [SERVER.md](SERVER.md#terminal-cockpit-dashboard-v2-pomelo)
-for dashboard keys and detach/disable behavior.
+`experts`, and auto-detects localhost servers in order `8080 → 8088 → 8090`
+(Mistral 5 → Qwen4 → Muse Glimmer 1.5). When running on the same host as the
+server, it enriches missing fields (CPU cores/threads, disk rates, PCIe link,
+compute capability) from `/proc` and `nvidia-smi`. `/stats` is sufficient on
+its own for remote monitoring. See
+[SERVER.md](SERVER.md#terminal-cockpit-dashboard-v2-pomelo) for dashboard keys
+and detach/disable behavior.
 
 ---
 
-## 7. `GET /metrics` (Qwen4 only)
+## 7. `GET /metrics` (Qwen4 full; Muse Glimmer 1.5 subset)
 
-Prometheus text exposition (`text/plain; version=0.0.4`) derived from
-`/stats`:
+Prometheus text exposition (`text/plain; version=0.0.4`).
+
+**Qwen4** derived from `/stats`:
 
 - `citrusmaxima_decode_tok_s`, `citrusmaxima_prefill_tok_s`,
   `citrusmaxima_spec_accept_rate`, `citrusmaxima_prefix_hit_pct`
@@ -520,6 +652,12 @@ Prometheus text exposition (`text/plain; version=0.0.4`) derived from
 - `citrusmaxima_requests_total`, `citrusmaxima_request_errors_total`,
   `citrusmaxima_requests_cancelled_total`
 
+**Muse Glimmer 1.5** serves a subset:
+`citrusmaxima_requests_total`, `citrusmaxima_errors_total`,
+`citrusmaxima_prompt_tokens_total`, `citrusmaxima_completion_tokens_total`,
+`citrusmaxima_stop_hits_total`, `citrusmaxima_cancellations_total`,
+`citrusmaxima_queue_depth`.
+
 Mistral 5 does not serve `/metrics` (use `/stats`).
 
 ---
@@ -533,7 +671,7 @@ Non-streaming errors use OpenAI-style JSON:
 ```
 
 Common HTTP statuses: `400` (malformed JSON/fields, unsupported content,
-context too large, invalid `reasoning_effort`), `401` (Mistral 5 invalid API
-key), `404` (unknown path), `405` (wrong method on Qwen4 routes), `500`
-(generation failure). Streaming errors are sent as an SSE `data:` event
-followed by `data: [DONE]`.
+context too large, invalid `reasoning_effort`), `401` (Mistral 5 / Muse
+Glimmer invalid API key), `404` (unknown path), `405` (wrong method on Qwen4
+routes), `500` (generation failure). Streaming errors are sent as an SSE
+`data:` event followed by `data: [DONE]`.

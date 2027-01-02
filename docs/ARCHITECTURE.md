@@ -1,10 +1,12 @@
 # Architecture
 
 CitrusMaxima is a self-contained C++20/CUDA inference engine for two hybrid
-Mixture-of-Experts model families: **Qwen4-35B-A3B** and **Mistral 5 Nano /
-NemoChonk-95B-A7B**. It does not use PyTorch, cuBLAS or an external inference
-runtime; CUDA runtime/driver libraries, the C++ standard library and a small
-vendored image decoder (`stb_image`) are the only dependencies.
+Mixture-of-Experts model families — **Qwen4-35B-A3B** and **Mistral 5 Nano /
+NemoChonk-95B-A7B** — plus a third dense engine, **Muse Glimmer 1.5 30B**
+(`src/mg/`, graduated in M7 / v1.1). It does not use PyTorch, cuBLAS or an
+external inference runtime; CUDA runtime/driver libraries, the C++ standard
+library and a small vendored image decoder (`stb_image`) are the only
+dependencies.
 
 ## High-level pipelines
 
@@ -32,6 +34,20 @@ flowchart LR
     C --> H[Host-down sidecar & expert cache]
     D --> I[KV VMM & session snapshot ring]
     E --> J[MXFP4 MTP drafter]
+```
+
+```mermaid
+flowchart LR
+    A[Prompt / image] --> B[Muse Glimmer GGUF chat template & BPE]
+    B --> C[mg prefill: blocked 128x256x32 FP16-TC]
+    C --> D[Muse Glimmer 52 dense layers: 39 SWA-2048 + 13 Global-NoPE]
+    D --> E[M=1 lane-16 dp4a decode / s8-TC verify]
+    E --> F[DFlash-2 + suffix speculative decode]
+    F --> G[OpenAI streaming response]
+    C --> H[Hybrid KV: fp16 SWA ring + k8v4rot global]
+    E --> I[CUDA graphs + IQ4_XS SoA head]
+    F --> J[5-layer bidirectional DFlash-2 drafter]
+    A --> K[Dynamic 0 MiB-idle Q8_0 mmproj vision]
 ```
 
 ## Qwen4-35B-A3B model shape
@@ -74,7 +90,128 @@ n-gram embeddings are injected at layer 1.
 | Tokenizer | Tekken, read from GGUF metadata (not bundled) |
 | Weight formats | GSQ-RCO `IQ3_S` (3.357 bpw) / `IQ3_XXS` (3.109 bpw) GGUF; MXFP4 MTP drafter |
 
+## Muse Glimmer 1.5 30B model shape
+
+| Property | Value |
+|---|---:|
+| Layers | 52 dense (no MoE) |
+| Attention pattern | 39 SWA-2048 (local sliding window) + 13 Global-NoPE (0-indexed layers 3, 7, …, 51 = 1-indexed 4, 8, …, 52) |
+| GQA | 32 query heads / 2 KV heads, head dim 128 |
+| Hidden size / FFN | 6,656 / 19,968 |
+| Vocabulary | 202,048 (GPT-2/Llama4 byte-level BPE read from GGUF) |
+| Quantization | 13 mixed GGUF quant types (GSQ-RCO `IQ3_XXS` main GGUF) |
+| Norms | Centered RMSNorm (`eps_pre=1e-5`, `eps_post=1e-8`); GGUF stored `w` used directly |
+| RoPE | `theta=500000`, adjacent-pair ggml NORM layout, SWA layers only |
+| Epilogues | Sigmoid attention gate, SwiGLU, `20*tanh(z*0.19611613513818404/20)` softcap |
+| Vision | 50-layer ViT (`H=1536`, `F=8960`, 16 heads, head dim 96, patch 14, merge 2) + `6144→4096→4096→6656` projector; Q8_0 mmproj |
+| Drafter | 5-layer bidirectional DFlash-2 (Q4_K/BF16/F32; taps at layers `[2,14,26,38,50]` 1-indexed) |
+
 ## Execution engines
+
+### Muse Glimmer 1.5 30B (`src/mg/`) — Graduated (M7 / v1.1; M8 Live-Session Pack, server `0.1.0-m8`)
+
+- **Hybrid KV:** 39 SWA layers use a fixed **fp16 2048-token ring** (78 MiB);
+  the 13 global NoPE layers use **`k8v4rot`** (416 B/row/layer = **5,408
+  B/token**; K int8 + V 4-bit + fp16 scales with FWHT-256 rotation; `fp16` mode
+  is 1,024 B/row/layer for parity runs). NoPE is applied on global layers, RoPE
+  on SWA layers.
+- **Prefill (M5 default):** **W8A8 coarse-group INT8-TC GEMM**
+  (`mg_tc_s8_coarse_gemm.cuh` + `mg_s8_coarse_kernels.cuh`), tile
+  128(O)×256(tokens)×64(K), 8 warps, 3-stage `cp.async`, 78,336 B dynamic
+  SMEM, 1 CTA/SM, 255 regs, 0 spills; blocked s8 weight/activation layouts
+  with per-group symmetric scales (default **G=64 exact**, `int2float`
+  conversion; `--s8-group 256|512` and `--s8-magic` are selectable but failed
+  the teacher-forced 63/63 gate in M5). Each projection re-quantizes the GGUF
+  weights into a 127 MB s8 scratch (one per projection, reused) and the
+  preceding centered-RMSNorm / attention-gate-SwiGLU stage writes the blocked
+  INT8 activation directly. `max_chunk` is auto-capped at **2048** when W8A8
+  prefill is active (176 MiB scratch; keeps 128K/256K + DFlash-2 inside 16 GB).
+  GQA 16:1 tensor-core FlashAttention (`mg_tc_attn.cuh`): 8 tokens × 16 query
+  heads per CTA, `Bk=32`, exact FP32 online softmax, exact causal/SWA masks,
+  `ldmatrix.x4.trans` for V^T. `--prefill-fp16` keeps the exact M2A blocked
+  **128×256×32 FP16-TC GEMM** (`mg_tc_blocked_gemm.cuh`, 72 KiB SMEM, FP32
+  accumulate) as the fallback and `--prefill-exact`/`--prefill-f16acc` remain
+  diagnostic paths.
+- **Decode:** `M=1` lane-16 `dp4a` quantized GEMV (`gemv16` for Q3_K,
+  `gemv16c` for the other 12 quant types, 2 rows/warp, SMEM codebooks; small-N
+  Q8_0 k/v projections keep the lane-8 split-K path) plus an IQ4_XS SoA
+  `lm_head` GEMV; CUDA graphs cover the 52-layer body, head, softcap and
+  argmax. Verify (`M=2..16`) uses an `mma.s8` (`m16n8k32` INT8 tensor-core)
+  register-fed body GEMM with warp-private SMEM tiles and exact per-k32
+  rescale (`mg_fast_verify_s8rf.cuh`, fsr; `head_s8tc_kernel`), with
+  graph-on vs graph-off greedy tokens bit-identical.
+- **Verify `k8v4rot` global attention (M6 Rank 1, default):**
+  `mg_fast_kv_decode_v2.cuh` (`mg::kvv2`) replaces the 2-token/CTA verify
+  attention with a 4-token/CTA token-shared kernel: 256 threads (8 warps =
+  4 tokens × 2 head-halves), 2-stage double-buffered 32 KiB KV tiles, Q held
+  in registers (`QREG=true`, 255 regs, 0 spills), KV amplification
+  `ceil(T/4)` (1× T≤4, 2× T≤8, 4× T≤16; old kernel was `ceil(T/2)`) and 48
+  CTAs (one full wave on 48 SM) for every T. It is numerically identical to
+  the legacy kernel (same split count S per T, same per-tile arithmetic and
+  combine; verify parity 16/16 unchanged) and measured faster at 32K–256K;
+  `MG_ATTN_V2=0` selects the legacy kernel for A/B.
+- **Verify GEMM (fsr only, M7 cleanup):** the M6 locked-profile A/B measured
+  the alternate zero-SMEM 16-lane/row shuffle-fed fv16 verify GEMM **slower
+  than fsr on all 13 quant types** (1.03–1.63×) and on whole-body M=16 verify
+  (+8–15%), and an all-fv16 dispatch flipped near-tie verify parity (15/16 on
+  two probes). fsr (`mg_fast_verify_s8rf.cuh`) is therefore the only shipped
+  verify GEMM for all 13 types; in M7 the dead M5 Way-2 and M6 fv16 headers
+  (`mg_fast_verify_w2.cuh`, `mg_fast_verify_v16shfl.cuh`), the
+  `MG_VERIFY_IMPL` dispatch switch and the per-type winner table were removed
+  entirely, cutting ptxas work and keeping 0 spills. The `K % 256 != 0` MMA
+  ver2 fallback (`mg_fast_verify.cuh`) remains for non-multiple shapes.
+- **DFlash-2 + suffix speculative decoding (live in CLI and server):**
+  5-layer bidirectional DFlash-2 GGUF drafter (Q4_K/BF16/F32; 16-column
+  block; 2048-token sliding window ring; target hidden taps from 1-indexed
+  layers `[2,14,26,38,50]` captured into a `[2048][5][6656]` GPU ring;
+  IQ4_XS 1-bit sign screen + top-16 shortlist with predecessor/successor
+  codebooks in pinned host RAM) and an 8/4/2-gram suffix drafter over a 256K
+  ring with an EMA DFlash/suffix/hybrid selector (`mg_suffix.h`,
+  `override_min_match_len=12` + healthy-DFlash gating). Acceptance is exact
+  greedy argmax (`temperature=0`) or exact lossless rejection sampling (`T>0`);
+  rejected verify suffixes roll back the SWA ring from a per-batch snapshot.
+  Live telemetry (`spec` blocks, `/metrics`, `last_request`) is exposed on
+  `/stats` and `/v1/stats`. **M6 fast path (`mg_dflash_fast.cuh`):**
+  register-prefetched UP=2 Q4_K 16-column GEMM (`q4k_gemm16_fast_kernel`,
+  `.cs` streaming weight loads, identical MMA accumulation order), fused
+  two-pass top-k over the 1-bit screen scores (`topk_fused_2pass_kernel`,
+  replacing the partial+merge pair; exact tie-equivalent top-512), and
+  FP64-precomputed RoPE cos/sin tables. The target engine sizes its table to
+  `max_ctx + 16` rows and the drafter **shares it by pointer** (0 extra
+  VRAM; the drafter's standalone default is a 4096-row internal table), used
+  by both the draft RoPE and the context K/V commit kernels
+  (`rope_neox_f64tab_kernel`, `ctx_kv_store_f64tab_kernel`) — eliminating the
+  FP32 `sincosf` phase drift (~2.4e-3 rad at 128K, ~4.7e-3 rad at 256K).
+- **Adaptive verify length (M6 Rank 4, default on):** `mg_adaptive_spec.h`
+  (`mg::spec::MgAdaptiveVerifyController`) tracks per-position conditional
+  acceptance with a de-biased asymmetric EWMA and picks `n_draft =
+  min{n : prod q[i] < eps}` clamped to `[3, 15]` (`eps=0.01`, periodic
+  full-length probe every 12 rounds, all-accepted optimism step). The spec
+  loop rounds the chosen verify length up to the bucket set
+  **T ∈ {4, 6, 8, 10, 12, 16}**, so at most 6 verify CUDA graphs are ever
+  captured (all pre-captured in warmup; tail rounds with fewer than 4 tokens
+  of room use the exact M=1 path). The controller only chooses how many drafts
+  to propose — every emitted token is still target-verified — and its
+  decisions/telemetry (`verify_tokens`, `verify_rounds`) are exposed in the
+  `spec` JSON. `--no-adaptive-t` (CLI/server; `MG_ADAPTIVE_T=0` in the
+  launcher) restores the fixed T=16 M5 loop for A/B.
+- **Dynamic vision:** 50-layer ViT + `muse-glimmer-1.5` projector
+  (`mg_vision.cu`), host-only `mmap` validation (zero CUDA calls) and
+  layer-streamed Q8_0 slabs through one bounded transient workspace:
+  **0.000 MiB idle / load delta**, **82.23 MiB transient peak** at 896×896
+  (1,024 merged tokens; 27.92 MiB at 448×336); `--no-vision` never constructs
+  the encoder. Image parts are SHA-256 cached in a 16-entry / 256 MiB RAM LRU,
+  `<|patch|>` placeholders expand into `n_merged` consecutive `200092` tokens,
+  and spans (`MgVisionSpan`) replace the normalized text embeddings in both the
+  plain and speculative prefill paths. The server exposes live vision/cache
+  counters in `/health`, `/stats` and `/v1/stats`, and `last_request.vision_*`.
+- **Server:** `src/mg/mg_server.cpp` — loopback `127.0.0.1:8090` default,
+  optional Bearer `--api-key`, GGUF chat template renderer (`assistant to=self`
+  reasoning, tool XML), `GET /health`, `/v1/models`, `/stats`, `/v1/stats`,
+  `/metrics`, `POST /v1/chat/completions`, `/v1/completions`; `/health` reports
+  `prefill` (default `w8a8-g64-exact`), `adaptive_t`, drafter, vision/cache
+  and version `0.1.0-m8`; M8 `/stats last_request` adds sampling parameters and
+  truthful `prefill_mode`/`cached_tokens`/`prefix_hit_pct`/`effective_prefill_tok_s`.
 
 ### Qwen4-35B-A3B
 
@@ -167,6 +304,16 @@ n-gram embeddings are injected at layer 1.
   host-only generator `m5_host_down_sidecar` (baseline x86-64 build, no AVX-512
   required) and is consumed by both the CLI and server.
 
+### Muse Glimmer 1.5 GGUF (`src/mg/`)
+
+- `mg_loader` is a clean GGUF v3 `mmap` parser with align-16 data base and
+  bounds validation; `mg_model` validates 731 main tensors / 42 KV keys and
+  `mg_dflash` 81 tensors / 44 KV keys. `mg_quant`/`mg_quant.cuh` cover all 15
+  GGUF tensor types (13 quantized types + F32/BF16) with exact CPU==GPU dequant
+  (max_abs 0.0, 0 NaN/Inf); `token_embd` (BF16, 2.690 GB) stays host `mmap`.
+- `mg_tokenizer` implements the GPT-2/Llama4 byte-level BPE directly from GGUF
+  metadata (202,048 vocab, 439,802 merges) with the embedded chat template.
+
 ## Memory management
 
 ### Qwen4 VRAM planner and Elastic KV
@@ -226,6 +373,12 @@ Mistral 5 `--kv-mode` supports:
 3,328/3,392 at 200K; it is a compressed KV mode, so greedy tokens can differ
 from an fp16-KV run (top-1 matches; bit-exactness vs fp16 is not claimed).
 
+Muse Glimmer 1.5 `--kv-mode` supports `k8v4rot` (default: 416 B/row on the 13
+global layers, 5,408 B/token; fixed 78 MiB fp16 SWA ring) and `fp16` (1,024
+B/row on global layers). `k8v4rot` is lossy vs fp16 (measured PPL 6.9929 vs
+6.9860 with the W8A8 G=64 default prefill; FP16 fallback 6.9932 vs 6.9880);
+greedy determinism is guaranteed within a fixed KV/config.
+
 Mistral 5 also maintains a bounded host session-snapshot ring (default
 `M5_SESSION_SLOTS=8`, `M5_SESSION_MAX_GB=10`) and prompt-end anchors with
 exact-prefix fingerprint validation.
@@ -254,6 +407,18 @@ Custom kernels live under `src/kernels/cuda/` (Qwen4/shared) and `src/m5/*.cu`
 - **Mistral 5 (`src/m5/`)**: `m5_gpu.cu`, `m5_prefill.cu`, `m5_fast_*.cuh`
   (heads, attention, GDP, packed GEMM, KV, quant), `m5_mtp.cu`,
   `m5_vision.cu`, `m5_host_avx512.cpp` and `m5_kv_vmm.cpp`.
+- **Muse Glimmer 1.5 (`src/mg/`)**: `mg_tc_s8_coarse_gemm.cuh` +
+  `mg_s8_coarse_kernels.cuh` (W8A8 coarse-group INT8-TC prefill default),
+  `mg_tc_blocked_gemm.cuh` (blocked 128×256×32 FP16-TC GEMM fallback),
+  `mg_tc_attn.cuh` (GQA 16:1 TC FlashAttention), `mg_fast_decode*.cuh`
+  (lane-16 `dp4a` M=1 GEMV), `mg_fast_verify_s8rf.cuh` (fsr s8 MMA verify,
+  the only shipped M=2..16 verify GEMM; Way-2/fv16 headers removed in M7),
+  `mg_fast_kv_decode_v2.cuh` (kvv2 4-token/CTA token-shared `k8v4rot`
+  attention, default; `MG_ATTN_V2=0` = legacy `mg_fast_kv_decode.cuh`),
+  `mg_dflash_fast.cuh` (DFlash-2 fast Q4_K GEMM, fused 2-pass topk, FP64
+  RoPE kernels), `mg_adaptive_spec.h` (adaptive verify-T controller),
+  `mg_head.cuh` (IQ4_XS SoA head), `mg_dflash.cu` (DFlash-2 drafter),
+  `mg_vision.cu` (dynamic Q8_0 ViT), `mg_kernels.cuh` and `mg_gpu.cu`.
 - `src/kernels/cuda/` also includes tree metadata, sub-profiling hooks and
   tree-verification helpers.
 
@@ -281,8 +446,52 @@ compiled functions.
 - **Mistral 5 MTP-3 + suffix**: MXFP4 draft head + suffix/N-gram proposals;
   exact rejection sampling; `--draft-tokens`, `--draft-p-min`,
   `--gpu-suffix-max` and `M5_MTP_SUFFIX` control the budget.
+- **Muse Glimmer 1.5 DFlash-2 + suffix (live in CLI and server):** 5-layer
+  bidirectional DFlash-2 GGUF drafter drafts a 16-column block from target
+  hidden taps (`[2,14,26,38,50]` 1-indexed, captured into a `[2048][5][6656]`
+  F32 GPU ring); suffix proposals (M8: 16/8/4/2-gram, 256K ring) and the EMA
+  hybrid selector live in `mg_suffix.h` (`override_min_match_len=12`,
+  healthy-DFlash gating); exact greedy argmax / exact sparse-`q` rejection
+  sampling with SWA-ring snapshot rollback (`MgGpu::rollback_to`) is wired
+  through `mg_spec.h` and the server (M3/M4/M8). Measured speeds and the documented
+  M=16-verify vs M=1-decode near-tie note are in BENCHMARKS.md/QUALITY.md.
 - **Greedy path:** `temperature: 0` forces exact bit-identical greedy decoding
   and bypasses stochastic rejection sampling.
+- **M8 stochastic DFlash-2 + exact sparse `p/q` rejection:** for
+  `temperature > 0`, `selector_chain_host` turns each column's top-16 selector
+  candidates into a proposal distribution `q` (temperature / top_k; full
+  top-16 support retained; deterministic request-seeded splitmix64 sampling),
+  samples the draft token from `q`, and returns the exact sparse `(ids, q)`
+  table. `MgSpecRunner::run` verifies each draft against the target top-k /
+  top-p distribution `p` with exact lossless speculative rejection: accept
+  with probability `min(1, p(d)/q(d))`; on rejection sample the exact
+  normalized residual `max(0, p - q)` (`mg_reject_sample_sparse` in
+  `mg_suffix.h`). Hybrid suffix slots are represented as one-hot `q` so
+  exactness holds for suffix/hybrid rounds too. The `temperature <= 0` path
+  keeps the original greedy argmax chain bit-identical.
+- **M8 incremental prefix reuse (0 MiB extra VRAM):** `MgSpecPrefixCache`
+  keeps the exact token sequence in GPU KV plus a single prompt-end anchor
+  snapshot in **pinned host RAM** (SWA fp16 ring 78 MiB + DFlash context
+  rings 40 MiB = 118 MiB host; no device allocation). A new request computes
+  the longest common prefix `L` and selects `warm` (exact continuation,
+  prefill only the delta), `partial_swa` (restore the prompt-end SWA+DFlash
+  anchor snapshot, e.g. after `pi` strips assistant reasoning, then prefill
+  from the anchor) or `cold` (reset + full prefill). TC prefill attention
+  aligns CTA grouping to the absolute 8-token grid (`q_skip = p0 & 7`), making
+  `partial_swa` final logits bit-identical to a cold prefill (max_abs 0) and
+  `warm` greedy output tokens bit-identical (the cached generated-token span
+  was written by the verify path, so warm final logits can differ in the low
+  bits from a cold W8A8 prefill; set `MG_PREFIX_FORCE_ANCHOR=1` to force the
+  exact-logit anchor restore). Multimodal requests invalidate the text KV
+  anchor and always run cold.
+- **M8 persistent order-16 suffix ring:** `MgSuffixDrafter` hashes orders
+  `{16, 8, 4, 2}`; the server persists the ring + token history across warm
+  turns when the stored history is an exact prefix of the new prompt.
+- **`/stats` telemetry:** `last_request` now records request
+  `temperature/top_p/top_k` and truthful `prefill_mode`
+  (`warm|partial_swa|cold`), `cached_tokens`, `prefix_hit_pct`,
+  `prefill_tok_s` (fresh delta tokens/time) and `effective_prefill_tok_s`
+  (full prompt tokens/time).
 
 ## Multimodal vision
 
@@ -296,6 +505,19 @@ compiled functions.
   Q8_0 (or BF16) mmproj with lazy load and temporary working-memory release;
   vision spans use content-hash synthetic token ids in the prefix cache so
   different images never collide.
+- **Muse Glimmer 1.5 (`src/mg/mg_vision.*`):** host-only `mmap`
+  Q8_0 mmproj (24 KV keys / 810 tensors, 0 CUDA calls at load), layer-streamed
+  Q8_0 slabs through one bounded transient workspace (**0.000 MiB idle/load
+  delta**, **82.23 MiB transient peak** at 896×896), 32×32-patch window tiling,
+  2D ij RoPE, 2×2 merge and 3-layer adapter; `--no-vision` loads nothing and
+  image requests return HTTP 400 `unsupported_content`. Integrated end-to-end
+  in `citrus_mg_server` (M4): base64 / path / `file://` / raw-base64 image
+  refs, 16-entry / 256 MiB RAM SHA-256 cache, `<|patch|>`→`200092` span
+  expansion, live vision/cache telemetry. Visual-answer oracle parity against
+  `llama.cpp b13735 llama-mtmd-cli` matched on title text, object class,
+  colors and shape (ambiguous pixel-art lime/lemon wording differs); vision
+  embedding numeric parity vs the libmtmd CPU graph is relL2 ≈ 0.064
+  (pre-existing from M4 Step 2).
 - Shared: 16-entry / 256 MiB RAM-only content-hash vision embedding cache;
   remote `http(s)` image URLs rejected; `vision-yield`/`vision-restore` VRAM
   borrowing for high-resolution inputs on tight-VRAM EXL3.
@@ -303,11 +525,14 @@ compiled functions.
 ## Server and API layer
 
 `src/server/` contains a POSIX-socket, dependency-free HTTP server for Qwen4;
-`src/m5/m5_server.cpp` implements the matching Mistral 5 server:
+`src/m5/m5_server.cpp` implements the matching Mistral 5 server; and
+`src/mg/mg_server.cpp` implements the Muse Glimmer 1.5 server
+(`:8090`, `engine: "mg"`):
 
 - `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`,
-  `POST /v1/completions`, `GET /stats` + `GET /v1/stats`; Qwen4 also serves
-  Prometheus `GET /metrics`.
+  `POST /v1/completions`, `GET /stats` + `GET /v1/stats`; Qwen4 and Muse
+  Glimmer also serve Prometheus `GET /metrics` (Muse Glimmer exposes
+  request/token/stop/queue counters + spec/kv gauges).
 - SSE streaming with usage, `reasoning_content`, `tool_calls`, stop strings and
   strict `tool_choice` handling; CORS preflight (`OPTIONS` → 204).
 - Qwen4 chat template encoder matching the reference tokenizer/template
@@ -317,15 +542,20 @@ compiled functions.
 - Prefix anchor cache (`O8`): Qwen4 snapshots GDN/PLE state at periodic
   positions (default 2,048-token stride, default 8 anchors) and restores the
   longest matching prefix; Mistral 5 adds prompt-end anchors and a bounded host
-  session-snapshot ring (8 slots / 10 GiB).
-- Optional Bearer authentication for Mistral 5 (`M5_API_KEY` / `--api-key`);
-  non-loopback launcher binds require a key. Qwen4 has no built-in auth and
-  defaults to loopback.
+  session-snapshot ring (8 slots / 10 GiB); Muse Glimmer 1.5 (M8) adds a
+  single prompt-end pinned-host anchor snapshot (SWA + DFlash rings, 118 MiB
+  host / 0 MiB VRAM) with `warm` / `partial_swa` / `cold` modes and truthful
+  cache fields in `/stats`.
+- Optional Bearer authentication for Mistral 5 (`M5_API_KEY` / `--api-key`)
+  and Muse Glimmer 1.5 (`MG_API_KEY` / `--api-key`); non-loopback launcher
+  binds require a key. Qwen4 has no built-in auth and defaults to loopback.
 - **Pomelo Terminal Cockpit Dashboard v2** (`tools/citrus_monitor.py`): a
   zero-dependency Python 3 stdlib TUI polling `/stats`, rendering a 24-bit
   Truecolor double-buffered cockpit with the pixel-art Pomelo emblem and warm
-  espresso/gold palette; auto-attaches on interactive TTYs from both launchers
-  (`q` detaches, `--no-dashboard` / `CITRUS_NO_DASHBOARD=1` disables).
+  espresso/gold palette; auto-attaches on interactive TTYs from all three
+  launchers — Qwen4, Mistral 5 and Muse Glimmer 1.5 (`q` detaches,
+  `--no-dashboard` / `CITRUS_NO_DASHBOARD=1` disables). With no explicit
+  target the monitor auto-probes localhost `8080 → 8088 → 8090`.
 
 See [SERVER.md](SERVER.md) for endpoint/flag details and [API.md](API.md) for
 the full HTTP contract.
@@ -340,6 +570,7 @@ the full HTTP contract.
 | `src/kernels/cpu/` | AVX-512/AVX2/scalar CPU kernels and cold-expert backends |
 | `src/runtime/` | Qwen4 engine lifecycle, forward pass orchestration, sampling, speculative decoding |
 | `src/m5/` | Mistral 5 Nano engine: model/quant, prefill, GPU decode, MTP, Pixtral vision, Tekken tokenizer, sampler, server, sidecar generator |
+| `src/mg/` | Muse Glimmer 1.5 30B engine (isolated, graduated M7/v1.1, M8 live-session pack): GGUF loader/quant, W8A8 coarse-group INT8-TC prefill (+ blocked FP16 fallback, q_skip CTA alignment), GQA TC attention, lane-16 decode, fsr verify, live DFlash-2 stochastic/greedy + persistent order-16 suffix speculation, host-RAM incremental prefix cache, dynamic zero-idle vision, `mg_server` (`:8090`, `0.1.0-m8`) |
 | `src/cli/` | Qwen4 CLI (`citrus_cli`) |
 | `src/vision/` | Image decode, resize, Qwen4 vision model and CUDA encoder |
 | `src/server/` | Qwen4 HTTP server, tokenizer/chat encoder, prefix cache |
@@ -359,6 +590,22 @@ the full HTTP contract.
   Mistral 5 reaches 204,800.
 - Mistral 5 `k8v4rot` is compressed KV (greedy parity guaranteed per config,
   not bit-exact vs fp16); IQ3_S PPL margin to the 6.050 gate is 0.0036.
+- Muse Glimmer 1.5 30B is **graduated (M7 / v1.1, M8 live-session pack,
+  server `0.1.0-m8`)**: default `max_ctx` is 65,536; 128K and 256K contexts
+  are measured (256K DFlash-2 + Suffix peak **15,545 MiB / 15.18 GiB**; plain
+  13,401 MiB; see BENCHMARKS.md); DFlash-2 + suffix speculation (M8 exact
+  stochastic top-16 `p/q` + greedy bit-identical path) and dynamic
+  zero-idle vision are live in the server; M8 adds single-slot prompt-end
+  host-RAM incremental prefix reuse (`warm`/`partial_swa`/`cold`, 118 MiB host,
+  0 MiB VRAM) and a persistent order-16 suffix ring, but still no
+  multi-anchor ring, disk anchors or full session snapshots;
+  `k8v4rot` PPL is 6.9929 vs 6.9860 fp16 (W8A8 G=64 default prefill; FP16
+  fallback 6.9932 / 6.9880); M=16 verify vs M=1 decode logits differ by
+  ~0.2–0.6 max_abs (FP reduction order), which can flip near-tie greedy tokens
+  in long speculative runs (documented in QUALITY.md); `--prefill-fp16`
+  restores the exact M2A FP16 prefill. The commit path is not CUDA-graph
+  captured: M7 measured its host enqueue at ~0.035 ms vs 1.13–1.40 ms of GPU
+  weight streaming per call, so graph capture cannot meet the 0.4 ms bar.
 - Vision cache is RAM-only (16 entries / 256 MiB) and resets on restart.
 - Blackwell (`sm_120`) and Hopper (`sm_90`) are untested; 8–12 GB GPUs are not
   primary targets and 24 GB+ scaling is not separately benchmarked.

@@ -2,7 +2,9 @@
 
 CitrusMaxima supports two flagship model families with two first-class
 checkpoints each (four served checkpoints total). All four support text and
-vision input through the same OpenAI-compatible API.
+vision input through the same OpenAI-compatible API. A third engine,
+**Muse Glimmer 1.5 30B** (GSQ-RCO `IQ3_XXS`), graduated from preview in v1.1
+(M7 final build; M8 live-session pack, server `0.1.0-m8`) — see Section 6.
 
 ## Supported checkpoints at a glance
 
@@ -12,6 +14,7 @@ vision input through the same OpenAI-compatible API.
 | Qwen4-35B-A3B | EXL3 `4.17bpw_h5_ng8` | `qwen4-35b-a3b-exl3` | 131,072 | Native 6-bit `model.visual.*` | DFlash2 + suffix; MTP | 2.91097674 (≤ 2.9196) |
 | Mistral 5 Nano | GSQ-RCO `IQ3_S` | `nemochonk` | 204,800 | Pixtral Q8_0 `mmproj` (BF16 optional) | MXFP4 MTP-3 + suffix | 6.0463524317 (≤ 6.050) |
 | Mistral 5 Nano | GSQ-RCO `IQ3_XXS` | `nemochonk` | 204,800 | Shared Pixtral `mmproj` | Shared MXFP4 MTP-3 + suffix | 6.0805354221 (≤ 6.0806) |
+| Muse Glimmer 1.5 30B *(graduated v1.1)* | GSQ-RCO `IQ3_XXS` | `muse-glimmer-1.5-30b` | 65,536 default *(measured to 256K)* | Q8_0 `mmproj`, dynamic 0 MiB idle *(live)* | 5-layer DFlash-2 + suffix *(live)* | 6.9860 `fp16` / 6.9929 `k8v4rot` *(W8A8 G=64 default; ≤ 7.0091)* |
 
 ---
 
@@ -251,7 +254,132 @@ M5_QUANT=iq3xxs ./scripts/start_m5_server.sh   # served model id: nemochonk, 127
   (`./scripts/build.sh`) so `build/m5_host_down_sidecar` exists before
   downloading.
 
-## 6. Downloader modes
+## 6. Muse Glimmer 1.5 30B — GSQ-RCO `IQ3_XXS` (third engine — graduated v1.1 / M7; M8 live-session pack)
+
+- **Status:** **Graduated (v1.1 / M7 final build), with the M8 live-session
+  pack (server `0.1.0-m8`).** The clean-room engine lives in `src/mg/` and is
+  isolated from Qwen4 and Mistral 5. The prefill/decode/quality numbers below
+  are **measured** under the locked profile with the **final M8 clean build**
+  (1,542 records, 0 spills): W8A8 coarse-group G=64 prefill (default), kvv2
+  token-shared `k8v4rot` verify attention, fsr verify GEMM (the only shipped
+  verify GEMM; the dead M5 Way-2 and M6 fv16 shuffle headers were removed in
+  M7), DFlash-2 fast path + shared FP64 RoPE tables, M8 exact stochastic
+  top-16 `p/q` rejection + bit-identical greedy path, confidence-gated adaptive
+  verify-T (buckets {4,6,8,10,12,16}), live DFlash-2 + suffix speculative
+  decode, M8 single prompt-end host-RAM incremental prefix reuse (`warm`/
+  `partial_swa`/`cold`, 118 MiB host / 0 MiB VRAM), persistent order-16 suffix
+  ring, dynamic zero-idle-VRAM vision, measured 4K–256K context, published
+  Track 3 charts and a measured `llama.cpp b13735` baseline. M8 Rank 2 A/B
+  (T=1.0): 4K prose 20.77→29.95 tok/s, 4K code 99.08 tok/s, ~19K chat
+  26.79→31.42 tok/s; 5-turn 18.3–18.9K T=1.0 TTFT 16.68 s → 0.455–0.538 s
+  (34,957–40,705 effective tok/s). Known limits: single-slot host anchor only
+  (no multi-anchor/disk/session snapshot ring), warm final-logit caveat,
+  general prose/chat T=1.0 remains below 60 tok/s, the 128K near-tie note,
+  and `k8v4rot` teacher-forced 62/63 (see [QUALITY.md](QUALITY.md)).
+- **Upstream base model:** [meta-models/Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)
+- **Quantized GGUF repository:** [ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)
+- **Served model id:** `muse-glimmer-1.5-30b` (default endpoint `127.0.0.1:8090`)
+- **Architecture:** 52 dense layers (no MoE); hybrid **39 SWA-2048** + **13
+  Global-NoPE** attention (0-indexed layers 3, 7, …, 51 = 1-indexed 4, 8, …, 52); GQA **32:2**
+  (32 query / 2 KV heads, head dim 128); hidden `H = 6656`; FFN `F = 19968`;
+  vocab 202,048 (GPT-2/Llama4 byte-level BPE read from GGUF); **13 mixed GGUF
+  quant types** (`Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`,
+  `IQ1_S`, `IQ3_S`, `IQ2_S`, `IQ4_XS`, `IQ1_M`, `Q2_0`); centered RMSNorm
+  (`eps_pre=1e-5`, `eps_post=1e-8`); RoPE `theta=500000` (adjacent-pair ggml
+  NORM layout on SWA layers only); sigmoid attention gate; logit scale
+  `0.19611613513818404`; softcap `20*tanh(z*0.19611613513818404/20)`.
+- **Weight footprint:** **9.925 GB** GPU-resident main weights
+  (`9,924,987,904 B`, 730 tensors, including the 714 MB `output.weight` head) +
+  **2.690 GB** BF16 `token_embd` kept in host `mmap` (`0 MiB` VRAM lookup).
+- **DFlash-2 drafter:** 5-layer bidirectional DFlash-2 GGUF, **1.88 GB**
+  (`1,883,988,992 B`; 36 `Q4_K` + 13 `BF16` + 32 `F32` tensors; 81 tensors /
+  44 KV keys; target hidden taps at 1-indexed layers `[2,14,26,38,50]`;
+  16-column block; 2048-token sliding-window ring). Live DFlash-2 + suffix
+  draft/verify loop with KV rollback, exact greedy / rejection-sampling
+  acceptance and `/stats` telemetry (M3/M4); the measured 4K/32K/64K/128K/256K
+  speeds are in [BENCHMARKS.md](BENCHMARKS.md).
+- **Vision projector:** Q8_0 `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`, **2.06 GB**
+  (`2,055,298,080 B`; 50-layer ViT, 24 KV keys / 810 tensors); host-mmap
+  **dynamic 0 MiB-idle** layer streaming with an **82.23 MiB transient peak**
+  at 896×896 (1,024 merged tokens; 27.92 MiB at 448×336), freed per image;
+  `--no-vision` loads nothing. Live in `citrus_mg_server` (M4): RAM 16-entry /
+  256 MiB SHA-256 embedding cache, `<|patch|>`→`200092` span expansion, live
+  vision/cache telemetry, multimodal spans through both plain and speculative
+  prefill.
+
+Files from the repository:
+
+| File | Size (bytes) | SHA-256 | Role |
+|---|---:|---|---|
+| `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf` | 12,627,774,976 | — *(HF LFS verified)* | Main model GGUF (`IQ3_XXS`, 731 tensors) |
+| `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` | 1,883,988,992 | — *(HF LFS verified)* | 5-layer DFlash-2 drafter |
+| `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` | 2,055,298,080 | `8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107` | Q8_0 vision projector (dynamic, optional) |
+
+Download & launch:
+
+```bash
+./scripts/download_models.sh mg           # main IQ3_XXS GGUF + DFlash-2 drafter
+./scripts/download_models.sh mg-vision    # optional Q8_0 vision mmproj
+./scripts/start_mg_server.sh --no-vision  # 127.0.0.1:8090, kv k8v4rot
+# text-only reference: --no-vision; disable drafting: --no-dflash
+```
+
+### Minimum VRAM + Host RAM by context window (`64K / 128K / 256K`)
+
+KV layout: 39 SWA-2048 layers use a fixed **78 MiB** fp16 ring; the 13 global
+layers use **`k8v4rot`** (416 B/row/layer = **5,408 B/token**, 2.46× smaller
+than the 1,024 B/row fp16 global cache). Host RAM holds the `2.690 GB`
+host-mmap `token_embd`, `0.207 GB` pinned DFlash-2 selector codebooks, and
+(when vision is enabled) the `2.055 GB` host-mmap Q8_0 `mmproj`; `--no-vision`
+and dynamic mode both use **0 MiB idle vision VRAM**.
+
+| Context | `k8v4rot` global KV footprint | Minimum VRAM (`--no-vision`, text-only) | Host RAM (measured mapped/pinned; min / rec) | Status |
+|---|---:|---|---|---|
+| **64K** | 338 MiB (0.33 GiB) | **16 GB** *(11,423 MiB / 11.16 GiB prefill peak; 14,255 MiB / 13.92 GiB DFlash-2+Suffix decode peak; 78 MiB SWA ring)* | 2.90 GB mapped/pinned · **8 GB min / 16 GB rec** | **Measured** (locked profile) |
+| **128K** | 676 MiB (0.66 GiB) | **16 GB** *(11,845 MiB / 11.57 GiB prefill peak; 14,677 MiB / 14.33 GiB DFlash-2+Suffix decode peak)* | 2.90 GB mapped/pinned · **8 GB min / 16 GB rec** | **Measured** (locked profile) |
+| **256K** | 1,352 MiB (1.32 GiB) | **16 GB** *(12,713 MiB / 12.41 GiB prefill peak; 15,545 MiB / 15.18 GiB DFlash-2+Suffix peak)* | 2.90 GB mapped/pinned · **8 GB min / 16 GB rec** | **Measured** (locked profile) |
+
+Host RAM min/rec are planning guidance; the measured mapped/pinned working set
+is `2.90 GB` text-only (`2.690 GB` host-mmap `token_embd` + `0.207 GB` pinned
+DFlash selector codebooks), plus `2.055 GB` host `mmap` when vision is enabled.
+
+Measured summary on the locked profile (`--clk 1335 --cpu-pct 64`, RTX A5000
+Laptop 16 GB, greedy `temperature=0`, `k8v4rot`, W8A8 G=64 prefill default,
+`max_chunk` 2048):
+
+- **Prefill:** **1185.6 / 1125.7 / 1059.3 / 953.0 / 797.5 / 602.4 tok/s** at
+  4K / 16K / 32K / 64K / 128K / 256K (W8A8 G=64 exact default; `--prefill-fp16`
+  fallback 827.6 / 806.8 / 778.6 / 726.1 / 639.6 tok/s at 4K–128K).
+- **Plain `M=1` decode (gen 256):** M6 re-measure **27.18 tok/s** (4K prose),
+  **27.06** (4K code), **26.42** (32K); M5 locked rows 28.04 / 27.68 / 26.66 /
+  25.87 / 24.82 / 23.05 at 4K prose / 4K code / 32K / 64K / 128K / 256K (decode
+  path unchanged in M6/M7; 1–3% delta is run variance); Track 3 locked
+  `llama.cpp b13735` baseline: plain fp16 KV 25.34 → 22.37 tok/s across
+  identical wt2 slices 4K–128K.
+- **DFlash-2 + Suffix speculative decode (gen 256, M6/M7 default):** **82.75
+  tok/s** (4K prose), **111.10** (4K code), **111.69** (32K), **101.78** (64K),
+  **35.94** (128K, **+30.9%** vs M5), **27.73** (256K, **+13.3%** vs M5);
+  exact-lossless against the target verify kernel, byte-identical to M5 spec
+  at 4K–64K and 256K (see QUALITY.md for the 128K near-tie note and the
+  controlled same-tail 32K–256K scaling table in BENCHMARKS.md §8.4). Track 3
+  charts published; same-prompt `llama.cpp b13735` DFlash-2: 29.93 → 29.23
+  tok/s (wt2 4K–128K), 59.80 (4K prose), 151.81 (4K code) — prompt-dependent.
+- **M=16 verify step:** **84.6 / 88.1 / 103.3 / 124.0 ms** at 4K (wt2_4096) /
+  32K / 128K / 256K (`k8v4rot`, fsr body verify GEMM + kvv2 verify attention;
+  fsr is the only shipped verify GEMM — the slower M5 Way-2 and M6 fv16
+  kernels were removed in M7; M8 revalidated greedy parity; kvv2 is the default after the M6 A/B, 16/16
+  parity).
+- **Quality:** WikiText-2 matched-slice PPL **6.986003** (`fp16`) / **6.992948**
+  (`k8v4rot`) vs `llama.cpp b13735` oracle 6.9891 (gate ≤ 7.0091; FP16 fallback
+  6.988018 / 6.993212); teacher-forced **63/63** top-1 (`fp16` protocol);
+  `det_2x = True`; NIAH **9/9** (4K/64K/128K × 10/50/90% depths); **0 ptxas
+  spills** (1,542 records, 7 targets, final M8 clean build; down from 1,758
+  after removing dead verify headers); live `:8090` UX E2E 54/54 checks PASS;
+  `llama.cpp b13735` baseline 35/35 cells, 4K–128K fits 16 GB (max 14,329 MiB).
+- Full measurement context: [BENCHMARKS.md](BENCHMARKS.md) (Track 3) and
+  [QUALITY.md](QUALITY.md).
+
+## 7. Downloader modes
 
 `./scripts/download_models.sh` supports multiple modes in one invocation:
 
@@ -263,6 +391,8 @@ M5_QUANT=iq3xxs ./scripts/start_m5_server.sh   # served model id: nemochonk, 127
 | `m5-iq3s` | IQ3_S GGUF + Pixtral Q8_0 mmproj (+ sidecar if generator exists) |
 | `m5-iq3xxs` | IQ3_XXS GGUF + Pixtral Q8_0 mmproj (+ sidecar if generator exists) |
 | `m5-extras` | MXFP4 MTP drafter + Pixtral Q8_0 mmproj (+ sidecars for any downloaded M5 GGUFs) |
+| `mg` | Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS GGUF + DFlash-2 Q4_K drafter |
+| `mg-vision` | Muse Glimmer 1.5 30B Q8_0 vision mmproj (dynamic 0 MiB idle) |
 | `all` | Everything above, once |
 
 Options: `--models-dir DIR` (default `$CITRUS_MODELS_DIR` or `<repo>/models`),
@@ -271,7 +401,7 @@ Options: `--models-dir DIR` (default `$CITRUS_MODELS_DIR` or `<repo>/models`),
 `CITRUS_FORCE_DOWNLOAD=1`, `CITRUS_SKIP_SIDECAR=1`, `CITRUS_SIDECAR_THREADS`
 (default 8).
 
-## 7. Model requirements at a glance
+## 8. Model requirements at a glance
 
 | | Qwen4 Q3_K | Qwen4 EXL3 | Mistral 5 IQ3_S | Mistral 5 IQ3_XXS |
 |---|---|---|---|---|
@@ -283,6 +413,11 @@ Options: `--models-dir DIR` (default `$CITRUS_MODELS_DIR` or `<repo>/models`),
 | Speculative drafters | DFlash2 + suffix; MTP | DFlash2 + suffix; MTP | MXFP4 MTP-3 + suffix | Shared MTP-3 + suffix |
 | KV default | `k6v4rot` | `k6v4rot` | `k8v4rot` | `k8v4rot` |
 | Launcher | `start_citrus_server.sh q3k` | `start_citrus_server.sh exl3` | `start_m5_server.sh` | `M5_QUANT=iq3xxs start_m5_server.sh` |
+
+*Muse Glimmer 1.5 30B (graduated v1.1): ~17 GB disk (12.63 GB main + 1.88 GB
+DFlash-2 + 2.06 GB mmproj), 16 GB VRAM / 8 GB host RAM minimum (64K–256K
+measured), default `max_ctx` 65,536, `k8v4rot` KV, launcher
+`scripts/start_mg_server.sh` — see Section 6.*
 
 ### Minimum VRAM + Host RAM by context window (`64K / 128K / 200K / 256K`)
 
@@ -313,7 +448,7 @@ benchmarked in this repository, while Qwen4 Q3_K with speculative decoding
 and `k6v4rot` already keeps 256/256 hot experts resident on 16 GB. Smaller
 8–12 GB cards are not primary targets; Blackwell and Hopper are untested.
 
-## 8. Licensing
+## 9. Licensing
 
 - Qwen4-35B-A3B base weights, Qwen4 EXL3 and the Qwen4 tokenizer are published
   under the upstream model licenses (see each Hugging Face repository).
@@ -323,6 +458,10 @@ and `k6v4rot` already keeps 256/256 hot experts resident on 16 GB. Smaller
 - Mistral 5 Nano / NemoChonk base model and its GSQ-RCO quantizations,
   MXFP4 MTP drafter and Pixtral mmprojs are distributed under the Mistral 5
   Ecosystem Open Weight License (see the Hugging Face repositories).
+- Muse Glimmer 1.5 30B base model, GSQ-RCO `IQ3_XXS` GGUF, DFlash-2 drafter and
+  Q8_0 `mmproj` are distributed under their Hugging Face repository license
+  terms (see `meta-models/Muse-Glimmer-1.5-30B` and
+  `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF`).
 - The Mistral 5 host-down sidecar is generated locally from the model weights
   and is derivative data under the same license; it is not included in this
   repository.
