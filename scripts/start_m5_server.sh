@@ -12,6 +12,10 @@ PORT="${M5_PORT:-${CITRUS_PORT:-8080}}"
 QUANT="${M5_QUANT:-iq3s}"
 KV_MODE="${M5_KV_MODE:-k8v4rot}"
 NO_DASHBOARD="${CITRUS_NO_DASHBOARD:-0}"
+API_KEY="${M5_API_KEY:-}"
+IMAGE_ROOT="${M5_IMAGE_ROOT:-${CITRUS_IMAGE_ROOT:-}}"
+CORS_ORIGIN="${CITRUS_CORS_ORIGIN:-}"
+ALLOW_HOSTS=()
 
 usage() {
   cat <<EOF
@@ -28,6 +32,10 @@ Options:
                      (default: \$M5_QUANT or iq3s)
   --host HOST        Listen address (default: 127.0.0.1; use 0.0.0.0 for LAN)
   --port PORT        Listen port (default: 8080)
+  --api-key KEY      Require Authorization: Bearer KEY for /v1/*
+  --image-root DIR   Allow local image paths strictly inside DIR (default: off)
+  --cors-origin ORIG Opt-in CORS origin (or '*' wildcard; default: no CORS)
+  --allow-host HOST  Extra allowed HTTP Host header (repeatable)
   --no-dashboard     Do not attach tools/citrus_monitor.py on a TTY
   -h, --help         Show this help and exit
 
@@ -35,6 +43,7 @@ Environment:
   M5_QUANT=iq3s|iq3xxs, M5_MODEL, M5_SIDECAR, M5_MTP, M5_MMPROJ,
   M5_HOST, M5_PORT, M5_MAX_CTX (default 204800), M5_BATCH_PREFILL_MAX
   (default 256), M5_GPU_SUFFIX_MAX (default 64), M5_API_KEY,
+  M5_IMAGE_ROOT / CITRUS_IMAGE_ROOT, CITRUS_CORS_ORIGIN,
   M5_OMP_NUM_THREADS (default 8), M5_HOST_POOL (default 0),
   M5_HOST_SPIN_US (default 0), M5_HOST_PIN (default 1),
   M5_TWO_STREAM (default 1), M5_KV_MODE (default k8v4rot;
@@ -119,6 +128,42 @@ while [[ $# -gt 0 ]]; do
       PORT="${1#*=}"
       shift
       ;;
+    --api-key)
+      need_value "$@"
+      API_KEY="$2"
+      shift 2
+      ;;
+    --api-key=*)
+      API_KEY="${1#*=}"
+      shift
+      ;;
+    --image-root)
+      need_value "$@"
+      IMAGE_ROOT="$2"
+      shift 2
+      ;;
+    --image-root=*)
+      IMAGE_ROOT="${1#*=}"
+      shift
+      ;;
+    --cors-origin)
+      need_value "$@"
+      CORS_ORIGIN="$2"
+      shift 2
+      ;;
+    --cors-origin=*)
+      CORS_ORIGIN="${1#*=}"
+      shift
+      ;;
+    --allow-host)
+      need_value "$@"
+      ALLOW_HOSTS+=("$2")
+      shift 2
+      ;;
+    --allow-host=*)
+      ALLOW_HOSTS+=("${1#*=}")
+      shift
+      ;;
     *)
       echo "error: unknown argument: $1" >&2
       usage >&2
@@ -171,7 +216,6 @@ MMPROJ_BF16="mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf"
 MAX_CTX="${M5_MAX_CTX:-204800}"
 BATCH_PREFILL_MAX="${M5_BATCH_PREFILL_MAX:-256}"
 GPU_SUFFIX_MAX="${M5_GPU_SUFFIX_MAX:-64}"
-API_KEY="${M5_API_KEY:-}"
 OMP_NUM_THREADS="${M5_OMP_NUM_THREADS:-8}"
 HOST_POOL="${M5_HOST_POOL:-0}"
 HOST_SPIN_US="${M5_HOST_SPIN_US:-0}"
@@ -389,10 +433,19 @@ else
   echo "  Download it with ./scripts/download_models.sh m5-extras, or set M5_MMPROJ." >&2
 fi
 
-API_ARGS=()
+SECURITY_ARGS=()
 if [[ -n "$API_KEY" ]]; then
-  API_ARGS=(--api-key "$API_KEY")
+  SECURITY_ARGS+=(--api-key "$API_KEY")
 fi
+if [[ -n "$IMAGE_ROOT" ]]; then
+  SECURITY_ARGS+=(--image-root "$IMAGE_ROOT")
+fi
+if [[ -n "$CORS_ORIGIN" ]]; then
+  SECURITY_ARGS+=(--cors-origin "$CORS_ORIGIN")
+fi
+for allowed_host in "${ALLOW_HOSTS[@]}"; do
+  SECURITY_ARGS+=(--allow-host "$allowed_host")
+done
 
 ARGS=(
   --model "$MODEL"
@@ -405,7 +458,7 @@ ARGS=(
   --kv-mode "$KV_MODE"
   --batch-prefill-max "$BATCH_PREFILL_MAX"
   --gpu-suffix-max "$GPU_SUFFIX_MAX"
-  "${API_ARGS[@]}"
+  "${SECURITY_ARGS[@]}"
   --default-max-tokens "$DEFAULT_MAX_TOKENS"
 )
 

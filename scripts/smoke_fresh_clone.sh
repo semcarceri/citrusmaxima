@@ -120,6 +120,7 @@ if [[ "$WITH_HOST_TESTS" == "1" ]]; then
     src/server/tokenizer.cpp \
     src/server/prefix_anchor_cache.cpp \
     src/server/http_server.cpp \
+    src/vision/image_io.cpp \
     -o "$out_dir/citrus_server_host_test"
   server_out="$("$out_dir/citrus_server_host_test" --tiktoken bench/tiktoken.model 2>&1)"
   printf '%s\n' "$server_out"

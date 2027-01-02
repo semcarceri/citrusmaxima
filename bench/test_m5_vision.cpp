@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <thread>
@@ -68,6 +69,7 @@ void print_usage(const char* argv0) {
                  "  --selftest                 host unit checks (resize plan, prompt expansion)\n"
                  "  --image PATH               encode image file (PNG/JPEG/BMP/PNM)\n"
                  "  --image-ref REF            encode via decode_image_ref (path/data-URI/base64)\n"
+                 "  --image-root DIR           allow local --image-ref paths strictly inside DIR\n"
                  "  --w N --h N                synthetic RGB image dimensions\n"
                  "  --dump-emb PATH            write F32 embeddings [rows][3072]\n"
                  "  --dump-meta PATH           write JSON metadata (dims/grid/rows/peak)\n"
@@ -222,7 +224,7 @@ int main(int argc, char** argv) {
     bool do_validate = false, do_selftest = false, do_vram = false, do_det2x = false;
     bool do_bench_suite = false, json_out = false, verbose = false, f32ref = false;
     bool borrow_scratch = false;
-    std::string image_path, image_ref, dump_emb, dump_meta;
+    std::string image_path, image_ref, image_root, dump_emb, dump_meta;
     std::string dump_resized, dump_resized_raw;
     int w = 0, h = 0;
     int warm_runs = 1;
@@ -242,6 +244,7 @@ int main(int argc, char** argv) {
         else if (a == "--selftest") do_selftest = true;
         else if (a == "--image") image_path = need("--image");
         else if (a == "--image-ref") image_ref = need("--image-ref");
+        else if (a == "--image-root") image_root = need("--image-root");
         else if (a == "--w") w = std::atoi(need("--w").c_str());
         else if (a == "--h") h = std::atoi(need("--h").c_str());
         else if (a == "--dump-emb") dump_emb = need("--dump-emb");
@@ -367,7 +370,20 @@ int main(int argc, char** argv) {
         }
         if (!image_ref.empty()) {
             q4::vision::rgb_image im;
-            if (!q4::vision::decode_image_ref(image_ref, im, err)) {
+            // Standalone CLI test: if a local --image-ref file is given without
+            // --image-root, scope an explicit root to that file's parent dir.
+            if (image_root.empty() && image_ref.rfind("data:", 0) != 0 &&
+                image_ref.rfind("http://", 0) != 0 && image_ref.rfind("https://", 0) != 0) {
+                std::string p = image_ref.rfind("file://", 0) == 0 ? image_ref.substr(7) : image_ref;
+                std::error_code ec;
+                const auto parent = std::filesystem::path(p).parent_path();
+                if (!p.empty() && std::filesystem::is_regular_file(
+                                      std::filesystem::canonical(p, ec), ec)) {
+                    const auto root = parent.empty() ? std::filesystem::path(".") : parent;
+                    image_root = std::filesystem::canonical(root, ec).string();
+                }
+            }
+            if (!q4::vision::decode_image_ref(image_ref, im, err, image_root)) {
                 std::fprintf(stderr, "decode ref failed: %s\n", err.c_str());
                 return false;
             }

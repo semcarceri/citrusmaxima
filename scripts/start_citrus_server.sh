@@ -12,6 +12,10 @@ PORT="${CITRUS_PORT:-8088}"
 MODE="q3k"
 NO_DASHBOARD="${CITRUS_NO_DASHBOARD:-0}"
 DRAFTER="${CITRUS_DRAFTER:-dflash2+suffix}"
+API_KEY="${Q4_API_KEY:-}"
+IMAGE_ROOT="${Q4_IMAGE_ROOT:-}"
+CORS_ORIGIN="${CITRUS_CORS_ORIGIN:-}"
+ALLOW_HOSTS=()
 
 usage() {
   cat <<EOF
@@ -30,6 +34,10 @@ Options:
   --port PORT        Listen port (default: 8088)
   --drafter MODE     none | dflash2 | dflash2+suffix | mtp
                      (default: dflash2+suffix; falls back to none if DFlash2 is missing)
+  --api-key KEY      Require Authorization: Bearer KEY for /v1/* and /stats
+  --image-root DIR   Allow local image paths strictly inside DIR (default: off)
+  --cors-origin ORIG Origin opt-in for CORS headers (default: no CORS headers)
+  --allow-host HOST  Extra allowed HTTP Host header (repeatable)
   --no-dashboard     Do not attach tools/citrus_monitor.py on a TTY
   -h, --help         Show this help and exit
 
@@ -38,13 +46,13 @@ Environment:
   CITRUS_DRAFTER, CITRUS_DFLASH2_DIR, CITRUS_BIN, CITRUS_LOG_DIR,
   CITRUS_NO_DASHBOARD=1, CITRUS_TOKENIZER, CITRUS_EXPERT_PROFILE,
   CITRUS_Q3K_MODEL, CITRUS_Q3K_MMPROJ, CITRUS_EXL3_MODEL,
-  CITRUS_MAX_SEQ_LEN
+  CITRUS_MAX_SEQ_LEN, Q4_API_KEY, Q4_IMAGE_ROOT, CITRUS_CORS_ORIGIN
 
 The warm-pomelo dashboard auto-attaches only on an interactive TTY (stdin and
 stdout); press "q" inside it to detach while leaving the server running. On
 non-TTY shells the server starts non-blocking without the dashboard. The
-default bind is 127.0.0.1; Qwen4's OpenAI-compatible endpoint has no built-in
-authentication, so only use --host 0.0.0.0 on a trusted network.
+default bind is 127.0.0.1; set --api-key / Q4_API_KEY before exposing the
+server on a non-loopback address.
 EOF
 }
 
@@ -108,6 +116,42 @@ while [[ $# -gt 0 ]]; do
       ;;
     --drafter=*)
       DRAFTER="${1#*=}"
+      shift
+      ;;
+    --api-key)
+      need_value "$@"
+      API_KEY="$2"
+      shift 2
+      ;;
+    --api-key=*)
+      API_KEY="${1#*=}"
+      shift
+      ;;
+    --image-root)
+      need_value "$@"
+      IMAGE_ROOT="$2"
+      shift 2
+      ;;
+    --image-root=*)
+      IMAGE_ROOT="${1#*=}"
+      shift
+      ;;
+    --cors-origin)
+      need_value "$@"
+      CORS_ORIGIN="$2"
+      shift 2
+      ;;
+    --cors-origin=*)
+      CORS_ORIGIN="${1#*=}"
+      shift
+      ;;
+    --allow-host)
+      need_value "$@"
+      ALLOW_HOSTS+=("$2")
+      shift 2
+      ;;
+    --allow-host=*)
+      ALLOW_HOSTS+=("${1#*=}")
       shift
       ;;
     q3k|exl3)
@@ -244,9 +288,11 @@ HEALTH_URL="http://${HEALTH_HOST}:${PORT}/health"
 MONITOR_URL="http://${HEALTH_HOST}:${PORT}"
 
 case "$HOST" in
-  127.*|::1) ;;
+  127.*|::1|localhost) ;;
   *)
-    echo "[start_citrus_server] WARNING: binding $HOST exposes an unauthenticated OpenAI-compatible endpoint; use 127.0.0.1 unless you trust the network." >&2
+    if [[ -z "$API_KEY" ]]; then
+      echo "[start_citrus_server] WARNING: binding $HOST without Q4_API_KEY / --api-key exposes an unauthenticated OpenAI-compatible endpoint; use 127.0.0.1 unless you trust the network." >&2
+    fi
     ;;
 esac
 
@@ -347,6 +393,20 @@ else
   export Q4_ELASTIC_KV=1
 fi
 
+SECURITY_ARGS=()
+if [[ -n "$API_KEY" ]]; then
+  SECURITY_ARGS+=(--api-key "$API_KEY")
+fi
+if [[ -n "$IMAGE_ROOT" ]]; then
+  SECURITY_ARGS+=(--image-root "$IMAGE_ROOT")
+fi
+if [[ -n "$CORS_ORIGIN" ]]; then
+  SECURITY_ARGS+=(--cors-origin "$CORS_ORIGIN")
+fi
+for allowed_host in "${ALLOW_HOSTS[@]}"; do
+  SECURITY_ARGS+=(--allow-host "$allowed_host")
+done
+
 ARGS=(
   --host "$HOST"
   --port "$PORT"
@@ -362,6 +422,7 @@ ARGS=(
   "${ELASTIC_ARGS[@]}"
   --prefix-anchors 8
   --served-model-name "$SERVED_NAME"
+  "${SECURITY_ARGS[@]}"
 )
 
 echo "[start_citrus_server] launching mode=$MODE drafter=$DRAFTER host=$HOST port=$PORT log=$LOG"

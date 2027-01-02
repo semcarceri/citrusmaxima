@@ -21,6 +21,7 @@
 #include "mg/mg_dflash.h"
 #include "mg/mg_gpu.h"
 #include "mg/mg_model.h"
+#include "common/http_security.h"
 #include "mg/mg_server_core.h"
 #include "mg/mg_spec.h"
 #include "mg/mg_suffix.h"
@@ -118,6 +119,9 @@ struct MgServerOptions {
     int max_ctx = 65536;
     std::string kv_mode = "k8v4rot";
     std::string api_key;
+    std::string image_root;
+    std::string cors_origin;
+    std::vector<std::string> allowed_hosts;
     std::string served_model = "muse-glimmer-1.5-30b";
     std::string reasoning_effort = "xhigh";
     std::string cutoff_date = "2026-02-28";
@@ -165,6 +169,9 @@ void print_usage(const char* argv0) {
         "  --adaptive-t             confidence-gated adaptive verify T (M6 default)\n"
         "  --no-adaptive-t          fixed T=16 speculative verify (M5 behaviour)\n"
         "  --api-key KEY            Require Authorization: Bearer KEY for /v1/*\n"
+        "  --image-root DIR         Allow local image paths strictly inside DIR (default: off)\n"
+        "  --cors-origin ORIGIN     Opt-in CORS origin (or '*' wildcard; default: no CORS)\n"
+        "  --allow-host HOST        Extra allowed HTTP Host header (repeatable)\n"
         "  --default-max-tokens N   Default max_tokens for chat/completions\n"
         "  --reasoning-effort E     low|medium|high|xhigh (default xhigh)\n"
         "  --cutoff-date YYYY-MM-DD Override template knowledge cutoff date\n"
@@ -176,6 +183,8 @@ void print_usage(const char* argv0) {
 
 bool parse_options(int argc, char** argv, MgServerOptions& o, std::string& err) {
     bool saw_s8 = false, saw_fp16 = false;
+    if (const char* env = std::getenv("MG_API_KEY")) o.api_key = env;
+    if (const char* env = std::getenv("CITRUS_CORS_ORIGIN")) o.cors_origin = env;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -220,6 +229,9 @@ bool parse_options(int argc, char** argv, MgServerOptions& o, std::string& err) 
         } else if (a == "--no-adaptive-t") {
             o.adaptive_t = false;
         } else if (a == "--api-key") o.api_key = next();
+        else if (a == "--image-root") o.image_root = next();
+        else if (a == "--cors-origin") o.cors_origin = next();
+        else if (a == "--allow-host") o.allowed_hosts.push_back(next());
         else if (a == "--default-max-tokens") o.default_max_tokens = std::atoi(next().c_str());
         else if (a == "--reasoning-effort") o.reasoning_effort = next();
         else if (a == "--cutoff-date") o.cutoff_date = next();
@@ -264,6 +276,16 @@ bool parse_options(int argc, char** argv, MgServerOptions& o, std::string& err) 
         err = "invalid --reasoning-effort (low|medium|high|xhigh)";
         return false;
     }
+    if (!o.cors_origin.empty() && !q4::http_security::header_value_safe(o.cors_origin)) {
+        err = "--cors-origin must be a safe non-empty header value";
+        return false;
+    }
+    for (const auto& ah : o.allowed_hosts) {
+        if (!q4::http_security::header_value_safe(ah)) {
+            err = "--allow-host must be a safe non-empty host value";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -283,6 +305,13 @@ struct HttpRequest {
             if (mg::srv::lower_ascii(kv.first) == want) return kv.second;
         }
         return std::string();
+    }
+    bool has_header(std::string_view name) const {
+        const std::string want = mg::srv::lower_ascii(name);
+        for (const auto& kv : headers) {
+            if (mg::srv::lower_ascii(kv.first) == want) return true;
+        }
+        return false;
     }
 };
 
@@ -314,7 +343,10 @@ bool peer_closed_fd(int fd) {
 
 class HttpResponder {
 public:
-    explicit HttpResponder(int fd) : fd_(fd) {}
+    explicit HttpResponder(int fd, std::string cors_origin = {},
+                           std::string request_origin = {})
+        : fd_(fd), cors_origin_(std::move(cors_origin)),
+          request_origin_(std::move(request_origin)) {}
     bool responded() const { return responded_; }
     bool client_closed() const { return fd_ >= 0 && peer_closed_fd(fd_); }
 
@@ -325,15 +357,19 @@ public:
         std::string h = "HTTP/1.1 " + std::to_string(status) + " " + reason(status) +
                         "\r\nContent-Type: " + ctype +
                         "\r\nContent-Length: " + std::to_string(body.size()) +
-                        "\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n" +
-                        extra_headers + "\r\n";
+                        "\r\nConnection: close\r\n" + extra_headers;
+        q4::http_security::append_cors_headers(h, cors_origin_, request_origin_, false);
+        h += "\r\n";
         return write_all_fd(fd_, h.data(), h.size()) &&
                write_all_fd(fd_, body.data(), body.size());
     }
-    bool send_json(int status, const Json& j) {
-        return send_raw(status, q4::server::dump_json(j), "application/json; charset=utf-8");
+    bool send_json(int status, const Json& j, const std::string& extra_headers = "") {
+        return send_raw(status, q4::server::dump_json(j),
+                        "application/json; charset=utf-8", extra_headers);
     }
-    bool send_error(int status, const std::string& message, const char* type = "invalid_request_error") {
+    bool send_error(int status, const std::string& message,
+                    const char* type = "invalid_request_error",
+                    const std::string& extra_headers = "") {
         Json root = Json::object();
         Json e = Json::object();
         e.set("message", Json::str(message));
@@ -341,30 +377,28 @@ public:
         e.set("param", Json::null());
         e.set("code", Json::null());
         root.set("error", std::move(e));
-        return send_json(status, root);
+        return send_json(status, root, extra_headers);
     }
     bool send_no_content() {
         if (responded_) return false;
         responded_ = true;
-        static const char* k =
-            "HTTP/1.1 204 No Content\r\nConnection: close\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\r\n";
-        return write_all_fd(fd_, k, std::strlen(k));
+        std::string h = "HTTP/1.1 204 No Content\r\nConnection: close\r\n";
+        q4::http_security::append_cors_headers(h, cors_origin_, request_origin_, true);
+        h += "\r\n";
+        return write_all_fd(fd_, h.data(), h.size());
     }
     bool start_sse() {
         if (responded_) return false;
         responded_ = true;
         streaming_ = true;
-        static const char* k =
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/event-stream; charset=utf-8\r\n"
-            "Cache-Control: no-cache\r\n"
-            "Transfer-Encoding: chunked\r\n"
-            "Connection: close\r\n"
-            "Access-Control-Allow-Origin: *\r\n\r\n";
-        return write_all_fd(fd_, k, std::strlen(k));
+        std::string h = "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: text/event-stream; charset=utf-8\r\n"
+                        "Cache-Control: no-cache\r\n"
+                        "Transfer-Encoding: chunked\r\n"
+                        "Connection: close\r\n";
+        q4::http_security::append_cors_headers(h, cors_origin_, request_origin_, false);
+        h += "\r\n";
+        return write_all_fd(fd_, h.data(), h.size());
     }
     bool write_chunk(std::string_view payload) {
         if (!streaming_) return false;
@@ -393,6 +427,7 @@ private:
             case 204: return "No Content";
             case 400: return "Bad Request";
             case 401: return "Unauthorized";
+            case 403: return "Forbidden";
             case 404: return "Not Found";
             case 405: return "Method Not Allowed";
             case 413: return "Payload Too Large";
@@ -403,6 +438,8 @@ private:
         }
     }
     int fd_ = -1;
+    std::string cors_origin_;
+    std::string request_origin_;
     bool responded_ = false;
     bool streaming_ = false;
     bool finished_ = false;
@@ -951,7 +988,7 @@ bool collect_image_refs(const Json& messages, std::vector<std::string>& refs,
             }
             if (ref.empty()) ref = part.get_string("url");
             if (ref.empty()) {
-                err = "image content part missing url (expected data: URI, local path or base64)";
+                err = "image content part missing url (expected data: URI or base64)";
                 return false;
             }
             refs.push_back(std::move(ref));
@@ -1632,11 +1669,7 @@ public:
 
 private:
     bool check_auth(const HttpRequest& req) const {
-        if (opts_.api_key.empty()) return true;
-        const std::string auth = req.header("authorization");
-        if (auth.size() <= 7) return false;
-        if (mg::srv::lower_ascii(auth.substr(0, 7)) != "bearer ") return false;
-        return auth.substr(7) == opts_.api_key;
+        return q4::http_security::bearer_authorized(req.header("authorization"), opts_.api_key);
     }
 
     Json health_json() const {
@@ -1969,7 +2002,14 @@ private:
             r.send_error(400, err);
             return;
         }
-        HttpResponder resp(fd);
+        HttpResponder resp(fd, opts_.cors_origin, req.header("Origin"));
+        if (!q4::http_security::host_header_allowed(req.header("Host"),
+                                                    req.has_header("Host"), opts_.host,
+                                                    opts_.allowed_hosts)) {
+            stats_.errors.fetch_add(1);
+            resp.send_error(403, "forbidden host header");
+            return;
+        }
         if (req.method == "OPTIONS") {
             resp.send_no_content();
             return;
@@ -1980,7 +2020,7 @@ private:
         } else if (!check_auth(req)) {
             stats_.errors.fetch_add(1);
             resp.send_error(401, "invalid or missing Authorization: Bearer API key",
-                            "authentication_error");
+                            "authentication_error", "WWW-Authenticate: Bearer\r\n");
             return;
         }
         if (req.path == "/health" && req.method == "GET") {
@@ -2203,7 +2243,8 @@ private:
                 mg::vision::MkVisionEncodeResult enc;
                 std::string verr;
                 const double te0 = now_s();
-                if (!encp || !encp->encode_image_ref(image_refs[i], enc, verr)) {
+                if (!encp || !encp->encode_image_ref(image_refs[i], enc, verr,
+                                                     opts_.image_root)) {
                     stats_.errors.fetch_add(1);
                     resp.send_error(400, "image encode (" + std::to_string(i) + "): " +
                                              (verr.empty() ? "failed" : verr));

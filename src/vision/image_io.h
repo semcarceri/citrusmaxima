@@ -58,10 +58,18 @@ bool base64_decode(const std::string& in, std::vector<uint8_t>& out, std::string
 // Resolves an image reference to the raw encoded image bytes (data URI base64
 // payload, local file contents, or raw base64 payload) without decoding pixels.
 // Used for content-hash vision embedding cache keys.
+//
+// Security policy (fail-closed): local file paths and file:// URLs are refused
+// unless `image_root` is non-empty. When `image_root` is set, both the root and
+// target are canonicalized (all symlinks resolved) and the target must be a
+// regular file strictly inside `image_root`. Data URIs and raw base64 payloads
+// are always accepted. Error strings never echo filesystem paths.
 bool resolve_image_ref_bytes(const std::string& ref, std::vector<uint8_t>& bytes,
-                             std::string& err);
-// Accepts "data:image/...;base64,....", "file://path", a local path, or raw base64.
-bool decode_image_ref(const std::string& ref, rgb_image& out, std::string& err);
+                             std::string& err, const std::string& image_root = "");
+// Accepts "data:image/...;base64,....", a local path/file:// (only under
+// `image_root`), or raw base64.
+bool decode_image_ref(const std::string& ref, rgb_image& out, std::string& err,
+                      const std::string& image_root = "");
 
 // Smart resize (Qwen2VLImageProcessorFast / Qwen4 preprocessor_config.json):
 // factor = patch * merge; double arithmetic, round half to even.

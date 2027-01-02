@@ -6,8 +6,11 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
+#include <string_view>
+#include <system_error>
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_STDIO 1
@@ -149,6 +152,41 @@ int b64_val(unsigned char c) {
     return -1;
 }
 
+bool looks_like_local_path(std::string_view r) {
+    if (r.empty()) return false;
+    if (r.rfind("file://", 0) == 0) return true;
+    if (r.front() == '/' || r.front() == '\\' || r.front() == '~') return true;
+    if (r == "." || r == "..") return true;
+    if (r.size() >= 2 && r[0] == '.' && (r[1] == '/' || r[1] == '\\')) return true;
+    if (r.rfind("..\\", 0) == 0) return true;
+    if (r.find('\\') != std::string_view::npos) return true;
+    // Any character outside the base64 alphabet (plus whitespace) is a strong
+    // path signal: extensions ('.'), drive colons, '-' in names, etc.
+    for (unsigned char c : r) {
+        const bool b64 = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                         (c >= '0' && c <= '9') || c == '+' || c == '/' ||
+                         c == '=' || c == '-' || c == '_' || c == ' ' ||
+                         c == '\n' || c == '\r' || c == '\t';
+        if (!b64) return true;
+    }
+    return false;
+}
+
+bool path_strictly_inside(const std::filesystem::path& root,
+                          const std::filesystem::path& target) {
+    std::error_code ec;
+    const std::filesystem::path rel = target.lexically_relative(root);
+    if (ec || rel.empty() || rel.is_absolute()) return false;
+    bool first = true;
+    for (const auto& comp : rel) {
+        const std::string s = comp.string();
+        if (s.empty() || s == ".") continue;
+        if (s == "..") return false;
+        first = false;
+    }
+    return !first;
+}
+
 }  // namespace
 
 bool decode_image_memory(const uint8_t* data, size_t len, rgb_image& out, std::string& err) {
@@ -178,18 +216,18 @@ bool decode_image_memory(const uint8_t* data, size_t len, rgb_image& out, std::s
 bool decode_image_file(const std::string& path, rgb_image& out, std::string& err) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) {
-        err = "cannot open image: " + path;
+        err = "cannot open image file";
         return false;
     }
     const std::streamoff sz = f.tellg();
     if (sz <= 0) {
-        err = "empty image file: " + path;
+        err = "empty image file";
         return false;
     }
     std::vector<uint8_t> bytes(static_cast<size_t>(sz));
     f.seekg(0);
     if (!f.read(reinterpret_cast<char*>(bytes.data()), sz)) {
-        err = "cannot read image: " + path;
+        err = "cannot read image file";
         return false;
     }
     return decode_image_memory(bytes.data(), bytes.size(), out, err);
@@ -230,11 +268,16 @@ bool base64_decode(const std::string& in, std::vector<uint8_t>& out, std::string
 }
 
 bool resolve_image_ref_bytes(const std::string& ref, std::vector<uint8_t>& bytes,
-                             std::string& err) {
+                             std::string& err, const std::string& image_root) {
     bytes.clear();
-    std::string r = ref;
+    err.clear();
+    const std::string& r = ref;
     if (r.empty()) {
         err = "image reference is empty";
+        return false;
+    }
+    if (r.find('\0') != std::string::npos) {
+        err = "invalid image reference";
         return false;
     }
     if (r.rfind("data:", 0) == 0) {
@@ -251,37 +294,72 @@ bool resolve_image_ref_bytes(const std::string& ref, std::vector<uint8_t>& bytes
         return base64_decode(r.substr(comma + 1), bytes, err);
     }
     if (r.rfind("http://", 0) == 0 || r.rfind("https://", 0) == 0) {
-        err = "http(s) image_url is not supported; pass a data: URI or local file";
+        err = "http(s) image_url is not supported; pass a data: URI";
         return false;
     }
-    if (r.rfind("file://", 0) == 0) r = r.substr(7);
-    {
-        std::ifstream f(r, std::ios::binary | std::ios::ate);
-        if (f) {
-            const std::streamoff sz = f.tellg();
-            if (sz <= 0) {
-                err = "empty image file: " + r;
-                return false;
-            }
-            bytes.resize(static_cast<size_t>(sz));
-            f.seekg(0);
-            if (!f.read(reinterpret_cast<char*>(bytes.data()), sz)) {
-                err = "cannot read image: " + r;
-                bytes.clear();
-                return false;
-            }
-            return true;
+    const bool file_url = r.rfind("file://", 0) == 0;
+    const bool local_path = file_url || looks_like_local_path(r);
+    if (local_path) {
+        if (image_root.empty()) {
+            err = "local image paths are disabled (pass --image-root <dir> to allow)";
+            return false;
         }
+        std::error_code ec;
+        const std::filesystem::path root = std::filesystem::canonical(image_root, ec);
+        if (ec || !std::filesystem::is_directory(root, ec) || ec) {
+            err = "image root is not accessible";
+            return false;
+        }
+        const std::string cand = file_url ? r.substr(7) : r;
+        if (cand.empty()) {
+            err = "invalid image path";
+            return false;
+        }
+        const std::filesystem::path raw_path(cand);
+        const std::filesystem::path target =
+            raw_path.is_absolute() ? raw_path : (root / raw_path);
+        const std::filesystem::path ctarget = std::filesystem::canonical(target, ec);
+        if (ec) {
+            err = "image file not accessible under --image-root";
+            return false;
+        }
+        if (!path_strictly_inside(root, ctarget)) {
+            err = "image path outside allowed --image-root";
+            return false;
+        }
+        if (!std::filesystem::is_regular_file(ctarget, ec) || ec) {
+            err = "image path is not a regular file";
+            return false;
+        }
+        std::ifstream f(ctarget, std::ios::binary | std::ios::ate);
+        if (!f) {
+            err = "cannot open image file";
+            return false;
+        }
+        const std::streamoff sz = f.tellg();
+        if (sz <= 0) {
+            err = "empty image file";
+            return false;
+        }
+        bytes.resize(static_cast<size_t>(sz));
+        f.seekg(0);
+        if (!f.read(reinterpret_cast<char*>(bytes.data()), sz)) {
+            bytes.clear();
+            err = "cannot read image file";
+            return false;
+        }
+        return true;
     }
     // Fall back to raw base64 payload.
     if (base64_decode(ref, bytes, err) && bytes.size() >= 8) return true;
-    err = "cannot resolve image reference (not a data URI, existing file, or base64 image)";
+    err = "cannot resolve image reference (not a data URI, allowed file, or base64 image)";
     return false;
 }
 
-bool decode_image_ref(const std::string& ref, rgb_image& out, std::string& err) {
+bool decode_image_ref(const std::string& ref, rgb_image& out, std::string& err,
+                      const std::string& image_root) {
     std::vector<uint8_t> bytes;
-    if (!resolve_image_ref_bytes(ref, bytes, err)) return false;
+    if (!resolve_image_ref_bytes(ref, bytes, err, image_root)) return false;
     return decode_image_memory(bytes.data(), bytes.size(), out, err);
 }
 

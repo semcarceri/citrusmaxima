@@ -9,7 +9,7 @@ CitrusMaxima ships three dependency-free OpenAI-compatible HTTP servers:
 | Default endpoint | `http://127.0.0.1:8088` | `http://127.0.0.1:8080` | `http://127.0.0.1:8090` |
 | Served model id(s) | `qwen4-35b-a3b` (Q3_K, 262,144 ctx), `qwen4-35b-a3b-exl3` (EXL3, 131,072 ctx) | `nemochonk` (IQ3_S / IQ3_XXS, 204,800 ctx) | `muse-glimmer-1.5-30b` (IQ3_XXS, 65,536 default ctx; measured to 256K) |
 | Default KV mode | `k6v4rot` | `k8v4rot` | `k8v4rot` |
-| Default bind / auth | `127.0.0.1`, no built-in auth | `127.0.0.1`, optional Bearer `M5_API_KEY` (required for non-loopback) | `127.0.0.1`, optional Bearer `MG_API_KEY` (required for non-loopback) |
+| Default bind / auth | `127.0.0.1`, optional Bearer `Q4_API_KEY` | `127.0.0.1`, optional Bearer `M5_API_KEY` (required for non-loopback) | `127.0.0.1`, optional Bearer `MG_API_KEY` (required for non-loopback) |
 | `/stats` `engine` value | `"qwen4"` | `"m5"` | `"mg"` |
 
 All three servers implement the same OpenAI-compatible surface for chat,
@@ -31,49 +31,81 @@ the surface has no Anthropic `/v1/messages` endpoint.
 | `POST` | `/v1/completions` | yes | yes | yes | Raw prompt / token ids |
 | `GET` | `/stats`, `/v1/stats` | yes | yes | yes | Telemetry JSON (dashboard source) |
 | `GET` | `/metrics` | yes | no (404) | yes (subset) | Prometheus text (Qwen4 full set; Muse Glimmer request/token/stop/queue counters + spec/kv gauges) |
-| `OPTIONS` | any path | yes | yes | yes | CORS preflight (`204 No Content`, no auth required) |
+| `OPTIONS` | any path | yes | yes | yes | Preflight (`204 No Content`, no auth; CORS headers only when `--cors-origin` is set) |
 
 ### Authentication & network exposure
 
-- **Default bind is loopback `127.0.0.1`** for all three servers.
-- **Qwen4** has no built-in authentication. `--host 0.0.0.0` exposes an
-  unauthenticated OpenAI-compatible endpoint — only use it on a trusted
-  network (or put an authenticating reverse proxy in front).
-- **Mistral 5** supports optional Bearer authentication:
-  - `--api-key <key>` (launcher: `M5_API_KEY=<key>`, passed as `--api-key`).
-  - When set, `/v1/*` requests must send `Authorization: Bearer <key>`;
-    missing/invalid keys return `401` with `{"error":{"message":"invalid api key","type":"authentication_error"}}`.
-  - `/health` and `/stats` (and `/v1/stats`) remain unauthenticated so local
-    monitoring can poll them.
-  - The launcher refuses a non-loopback `--host` unless `M5_API_KEY` is set.
-    Starting `citrus_m5_server` directly on a non-loopback address without
-    `--api-key` prints a warning.
-- **Muse Glimmer 1.5** uses the same pattern with `MG_API_KEY` /
-  `--api-key` on `citrus_mg_server`; `/health`, `/stats`, `/v1/stats`,
-  `/metrics` and `/v1/models` remain unauthenticated. The launcher refuses a
-  non-loopback `--host` without `MG_API_KEY`.
+- **Default bind is loopback `127.0.0.1`** for all three servers. Optional
+  Bearer authentication is available on all three via `--api-key <key>`; key
+  comparison is constant-time and missing/invalid keys return `401` with
+  `WWW-Authenticate: Bearer` and
+  `{"error":{"message":"invalid api key","type":"authentication_error"}}`.
+- **Qwen4 (`citrus_server`):** `--api-key <key>` or `Q4_API_KEY` (launcher
+  passes `Q4_API_KEY` as `--api-key`). When set, `/v1/*` and `/stats` (and
+  `/v1/stats`) require `Authorization: Bearer <key>`; `/health` and `/metrics`
+  remain unauthenticated. Loopback with no key remains the default so local
+  scripts/benchmarks stay compatible.
+- **Mistral 5 (`citrus_m5_server`):** `--api-key <key>` or `M5_API_KEY`.
+  When set, `/v1/*` requests require `Authorization: Bearer <key>`; `/health`,
+  `/stats` and `/v1/stats` remain unauthenticated so local monitoring can poll
+  them. The launcher refuses a non-loopback `--host` unless `M5_API_KEY` is
+  set; starting the binary directly on a non-loopback address without
+  `--api-key` prints a warning.
+- **Muse Glimmer 1.5 (`citrus_mg_server`):** `--api-key <key>` or
+  `MG_API_KEY`; `/health`, `/stats`, `/v1/stats`, `/metrics` and `/v1/models`
+  remain unauthenticated. The launcher refuses a non-loopback `--host` without
+  `MG_API_KEY`.
 - LAN example (Mistral 5): `M5_API_KEY=<secret> ./scripts/start_m5_server.sh --host 0.0.0.0`
   then clients send `Authorization: Bearer <secret>` (Muse Glimmer:
-  `MG_API_KEY=<secret> ./scripts/start_mg_server.sh --host 0.0.0.0`).
+  `MG_API_KEY=<secret> ./scripts/start_mg_server.sh --host 0.0.0.0`; Qwen4:
+  `Q4_API_KEY=<secret> ./scripts/start_citrus_server.sh --host 0.0.0.0`).
 
-### CORS
+### Host header DNS-rebinding protection
 
-All servers natively support browser cross-origin requests and preflight:
+All three servers validate the HTTP `Host` header (case-insensitive, optional
+`:port`, IPv6 `[addr]` supported) before dispatching any endpoint/OPTIONS:
 
-- Every HTTP response (JSON, SSE streams, errors) includes:
-  - `Access-Control-Allow-Origin: *`
-  - `Access-Control-Allow-Methods: GET, POST, OPTIONS`
-  - `Access-Control-Allow-Headers: Authorization, Content-Type`
-  - `Access-Control-Max-Age: 86400`
-- `OPTIONS <any path>` returns `204 No Content` with those headers and is
-  handled before API-key authentication and route checks, so browser preflight
-  succeeds even when `M5_API_KEY` is enabled.
+- Loopback binds accept only loopback hosts (`localhost`, `127.0.0.1`/`127/8`,
+  `[::1]`) plus explicit `--allow-host <host>` entries.
+- Wildcard binds (`0.0.0.0` / `::`) accept loopback hosts, valid IP literals,
+  and explicit `--allow-host` entries (arbitrary domain names are refused).
+- Specific non-loopback binds accept loopback hosts, the bound host, and
+  explicit `--allow-host` entries.
+- Foreign or missing `Host` headers receive **`403 Forbidden`** with a clean
+  JSON error body (`{"error":{"message":"forbidden host header",...}}`).
+  `--allow-host <host>` is repeatable on all three servers.
+
+### CORS (opt-in)
+
+No CORS headers are emitted by default (including `OPTIONS` preflight).
+
+- Enable with `--cors-origin <origin>` or environment `CITRUS_CORS_ORIGIN` on
+  any of the three servers.
+- A configured exact origin emits `Access-Control-Allow-Origin: <origin>` and
+  `Vary: Origin` only when the request `Origin` matches (or is absent);
+  mismatched `Origin` headers get no `Access-Control-Allow-Origin` header.
+- Explicit `--cors-origin '*'` emits `Access-Control-Allow-Origin: *`.
+- `OPTIONS <any path>` returns `204 No Content` before API-key auth; when CORS
+  is enabled for the request it includes `Access-Control-Allow-Methods`,
+  `Access-Control-Allow-Headers` and `Access-Control-Max-Age: 86400`.
 - For LAN or internet exposure still front the server with an authenticating
-  TLS reverse proxy / gateway; the wildcard CORS policy does not authenticate
-  clients, and `M5_API_KEY` remains required for non-loopback binds.
+  TLS reverse proxy / gateway; CORS does not authenticate clients.
 
-- Vision `image_url` accepts **server-side local paths**. Do not expose local
-  path inputs to untrusted clients; prefer base64 data URIs for remote use.
+### Local image input policy
+
+Vision `image_url` accepts `data:image/...;base64,...` data URIs and raw base64
+payloads everywhere. Local file paths and `file://` URLs are **disabled by
+default** (fail-closed) and return HTTP 400 with no filesystem path echoed in
+the error message.
+
+- Enable local files with `--image-root <dir>` on any of the three servers.
+- Both the root and the target path are canonicalized (all symlinks resolved)
+  before a strict directory-boundary containment check; `..` traversal,
+  symlink escapes, prefix-collision siblings (e.g. `/tmp/img2/x` under
+  `/tmp/img`), missing files and directories are rejected with sanitized errors
+  such as `local image paths are disabled (pass --image-root <dir> to allow)`
+  or `image path outside allowed --image-root`.
+- Remote `http(s)` image URLs are rejected.
 
 ---
 
@@ -143,7 +175,8 @@ entry with `owned_by: "citrusmaxima"`.
   `owned_by` (no `context_length` field).
 
 On Mistral 5 this endpoint requires the Bearer key when `--api-key` is set;
-on Muse Glimmer it remains unauthenticated.
+on Qwen4 it requires the key when `--api-key`/`Q4_API_KEY` is set; on Muse
+Glimmer it remains unauthenticated.
 
 ---
 
@@ -232,11 +265,14 @@ A message `content` array may contain image parts:
 Accepted image references (`image_url` or `image` parts):
 
 - `data:image/...;base64,...` data URIs (must be base64-encoded),
-- a server-side local file path,
-- `file://` URI,
-- raw base64 payload.
+- raw base64 payload,
+- a local file path or `file://` URI **only** when the server is started with
+  `--image-root <dir>` and the canonical path (all symlinks resolved) is a
+  regular file strictly inside `<dir>`.
 
-Remote `http://` / `https://` image URLs are rejected with HTTP 400.
+Remote `http://` / `https://` image URLs are rejected with HTTP 400. Local
+path/file:// requests without `--image-root`, or escaping it, return HTTP 400
+with sanitized error text that never echoes filesystem paths.
 
 Model requirements:
 

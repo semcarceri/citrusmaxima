@@ -267,6 +267,7 @@ add_executable(citrus_server_host_test
   src/server/tokenizer.cpp
   src/server/prefix_anchor_cache.cpp
   src/server/http_server.cpp
+  src/vision/image_io.cpp
 )
 target_include_directories(citrus_server_host_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(citrus_server_host_test PRIVATE ${CITRUS_HOST_CPU_FLAGS})

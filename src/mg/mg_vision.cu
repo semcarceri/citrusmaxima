@@ -2327,9 +2327,9 @@ bool MgVisionEncoder::encode_image_bytes(const uint8_t* data, size_t len,
 
 bool MgVisionEncoder::encode_image_ref(const std::string& ref,
                                        MkVisionEncodeResult& out,
-                                       std::string& err) {
+                                       std::string& err, const std::string& image_root) {
     std::vector<uint8_t> bytes;
-    if (!q4::vision::resolve_image_ref_bytes(ref, bytes, err)) return false;
+    if (!q4::vision::resolve_image_ref_bytes(ref, bytes, err, image_root)) return false;
     return encode_image_bytes(bytes.data(), bytes.size(), out, err);
 }
 
@@ -2344,8 +2344,8 @@ bool decode_image_rgb(const uint8_t* data, size_t len, int& width, int& height,
 }
 
 bool resolve_image_ref(const std::string& ref, std::vector<uint8_t>& raw_bytes,
-                       std::string& err) {
-    return q4::vision::resolve_image_ref_bytes(ref, raw_bytes, err);
+                       std::string& err, const std::string& image_root) {
+    return q4::vision::resolve_image_ref_bytes(ref, raw_bytes, err, image_root);
 }
 
 void mg_vision_cuda_warmup() {

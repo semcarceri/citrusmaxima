@@ -6,11 +6,13 @@
 //     -o /tmp/test_server_host
 // Run from the repository root (or pass --tiktoken <path>).
 
+#include "common/http_security.h"
 #include "server/http_server.h"
 #include "server/json_util.h"
 #include "server/prefix_anchor_cache.h"
 #include "server/sha256.h"
 #include "server/tokenizer.h"
+#include "vision/image_io.h"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -18,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -232,9 +235,28 @@ public:
         err.clear();
         return true;
     }
+    bool prepare_multimodal(const GenRequest& req, MultimodalPrep& out,
+                            std::string& err) override {
+        if (!resolve_image_refs) return IGenerationBackend::prepare_multimodal(req, out, err);
+        out = MultimodalPrep{};
+        out.expanded_tokens = req.prompt_tokens;
+        out.prefix_key = req.prompt_tokens;
+        for (const auto& ref : req.image_refs) {
+            std::vector<uint8_t> raw;
+            std::string rerr;
+            if (!q4::vision::resolve_image_ref_bytes(ref, raw, rerr, image_root)) {
+                err = "vision encode: " + rerr;
+                return false;
+            }
+        }
+        err.clear();
+        return true;
+    }
     bool is_client_error(const std::string&) const override { return fail_client_error; }
 
     IPrefixStateBackend* prefix_state_ = nullptr;
+    bool resolve_image_refs = false;
+    std::string image_root;
     std::vector<uint32_t> next_tokens;
     std::vector<std::vector<uint32_t>> queued_tokens;
     std::vector<int64_t> seed_history;
@@ -277,15 +299,14 @@ struct HttpResp {
     }
 };
 
-void check_cors_headers_impl(const HttpResp& r, int line) {
-    check_impl(r.header("Access-Control-Allow-Origin") == "*", "CORS allow-origin", line);
-    check_impl(r.header("Access-Control-Allow-Methods") == "GET, POST, OPTIONS",
-               "CORS allow-methods", line);
-    check_impl(r.header("Access-Control-Allow-Headers") == "Authorization, Content-Type",
-               "CORS allow-headers", line);
-    check_impl(r.header("Access-Control-Max-Age") == "86400", "CORS max-age", line);
+void check_no_cors_headers_impl(const HttpResp& r, int line) {
+    check_impl(r.header("Access-Control-Allow-Origin").empty(), "no CORS allow-origin", line);
+    check_impl(r.header("Access-Control-Allow-Methods").empty(), "no CORS allow-methods", line);
+    check_impl(r.header("Access-Control-Allow-Headers").empty(), "no CORS allow-headers", line);
+    check_impl(r.header("Access-Control-Max-Age").empty(), "no CORS max-age", line);
+    check_impl(r.header("Vary").empty(), "no CORS Vary", line);
 }
-#define CHECK_CORS(r) check_cors_headers_impl((r), __LINE__)
+#define CHECK_NO_CORS(r) check_no_cors_headers_impl((r), __LINE__)
 
 bool send_all(int fd, const char* data, size_t len) {
     size_t off = 0;
@@ -1766,12 +1787,8 @@ void test_http_framing() {
         CHECK(raw.find("Content-Type: text/event-stream; charset=utf-8\r\n") != std::string::npos);
         CHECK(raw.find("Transfer-Encoding: chunked\r\n") != std::string::npos);
         CHECK(raw.find("Cache-Control: no-cache\r\n") != std::string::npos);
-        CHECK(raw.find("Access-Control-Allow-Origin: *\r\n") != std::string::npos);
-        CHECK(raw.find("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n") !=
-              std::string::npos);
-        CHECK(raw.find("Access-Control-Allow-Headers: Authorization, Content-Type\r\n") !=
-              std::string::npos);
-        CHECK(raw.find("Access-Control-Max-Age: 86400\r\n") != std::string::npos);
+        CHECK(raw.find("Access-Control-Allow-Origin") == std::string::npos);
+        CHECK(raw.find("Vary: Origin") == std::string::npos);
         const size_t hpos = raw.find("\r\n\r\n");
         CHECK(hpos != std::string::npos);
         std::string body;
@@ -1780,16 +1797,15 @@ void test_http_framing() {
         CHECK(body == "data: {\"a\":1}\n\ndata: [DONE]\n\n");
     }
 
-    section("CORS headers: JSON, text, error, 204 preflight");
+    section("CORS headers: disabled by default (opt-in only)");
     {
-        auto has_cors = [](const std::string& raw, const std::string& head) {
+        auto has_no_cors = [](const std::string& raw, const std::string& head) {
             return raw.rfind(head, 0) == 0 &&
-                   raw.find("Access-Control-Allow-Origin: *\r\n") != std::string::npos &&
-                   raw.find("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n") !=
-                       std::string::npos &&
-                   raw.find("Access-Control-Allow-Headers: Authorization, Content-Type\r\n") !=
-                       std::string::npos &&
-                   raw.find("Access-Control-Max-Age: 86400\r\n") != std::string::npos;
+                   raw.find("Access-Control-Allow-Origin") == std::string::npos &&
+                   raw.find("Access-Control-Allow-Methods") == std::string::npos &&
+                   raw.find("Access-Control-Allow-Headers") == std::string::npos &&
+                   raw.find("Access-Control-Max-Age") == std::string::npos &&
+                   raw.find("Vary: Origin") == std::string::npos;
         };
         {
             StringSink s;
@@ -1797,7 +1813,7 @@ void test_http_framing() {
             CHECK(r.send_no_content());
             CHECK(r.responded() && !r.streaming());
             const std::string& raw = s.str();
-            CHECK(has_cors(raw, "HTTP/1.1 204 No Content\r\n"));
+            CHECK(has_no_cors(raw, "HTTP/1.1 204 No Content\r\n"));
             CHECK(raw.find("Content-Length") == std::string::npos);
             const size_t hpos = raw.find("\r\n\r\n");
             CHECK(hpos != std::string::npos && hpos + 4 == raw.size());
@@ -1808,19 +1824,56 @@ void test_http_framing() {
             Json j = Json::object();
             j.set("ok", Json::boolean(true));
             CHECK(r.send_json(200, j));
-            CHECK(has_cors(s.str(), "HTTP/1.1 200 OK\r\n"));
+            CHECK(has_no_cors(s.str(), "HTTP/1.1 200 OK\r\n"));
         }
         {
             StringSink s;
             HttpResponder r(s);
             CHECK(r.send_text(200, "hello"));
-            CHECK(has_cors(s.str(), "HTTP/1.1 200 OK\r\n"));
+            CHECK(has_no_cors(s.str(), "HTTP/1.1 200 OK\r\n"));
         }
         {
             StringSink s;
             HttpResponder r(s);
             CHECK(r.send_error(400, "bad"));
-            CHECK(has_cors(s.str(), "HTTP/1.1 400 Bad Request\r\n"));
+            CHECK(has_no_cors(s.str(), "HTTP/1.1 400 Bad Request\r\n"));
+        }
+        // Opt-in exact origin: emit only for matching Origin (or no Origin).
+        {
+            StringSink s;
+            HttpResponder r(s, "https://allowed.example", "https://allowed.example");
+            Json j = Json::object();
+            j.set("ok", Json::boolean(true));
+            CHECK(r.send_json(200, j));
+            const std::string& raw = s.str();
+            CHECK(raw.find("Access-Control-Allow-Origin: https://allowed.example\r\n") !=
+                  std::string::npos);
+            CHECK(raw.find("Vary: Origin\r\n") != std::string::npos);
+        }
+        {
+            StringSink s;
+            HttpResponder r(s, "https://allowed.example", "https://evil.example");
+            Json j = Json::object();
+            j.set("ok", Json::boolean(true));
+            CHECK(r.send_json(200, j));
+            const std::string& raw = s.str();
+            CHECK(raw.find("Access-Control-Allow-Origin") == std::string::npos);
+            CHECK(raw.find("Vary: Origin\r\n") != std::string::npos);
+        }
+        // Explicit wildcard opt-in emits '*' plus preflight allow headers.
+        {
+            StringSink s;
+            HttpResponder r(s, "*", "https://any.example");
+            CHECK(r.send_no_content());
+            const std::string& raw = s.str();
+            CHECK(raw.rfind("HTTP/1.1 204 No Content\r\n", 0) == 0);
+            CHECK(raw.find("Access-Control-Allow-Origin: *\r\n") != std::string::npos);
+            CHECK(raw.find("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n") !=
+                  std::string::npos);
+            CHECK(raw.find("Access-Control-Allow-Headers: Authorization, Content-Type\r\n") !=
+                  std::string::npos);
+            CHECK(raw.find("Access-Control-Max-Age: 86400\r\n") != std::string::npos);
+            CHECK(raw.find("Vary: Origin\r\n") != std::string::npos);
         }
     }
 
@@ -1850,6 +1903,155 @@ void test_http_framing() {
         HttpRequest req;
         CHECK(!parse_http_request("GET /x HTTP/1.1\r\nBadHeader\r\n\r\n", req, err));
     }
+}
+
+void test_http_security() {
+    using namespace q4::http_security;
+    section("http_security: Host validation, opt-in CORS, constant-time auth");
+    const std::vector<std::string> none;
+    // Loopback bind accepts only loopback hosts plus explicit --allow-host.
+    CHECK(host_header_allowed("localhost", true, "127.0.0.1", none));
+    CHECK(host_header_allowed("localhost:8088", true, "127.0.0.1", none));
+    CHECK(host_header_allowed("LOCALHOST:8088", true, "127.0.0.1", none));
+    CHECK(host_header_allowed("127.0.0.1:8088", true, "127.0.0.1", none));
+    CHECK(host_header_allowed("[::1]:8088", true, "127.0.0.1", none));
+    CHECK(host_header_allowed("::1", true, "127.0.0.1", none));
+    CHECK(!host_header_allowed("evil.com", true, "127.0.0.1", none));
+    CHECK(!host_header_allowed("evil.com:8088", true, "127.0.0.1", none));
+    CHECK(!host_header_allowed("127.0.0.1.evil.com", true, "127.0.0.1", none));
+    CHECK(!host_header_allowed("localhost", false, "127.0.0.1", none));
+    CHECK(!host_header_allowed("localhost:abc", true, "127.0.0.1", none));
+    CHECK(!host_header_allowed("localhost:99999", true, "127.0.0.1", none));
+    CHECK(!host_header_allowed("evil.com/path", true, "127.0.0.1", none));
+    CHECK(host_header_allowed("api.local.test:8088", true, "127.0.0.1", {"api.local.test"}));
+    // Wildcard bind accepts valid IP literals + loopback + explicit allow-host.
+    CHECK(host_header_allowed("192.168.1.5:8088", true, "0.0.0.0", none));
+    CHECK(host_header_allowed("[fe80::1]:8088", true, "::", none));
+    CHECK(host_header_allowed("localhost", true, "0.0.0.0", none));
+    CHECK(!host_header_allowed("evil.example", true, "0.0.0.0", none));
+    CHECK(host_header_allowed("dev.example", true, "0.0.0.0", {"dev.example"}));
+    // Specific non-loopback bind accepts loopback + bound host + allow-host.
+    CHECK(host_header_allowed("192.168.1.10:8088", true, "192.168.1.10", none));
+    CHECK(host_header_allowed("localhost:8088", true, "192.168.1.10", none));
+    CHECK(!host_header_allowed("192.168.1.11:8088", true, "192.168.1.10", none));
+    CHECK(!host_header_allowed("evil.example", true, "192.168.1.10", none));
+    CHECK(host_header_allowed("dev.example", true, "192.168.1.10", {"dev.example"}));
+
+    // CORS: disabled emits nothing; configured exact origin only for match;
+    // explicit '*' emits wildcard plus preflight headers.
+    std::string hdr;
+    append_cors_headers(hdr, "", "https://any.example", true);
+    CHECK(hdr.empty());
+    append_cors_headers(hdr, "https://ok.example", "https://ok.example", false);
+    CHECK(hdr.find("Access-Control-Allow-Origin: https://ok.example\r\n") != std::string::npos);
+    CHECK(hdr.find("Vary: Origin\r\n") != std::string::npos);
+    CHECK(hdr.find("Access-Control-Allow-Methods") == std::string::npos);
+    hdr.clear();
+    append_cors_headers(hdr, "https://ok.example", "https://evil.example", false);
+    CHECK(hdr.find("Access-Control-Allow-Origin") == std::string::npos);
+    CHECK(hdr.find("Vary: Origin\r\n") != std::string::npos);
+    hdr.clear();
+    append_cors_headers(hdr, "*", "https://x.example", true);
+    CHECK(hdr.find("Access-Control-Allow-Origin: *\r\n") != std::string::npos);
+    CHECK(hdr.find("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n") != std::string::npos);
+    CHECK(hdr.find("Access-Control-Allow-Headers: Authorization, Content-Type\r\n") !=
+          std::string::npos);
+    CHECK(hdr.find("Access-Control-Max-Age: 86400\r\n") != std::string::npos);
+
+    // Constant-time key comparison + Bearer parsing.
+    CHECK(constant_time_equal("abc", "abc"));
+    CHECK(!constant_time_equal("abc", "abd"));
+    CHECK(!constant_time_equal("abc", "ab"));
+    CHECK(bearer_authorized("Bearer secret", "secret"));
+    CHECK(bearer_authorized("bearer secret", "secret"));
+    CHECK(!bearer_authorized("Bearer wrong", "secret"));
+    CHECK(!bearer_authorized("", "secret"));
+    CHECK(!bearer_authorized("Basic secret", "secret"));
+    CHECK(bearer_authorized("", ""));
+}
+
+void test_image_security() {
+    using namespace q4::vision;
+    section("image security: fail-closed local paths + canonical image-root containment");
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path base = fs::temp_directory_path(ec) /
+                          ("citrus_imgsec_" + std::to_string(::getpid()));
+    fs::remove_all(base, ec);
+    const fs::path root = base / "root";
+    const fs::path root2 = base / "root2";
+    const fs::path outside = base / "outside.bin";
+    fs::create_directories(root, ec);
+    fs::create_directories(root2, ec);
+    {
+        std::ofstream f(root / "inside.bin", std::ios::binary);
+        f << "INSIDEBYTES";
+        std::ofstream fo(outside, std::ios::binary);
+        fo << "OUTSIDEBYTES";
+        std::ofstream fsib(root2 / "sibling.bin", std::ios::binary);
+        fsib << "SIBLINGBYTES";
+    }
+    fs::create_symlink("inside.bin", root / "link_in.bin", ec);
+    fs::create_symlink(outside, root / "link_out.bin", ec);
+
+    std::vector<uint8_t> bytes;
+    std::string err;
+    const std::string inside_abs = (root / "inside.bin").string();
+    const std::string inside_rel = "inside.bin";
+    const std::string outside_abs = outside.string();
+    const std::string sibling_abs = (root2 / "sibling.bin").string();
+
+    // Data URI and raw base64 remain allowed with no image root.
+    CHECK(resolve_image_ref_bytes("data:image/png;base64,iVBORw0KGgo=", bytes, err));
+    CHECK(bytes.size() == 8);
+    CHECK(resolve_image_ref_bytes("QUJDREVGR0g=", bytes, err));
+    CHECK(std::string(bytes.begin(), bytes.end()) == "ABCDEFGH");
+
+    // Default fail-closed: refuse local paths and file:// URLs, never echo path.
+    CHECK(!resolve_image_ref_bytes(inside_abs, bytes, err));
+    CHECK(err.find("local image paths are disabled") != std::string::npos);
+    CHECK(err.find(inside_abs) == std::string::npos);
+    CHECK(err.find(base.string()) == std::string::npos);
+    CHECK(!resolve_image_ref_bytes("file://" + inside_abs, bytes, err));
+    CHECK(err.find("local image paths are disabled") != std::string::npos);
+    CHECK(err.find(inside_abs) == std::string::npos);
+    CHECK(!resolve_image_ref_bytes(inside_rel, bytes, err));
+    CHECK(err.find("local image paths are disabled") != std::string::npos);
+    CHECK(err.find(inside_rel) == std::string::npos);
+
+    // With an explicit root: contained relative/absolute/file:// and internal
+    // symlink succeed; traversal, outside path, symlink escape, prefix sibling,
+    // missing file, and directory targets are refused without echoing paths.
+    const std::string root_s = root.string();
+    CHECK(resolve_image_ref_bytes(inside_rel, bytes, err, root_s));
+    CHECK(std::string(bytes.begin(), bytes.end()) == "INSIDEBYTES");
+    CHECK(resolve_image_ref_bytes(inside_abs, bytes, err, root_s));
+    CHECK(std::string(bytes.begin(), bytes.end()) == "INSIDEBYTES");
+    CHECK(resolve_image_ref_bytes("file://" + inside_abs, bytes, err, root_s));
+    CHECK(std::string(bytes.begin(), bytes.end()) == "INSIDEBYTES");
+    CHECK(resolve_image_ref_bytes("link_in.bin", bytes, err, root_s));
+    CHECK(std::string(bytes.begin(), bytes.end()) == "INSIDEBYTES");
+    CHECK(resolve_image_ref_bytes("data:image/png;base64,iVBORw0KGgo=", bytes, err, root_s));
+
+    CHECK(!resolve_image_ref_bytes("../outside.bin", bytes, err, root_s));
+    CHECK(err.find("outside allowed --image-root") != std::string::npos);
+    CHECK(err.find("outside.bin") == std::string::npos);
+    CHECK(!resolve_image_ref_bytes(outside_abs, bytes, err, root_s));
+    CHECK(err.find("outside allowed --image-root") != std::string::npos);
+    CHECK(err.find(outside_abs) == std::string::npos);
+    CHECK(!resolve_image_ref_bytes("link_out.bin", bytes, err, root_s));
+    CHECK(err.find("outside allowed --image-root") != std::string::npos);
+    CHECK(err.find(outside_abs) == std::string::npos);
+    CHECK(!resolve_image_ref_bytes(sibling_abs, bytes, err, root_s));
+    CHECK(err.find("outside allowed --image-root") != std::string::npos);
+    CHECK(err.find(sibling_abs) == std::string::npos);
+    CHECK(!resolve_image_ref_bytes("missing.bin", bytes, err, root_s));
+    CHECK(err.find("missing.bin") == std::string::npos);
+    CHECK(err.find(base.string()) == std::string::npos);
+    CHECK(!resolve_image_ref_bytes(root_s, bytes, err, root_s));
+    CHECK(err.find(root_s) == std::string::npos);
+
+    fs::remove_all(base, ec);
 }
 
 void test_live_server(const std::string& tik_path) {
@@ -1891,7 +2093,7 @@ void test_live_server(const std::string& tik_path) {
     CHECK(port > 0);
     std::thread srv_thread([&]() { server.serve_forever(); });
 
-    // ---- CORS preflight & response headers ----
+    // ---- OPTIONS preflight & default (CORS-disabled) headers ----
     {
         HttpResp opt = http_exchange(
             port,
@@ -1900,7 +2102,7 @@ void test_live_server(const std::string& tik_path) {
             "Access-Control-Request-Headers: authorization, content-type\r\n"
             "Connection: close\r\n\r\n");
         CHECK(opt.status == 204);
-        CHECK_CORS(opt);
+        CHECK_NO_CORS(opt);
         CHECK(opt.raw_body.empty());
         CHECK(opt.header("Content-Length").empty());
         // Preflight works for any path, before route/method checks.
@@ -1908,29 +2110,29 @@ void test_live_server(const std::string& tik_path) {
             port, "OPTIONS /does-not-exist HTTP/1.1\r\nHost: localhost\r\n"
                   "Connection: close\r\n\r\n");
         CHECK(opt_any.status == 204);
-        CHECK_CORS(opt_any);
+        CHECK_NO_CORS(opt_any);
         CHECK(opt_any.raw_body.empty());
-        // Regular JSON, error, and SSE responses all carry the CORS headers.
+        // Default policy emits no CORS headers on JSON, error, or transport errors.
         HttpResp h = http_get(port, "/health");
         CHECK(h.status == 200);
-        CHECK_CORS(h);
+        CHECK_NO_CORS(h);
         HttpResp nf = http_get(port, "/nope");
         CHECK(nf.status == 404);
-        CHECK_CORS(nf);
+        CHECK_NO_CORS(nf);
         HttpResp bad = http_post(port, "/v1/chat/completions", "{not json");
         CHECK(bad.status == 400);
-        CHECK_CORS(bad);
-        // Transport-level malformed-request errors also carry CORS headers.
+        CHECK_NO_CORS(bad);
+        // Transport-level malformed-request errors also carry no CORS headers.
         HttpResp malformed =
             http_exchange(port, "GET /health\r\n\r\n");
         CHECK(malformed.status == 400);
-        CHECK_CORS(malformed);
+        CHECK_NO_CORS(malformed);
     }
     // ---- GET /health ----
     {
         HttpResp r = http_get(port, "/health");
         CHECK(r.status == 200);
-        CHECK_CORS(r);
+        CHECK_NO_CORS(r);
         Json j;
         CHECK(parse_json(r.body, j, err));
         CHECK(j.get_string("status") == "ok");
@@ -2153,7 +2355,7 @@ void test_live_server(const std::string& tik_path) {
         CHECK(r.status == 200);
         CHECK(r.chunked);
         CHECK(r.header("Content-Type").find("text/event-stream") != std::string::npos);
-        CHECK_CORS(r);
+        CHECK_NO_CORS(r);
         bool saw_done = false;
         const auto payloads = sse_json_payloads(r.body, &saw_done);
         CHECK(saw_done);
@@ -3226,6 +3428,175 @@ void test_live_server(const std::string& tik_path) {
     citrus.shutdown();
 }
 
+void test_live_security(const std::string& tik_path) {
+    section("live Qwen4 security: Host 403, opt-in CORS, API key, local image refusal");
+    Tokenizer tok;
+    std::string err;
+    CHECK(tok.load_tiktoken_model(tik_path, err));
+
+    PrefixAnchorOptions anchor_opts;
+    anchor_opts.max_anchors = 1;
+    anchor_opts.bytes_per_anchor = 64;
+    anchor_opts.use_mlock = false;
+    PrefixAnchorCache anchors(anchor_opts);
+    MockBackend backend;
+
+    CitrusServerOptions sopts;
+    sopts.served_model_name = "qwen4-35b-a3b";
+    sopts.display_model = "Qwen4-35B-A3B";
+    sopts.model_dir = "mock-model";
+    sopts.default_reasoning_effort = "off";
+    sopts.default_max_tokens = 16;
+    sopts.enable_system_stats = false;
+    sopts.api_key = "test-api-key";
+
+    CitrusServer citrus(backend, tok, anchors, sopts);
+    HttpServerOptions hopts;
+    hopts.host = "127.0.0.1";
+    hopts.port = 0;
+    hopts.max_body_bytes = 1 << 20;
+    hopts.io_timeout_ms = 5000;
+    hopts.cors_origin = "https://allowed.example";
+    hopts.allowed_hosts = {"api.local.test"};
+    HttpServer server(hopts);
+    citrus.register_routes(server);
+    CHECK(server.start(err));
+    const int port = server.bound_port();
+    CHECK(port > 0);
+    std::thread srv_thread([&]() { server.serve_forever(); });
+
+    auto raw_req = [&](const std::string& method, const std::string& path,
+                       const std::string& host, const std::string& extra_headers = {},
+                       const std::string& body = {}) {
+        std::string raw = method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\n";
+        raw += extra_headers;
+        if (!body.empty()) {
+            raw += "Content-Type: application/json\r\nContent-Length: " +
+                   std::to_string(body.size()) + "\r\n";
+        }
+        raw += "Connection: close\r\n\r\n";
+        raw += body;
+        return http_exchange(port, raw);
+    };
+
+    // Foreign Host headers are rejected with 403 before endpoint dispatch.
+    for (const char* bad_host : {"evil.example:8088", "127.0.0.1.evil.com", "192.168.5.5"}) {
+        HttpResp r = raw_req("GET", "/health", bad_host);
+        CHECK(r.status == 403);
+        Json j;
+        CHECK(parse_json(r.body, j, err));
+        const Json* e = j.find("error");
+        CHECK(e && e->is_object() && e->get_string("message") == "forbidden host header");
+    }
+    // Allowed Host values: loopback forms + explicit --allow-host.
+    for (const std::string& host :
+         {std::string("localhost"), std::string("localhost:") + std::to_string(port),
+          std::string("127.0.0.1:") + std::to_string(port),
+          std::string("[::1]:") + std::to_string(port), std::string("api.local.test")}) {
+        HttpResp r = raw_req("GET", "/health", host);
+        CHECK(r.status == 200);
+    }
+
+    // Opt-in CORS: matching origin emits ACAO + Vary; mismatch omits ACAO.
+    {
+        HttpResp ok = raw_req("GET", "/health", "localhost",
+                              "Origin: https://allowed.example\r\n");
+        CHECK(ok.status == 200);
+        CHECK(ok.header("Access-Control-Allow-Origin") == "https://allowed.example");
+        CHECK(ok.header("Vary") == "Origin");
+        HttpResp evil = raw_req("GET", "/health", "localhost",
+                                "Origin: https://evil.example\r\n");
+        CHECK(evil.status == 200);
+        CHECK(evil.header("Access-Control-Allow-Origin").empty());
+        CHECK(evil.header("Vary") == "Origin");
+        HttpResp pre = raw_req("OPTIONS", "/v1/chat/completions", "localhost",
+                               "Origin: https://allowed.example\r\n"
+                               "Access-Control-Request-Method: POST\r\n");
+        CHECK(pre.status == 204);
+        CHECK(pre.header("Access-Control-Allow-Origin") == "https://allowed.example");
+        CHECK(pre.header("Access-Control-Allow-Methods") == "GET, POST, OPTIONS");
+    }
+
+    // API key: /health is public; /stats and /v1/* require Bearer; 401 has
+    // WWW-Authenticate: Bearer.
+    {
+        HttpResp h = raw_req("GET", "/health", "localhost");
+        CHECK(h.status == 200);
+        for (const char* p : {"/v1/models", "/stats", "/v1/stats"}) {
+            HttpResp r = raw_req("GET", p, "localhost");
+            CHECK(r.status == 401);
+            CHECK(r.header("WWW-Authenticate") == "Bearer");
+            Json j;
+            CHECK(parse_json(r.body, j, err));
+            const Json* e = j.find("error");
+            CHECK(e && e->get_string("type") == "authentication_error");
+        }
+        HttpResp wrong = raw_req("GET", "/v1/models", "localhost",
+                                 "Authorization: Bearer wrong-key\r\n");
+        CHECK(wrong.status == 401);
+        HttpResp ok = raw_req("GET", "/v1/models", "localhost",
+                              "Authorization: Bearer test-api-key\r\n");
+        CHECK(ok.status == 200);
+        HttpResp ok_stats = raw_req("GET", "/stats", "localhost",
+                                    "Authorization: Bearer test-api-key\r\n");
+        CHECK(ok_stats.status == 200);
+    }
+
+    // Local image_url paths/file:// are refused and never echo filesystem paths.
+    {
+        backend.resolve_image_refs = true;
+        backend.fail_client_error = true;
+        backend.generate_calls = 0;
+        auto vision_body = [](const std::string& url) {
+            Json body = Json::object();
+            body.set("model", Json::str("qwen4-35b-a3b"));
+            Json msgs = Json::array();
+            Json u = Json::object();
+            u.set("role", Json::str("user"));
+            Json parts = Json::array();
+            Json p1 = Json::object();
+            p1.set("type", Json::str("text"));
+            p1.set("text", Json::str("What is in this image?"));
+            parts.arr.push_back(std::move(p1));
+            Json p2 = Json::object();
+            p2.set("type", Json::str("image_url"));
+            Json iu = Json::object();
+            iu.set("url", Json::str(url));
+            p2.set("image_url", std::move(iu));
+            parts.arr.push_back(std::move(p2));
+            u.set("content", std::move(parts));
+            msgs.arr.push_back(std::move(u));
+            body.set("messages", std::move(msgs));
+            body.set("enable_thinking", Json::boolean(false));
+            body.set("max_tokens", Json::integer(16));
+            body.set("temperature", Json::integer(0));
+            return dump_json(body);
+        };
+        for (const std::string& url :
+             {std::string("/etc/hosts"), std::string("file:///etc/hosts")}) {
+            HttpResp r = raw_req("POST", "/v1/chat/completions", "localhost",
+                                 "Authorization: Bearer test-api-key\r\n",
+                                 vision_body(url));
+            CHECK(r.status == 400);
+            Json j;
+            CHECK(parse_json(r.body, j, err));
+            const Json* e = j.find("error");
+            CHECK(e && e->is_object());
+            const std::string msg = e ? e->get_string("message") : "";
+            CHECK(msg.find("local image paths are disabled") != std::string::npos);
+            CHECK(msg.find("/etc/hosts") == std::string::npos);
+            CHECK(msg.find("file://") == std::string::npos);
+        }
+        CHECK(backend.generate_calls == 0);
+        backend.resolve_image_refs = false;
+        backend.fail_client_error = false;
+    }
+
+    server.stop();
+    srv_thread.join();
+    citrus.shutdown();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3276,8 +3647,11 @@ int main(int argc, char** argv) {
         test_chat_template(tok);
         test_response_parser(tok);
     }
+    test_http_security();
+    test_image_security();
     test_http_framing();
     test_live_server(tik_path);
+    test_live_security(tik_path);
 
     if (g_failures == 0) {
         std::printf("SERVER_HOST_TEST: PASS\n");

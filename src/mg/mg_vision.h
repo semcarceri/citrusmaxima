@@ -762,7 +762,7 @@ public:
                             MkVisionEncodeResult& out, std::string& err);
     // data URI / file:// / local path / raw base64 -> cached encode.
     bool encode_image_ref(const std::string& ref, MkVisionEncodeResult& out,
-                          std::string& err);
+                          std::string& err, const std::string& image_root = "");
 
     // Required external scratch bytes for an RGB image (0 if image invalid).
     static bool scratch_bytes_for_image(int width, int height,
@@ -785,7 +785,7 @@ bool decode_image_rgb(const uint8_t* data, size_t len, int& width, int& height,
 // Host helper: decode an image reference (data URI / file:// / path / base64)
 // to raw encoded bytes (for cache keying) and RGB8.
 bool resolve_image_ref(const std::string& ref, std::vector<uint8_t>& raw_bytes,
-                       std::string& err);
+                       std::string& err, const std::string& image_root = "");
 
 // Allocate/initialize the CUDA context so memory measurements are stable.
 void mg_vision_cuda_warmup();

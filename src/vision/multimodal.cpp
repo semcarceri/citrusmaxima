@@ -76,10 +76,10 @@ bool encode_image_file(const VisionWeights& weights, const std::string& path,
 
 bool encode_image_ref(const VisionWeights& weights, const std::string& ref,
                       PreparedVisionImage& out, std::string& err,
-                      const VisionVramHooks* hooks) {
+                      const VisionVramHooks* hooks, const std::string& image_root) {
     const auto t0 = Clock::now();
     rgb_image img;
-    if (!decode_image_ref(ref, img, err)) return false;
+    if (!decode_image_ref(ref, img, err, image_root)) return false;
     const double dec_ms = ms_since(t0);
     if (!encode_rgb_image(weights, img, out, err, hooks)) return false;
     out.decode_ms = dec_ms;

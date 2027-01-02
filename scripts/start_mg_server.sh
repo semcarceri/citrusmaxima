@@ -22,6 +22,9 @@ NO_DFLASH=0
 NO_SUFFIX=0
 VISION_RESIDENT=0
 API_KEY="${MG_API_KEY:-}"
+IMAGE_ROOT="${MG_IMAGE_ROOT:-${CITRUS_IMAGE_ROOT:-}}"
+CORS_ORIGIN="${CITRUS_CORS_ORIGIN:-}"
+ALLOW_HOSTS=()
 
 usage() {
   cat <<EOF
@@ -38,6 +41,10 @@ Options:
   --mmproj PATH       Vision mmproj GGUF (default: auto-detected Q8_0/BF16)
   --host HOST         Listen address (default: 127.0.0.1; use 0.0.0.0 for LAN)
   --port PORT         Listen port (default: 8090)
+  --api-key KEY       Require Authorization: Bearer KEY for /v1/*
+  --image-root DIR    Allow local image paths strictly inside DIR (default: off)
+  --cors-origin ORIG  Opt-in CORS origin (or '*' wildcard; default: no CORS)
+  --allow-host HOST   Extra allowed HTTP Host header (repeatable)
   --max-ctx N         KV/context capacity in tokens (default: 65536)
   --kv-mode MODE      fp16 | k8v4rot (default: k8v4rot)
   --prefill-s8-coarse W8A8 coarse-group INT8-TC prefill (default)
@@ -58,7 +65,7 @@ Environment:
   MG_MODEL, MG_DFLASH_MODEL, MG_MMPROJ, MG_HOST, MG_PORT, MG_MAX_CTX,
   MG_KV_MODE (default k8v4rot), MG_PREFILL (s8|fp16, default s8),
   MG_S8_GROUP (64|256|512), MG_S8_MAGIC (1|0), MG_ADAPTIVE_T (1|0, default 1),
-  MG_API_KEY,
+  MG_API_KEY, MG_IMAGE_ROOT / CITRUS_IMAGE_ROOT, CITRUS_CORS_ORIGIN,
   MG_DEFAULT_MAX_TOKENS, MG_BIN, MG_PIDFILE, MG_LOG, CITRUS_MODELS_DIR,
   CITRUS_BUILD_DIR, CITRUS_HOST, CITRUS_PORT, CITRUS_LOG_DIR,
   CITRUS_NO_DASHBOARD=1
@@ -172,6 +179,42 @@ while [[ $# -gt 0 ]]; do
       ;;
     --port=*)
       PORT="${1#*=}"
+      shift
+      ;;
+    --api-key)
+      need_value "$@"
+      API_KEY="$2"
+      shift 2
+      ;;
+    --api-key=*)
+      API_KEY="${1#*=}"
+      shift
+      ;;
+    --image-root)
+      need_value "$@"
+      IMAGE_ROOT="$2"
+      shift 2
+      ;;
+    --image-root=*)
+      IMAGE_ROOT="${1#*=}"
+      shift
+      ;;
+    --cors-origin)
+      need_value "$@"
+      CORS_ORIGIN="$2"
+      shift 2
+      ;;
+    --cors-origin=*)
+      CORS_ORIGIN="${1#*=}"
+      shift
+      ;;
+    --allow-host)
+      need_value "$@"
+      ALLOW_HOSTS+=("$2")
+      shift 2
+      ;;
+    --allow-host=*)
+      ALLOW_HOSTS+=("${1#*=}")
       shift
       ;;
     --max-ctx)
@@ -503,10 +546,19 @@ else
   echo "[start_mg_server] WARNING: mmproj not found under $MODELS_DIR; starting text-only (image input disabled)." >&2
 fi
 
-API_ARGS=()
+SECURITY_ARGS=()
 if [[ -n "$API_KEY" ]]; then
-  API_ARGS=(--api-key "$API_KEY")
+  SECURITY_ARGS+=(--api-key "$API_KEY")
 fi
+if [[ -n "$IMAGE_ROOT" ]]; then
+  SECURITY_ARGS+=(--image-root "$IMAGE_ROOT")
+fi
+if [[ -n "$CORS_ORIGIN" ]]; then
+  SECURITY_ARGS+=(--cors-origin "$CORS_ORIGIN")
+fi
+for allowed_host in "${ALLOW_HOSTS[@]}"; do
+  SECURITY_ARGS+=(--allow-host "$allowed_host")
+done
 
 PREFILL_ARGS=()
 if [[ "$PREFILL_MODE" == "fp16" ]]; then
@@ -541,7 +593,7 @@ ARGS=(
   --kv-mode "$KV_MODE"
   "${PREFILL_ARGS[@]}"
   "${ADAPTIVE_ARGS[@]}"
-  "${API_ARGS[@]}"
+  "${SECURITY_ARGS[@]}"
   --default-max-tokens "$DEFAULT_MAX_TOKENS"
 )
 

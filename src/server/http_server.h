@@ -107,7 +107,10 @@ private:
 
 class HttpResponder {
 public:
-    explicit HttpResponder(IByteSink& sink) : sink_(sink) {}
+    explicit HttpResponder(IByteSink& sink, std::string cors_origin = {},
+                           std::string request_origin = {})
+        : sink_(sink), cors_origin_(std::move(cors_origin)),
+          request_origin_(std::move(request_origin)) {}
 
     bool responded() const { return responded_; }
     bool streaming() const { return streaming_; }
@@ -119,8 +122,9 @@ public:
     bool send_text(int status, std::string_view body,
                    std::string_view content_type = "text/plain; charset=utf-8");
     bool send_error(int status, const std::string& message,
-                    const std::string& type = "invalid_request_error");
-    // Empty 204 No Content response with CORS headers (OPTIONS preflight).
+                    const std::string& type = "invalid_request_error",
+                    const std::vector<std::pair<std::string, std::string>>& extra_headers = {});
+    // Empty 204 No Content response (OPTIONS preflight; CORS headers only if configured).
     bool send_no_content();
 
     bool start_chunked(int status, std::string_view content_type);
@@ -145,9 +149,11 @@ private:
     bool write_header_block(int status, std::string_view content_type, size_t content_length,
                             bool chunked,
                             const std::vector<std::pair<std::string, std::string>>& extra,
-                            bool omit_content_length = false);
+                            bool omit_content_length = false, bool preflight = false);
 
     IByteSink& sink_;
+    std::string cors_origin_;
+    std::string request_origin_;
     bool responded_ = false;
     bool streaming_ = false;
     std::string sse_buf_;
@@ -163,6 +169,10 @@ struct HttpServerOptions {
     int backlog = 64;
     size_t max_body_bytes = 64ull << 20;
     int io_timeout_ms = 60000;
+    // Opt-in CORS origin (empty = emit no CORS headers; "*" = wildcard).
+    std::string cors_origin;
+    // Additional Host header values allowed beyond loopback/bind host.
+    std::vector<std::string> allowed_hosts;
 };
 
 using HttpHandler = std::function<void(const HttpRequest&, HttpResponder&)>;
@@ -345,6 +355,8 @@ struct CitrusServerOptions {
     std::string served_model_name = "qwen4-35b-a3b";
     std::string display_model = "Qwen4-35B-A3B";
     std::string model_dir;
+    // Optional Bearer API key (empty = loopback/local no-auth default).
+    std::string api_key;
     std::string default_reasoning_effort = "high";  // empty -> Qwen4 default (high)
     int default_max_tokens = 512;
     // Recommended Qwen4 defaults applied when an OpenAI request omits a

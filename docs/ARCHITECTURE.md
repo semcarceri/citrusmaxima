@@ -399,8 +399,7 @@ Custom kernels live under `src/kernels/cuda/` (Qwen4/shared) and `src/m5/*.cu`
   split-attention, pool-score/select, M-RoPE for vision.
 - **`gdn.cu`**: gated DeltaNet conv/L2-norm, recurrence, chunked prefill
   prep/recurrence, rollback snapshots.
-- **`hc_norm.cu`** (also mirrored at `src/runtime/hc_norm.cu`): hyper-connection
-  norm/mix/inject kernels for decode and prefill.
+- **`hc_norm.cu`**: hyper-connection norm/mix/inject kernels for decode and prefill.
 - **`ple_gpu.cu`**: PLE n-gram table lookups and projection on GPU/host.
 - **`dflash2.cu` / `src/runtime/dflash2.cpp`**: draft model forward, K/V ring
   buffer, tap projection, host selector.
@@ -511,8 +510,9 @@ compiled functions.
   delta**, **82.23 MiB transient peak** at 896×896), 32×32-patch window tiling,
   2D ij RoPE, 2×2 merge and 3-layer adapter; `--no-vision` loads nothing and
   image requests return HTTP 400 `unsupported_content`. Integrated end-to-end
-  in `citrus_mg_server` (M4): base64 / path / `file://` / raw-base64 image
-  refs, 16-entry / 256 MiB RAM SHA-256 cache, `<|patch|>`→`200092` span
+  in `citrus_mg_server` (M4): data URI / raw-base64 image refs, opt-in
+  `--image-root` canonical path containment (fail-closed default),
+  16-entry / 256 MiB RAM SHA-256 cache, `<|patch|>`→`200092` span
   expansion, live vision/cache telemetry. Visual-answer oracle parity against
   `llama.cpp b13735 llama-mtmd-cli` matched on title text, object class,
   colors and shape (ambiguous pixel-art lime/lemon wording differs); vision
@@ -534,7 +534,10 @@ compiled functions.
   Glimmer also serve Prometheus `GET /metrics` (Muse Glimmer exposes
   request/token/stop/queue counters + spec/kv gauges).
 - SSE streaming with usage, `reasoning_content`, `tool_calls`, stop strings and
-  strict `tool_choice` handling; CORS preflight (`OPTIONS` → 204).
+  strict `tool_choice` handling; opt-in CORS headers (`--cors-origin`,
+  default off) and `OPTIONS` preflight (`204`); shared `Host` header
+  DNS-rebinding validation (foreign/missing `Host` → `403`, `--allow-host`)
+  from `src/common/http_security.h`.
 - Qwen4 chat template encoder matching the reference tokenizer/template
   semantics (reasoning effort, tools, system prompts, multimodal placeholders,
   tool-result ordering); Mistral 5 Tekken tokenizer/chat template and Pixtral
@@ -546,9 +549,15 @@ compiled functions.
   single prompt-end pinned-host anchor snapshot (SWA + DFlash rings, 118 MiB
   host / 0 MiB VRAM) with `warm` / `partial_swa` / `cold` modes and truthful
   cache fields in `/stats`.
-- Optional Bearer authentication for Mistral 5 (`M5_API_KEY` / `--api-key`)
-  and Muse Glimmer 1.5 (`MG_API_KEY` / `--api-key`); non-loopback launcher
-  binds require a key. Qwen4 has no built-in auth and defaults to loopback.
+- Optional constant-time Bearer authentication on all three servers:
+  Qwen4 (`Q4_API_KEY` / `--api-key`, protecting `/v1/*` and `/stats`),
+  Mistral 5 (`M5_API_KEY` / `--api-key`) and Muse Glimmer 1.5 (`MG_API_KEY` /
+  `--api-key`); `/health` stays public, and non-loopback M5/MG launcher binds
+  require a key. Qwen4 defaults to loopback.
+- Local image file paths and `file://` URLs are refused by default in
+  `q4::vision::resolve_image_ref_bytes`; `--image-root <dir>` enables a
+  canonicalized, symlink-resolved containment check and errors never echo
+  filesystem paths.
 - **Pomelo Terminal Cockpit Dashboard v2** (`tools/citrus_monitor.py`): a
   zero-dependency Python 3 stdlib TUI polling `/stats`, rendering a 24-bit
   Truecolor double-buffered cockpit with the pixel-art Pomelo emblem and warm
@@ -575,7 +584,7 @@ the full HTTP contract.
 | `src/vision/` | Image decode, resize, Qwen4 vision model and CUDA encoder |
 | `src/server/` | Qwen4 HTTP server, tokenizer/chat encoder, prefix cache |
 | `src/spec/` | Suffix matcher and tree builder |
-| `src/common/` | CPU dispatch, half helpers, doorbell, shared primitives |
+| `src/common/` | CPU dispatch, half helpers, doorbell, shared HTTP security helpers (`http_security.h`), shared primitives |
 | `src/reference/` | CPU reference paths used by tests |
 | `tools/` | Pomelo Terminal Cockpit Dashboard v2 and brand-asset generators |
 | `scripts/` | Build, download, launch/stop scripts and public hygiene checks |

@@ -52,7 +52,8 @@ What the launcher does:
   `CITRUS_NO_DASHBOARD=1` disables it; non-TTY shells skip it automatically.
 
 Options: `--models-dir DIR`, `--build-dir DIR`, `--host HOST`, `--port PORT`,
-`--drafter MODE`, `--no-dashboard`, `--help`.
+`--drafter MODE`, `--api-key KEY`, `--image-root DIR`, `--cors-origin ORIGIN`,
+`--allow-host HOST`, `--no-dashboard`, `--help`.
 
 | Environment variable | Default |
 |---|---|
@@ -70,6 +71,9 @@ Options: `--models-dir DIR`, `--build-dir DIR`, `--host HOST`, `--port PORT`,
 | `CITRUS_TOKENIZER` | `<repo>/bench/tiktoken.model` |
 | `CITRUS_EXPERT_PROFILE` | `<repo>/configs/expert_freq_balanced.bin` |
 | `CITRUS_MAX_SEQ_LEN` | `262144` (q3k) / `131072` (exl3) |
+| `Q4_API_KEY` | empty (no auth; pass as `--api-key` when set) |
+| `Q4_IMAGE_ROOT` | empty (local image paths disabled; pass as `--image-root`) |
+| `CITRUS_CORS_ORIGIN` | empty (no CORS headers; pass as `--cors-origin`) |
 | `CITRUS_NO_DASHBOARD=1` | off |
 
 The launcher requires `curl` or `python3` for health checks; `ss` is optional
@@ -113,7 +117,8 @@ What the launcher does:
 
 Options: `--models-dir DIR`, `--build-dir DIR`, `--quant NAME`
 (`iq3s`/`iq3_s`, `iq3xxs`/`iq3_xxs`), `--host HOST`, `--port PORT`,
-`--no-dashboard`, `--help`.
+`--api-key KEY`, `--image-root DIR`, `--cors-origin ORIGIN`,
+`--allow-host HOST`, `--no-dashboard`, `--help`.
 
 | Environment variable | Default |
 |---|---|
@@ -128,6 +133,8 @@ Options: `--models-dir DIR`, `--build-dir DIR`, `--quant NAME`
 | `M5_BATCH_PREFILL_MAX` | `256` |
 | `M5_GPU_SUFFIX_MAX` | `64` |
 | `M5_API_KEY` | empty (no auth; loopback default; **required for non-loopback**) |
+| `M5_IMAGE_ROOT` / `CITRUS_IMAGE_ROOT` | empty (local image paths disabled; passed as `--image-root`) |
+| `CITRUS_CORS_ORIGIN` | empty (no CORS headers; passed as `--cors-origin`) |
 | `M5_OMP_NUM_THREADS` | `8` |
 | `M5_HOST_POOL` / `M5_TWO_STREAM` | `0` / `1` |
 | `M5_HOST_SPIN_US` / `M5_HOST_PIN` | `0` / `1` |
@@ -201,7 +208,9 @@ Options: `--models-dir DIR`, `--build-dir DIR`, `--model PATH`,
 `--max-ctx N`, `--kv-mode fp16|k8v4rot`, `--prefill-s8-coarse`,
 `--prefill-fp16`, `--s8-group 64|256|512`, `--s8-magic`, `--no-s8-magic`,
 `--adaptive-t`, `--no-adaptive-t`, `--no-dflash`, `--no-suffix`,
-`--no-vision`, `--vision-resident`, `--no-dashboard`, `--help`.
+`--api-key KEY`, `--image-root DIR`, `--cors-origin ORIGIN`,
+`--allow-host HOST`, `--no-vision`, `--vision-resident`, `--no-dashboard`,
+`--help`.
 
 | Environment variable | Default |
 |---|---|
@@ -217,6 +226,8 @@ Options: `--models-dir DIR`, `--build-dir DIR`, `--model PATH`,
 | `MG_ADAPTIVE_T` | unset (binary default `1`; `0` = fixed T=16 verify) |
 | `MG_DEFAULT_MAX_TOKENS` | `4096` |
 | `MG_API_KEY` | empty (no auth; loopback default; **required for non-loopback**) |
+| `MG_IMAGE_ROOT` / `CITRUS_IMAGE_ROOT` | empty (local image paths disabled; passed as `--image-root`) |
+| `CITRUS_CORS_ORIGIN` | empty (no CORS headers; passed as `--cors-origin`) |
 | `MG_BIN` / `MG_PIDFILE` / `MG_LOG` | `$BUILD_DIR/citrus_mg_server` / `$LOG_DIR/mg_server.pid` / `$LOG_DIR/mg_server.log` |
 | `CITRUS_MODELS_DIR`, `CITRUS_BUILD_DIR`, `CITRUS_LOG_DIR` | repository-relative defaults |
 | `CITRUS_HOST` / `CITRUS_PORT` | fallbacks when `MG_HOST`/`MG_PORT` unset |
@@ -267,6 +278,11 @@ Without the sidecar the M5 server runs `--no-sidecar` (slower host offload).
 --reasoning-effort off|low|high|xhigh   default reasoning effort (default high)
 --stats-poll-ms N           GPU/system telemetry poll interval (default 500)
 --no-system-stats           disable nvidia-smi and /proc polling
+--api-key KEY               require Authorization: Bearer KEY for /v1/* and /stats
+                             (env fallback: Q4_API_KEY)
+--image-root DIR            allow local image paths strictly inside DIR (default: off)
+--cors-origin ORIGIN        opt-in CORS origin, or '*' wildcard (env: CITRUS_CORS_ORIGIN)
+--allow-host HOST           extra allowed HTTP Host header (repeatable)
 --demo-echo                 wire-format demo backend without an engine (smoke tests only)
 ```
 
@@ -298,7 +314,10 @@ only for debugging.
 --anchor-stride N           periodic anchor stride in tokens (default 1024)
 --no-prefix-cache           disable prefix anchors/snapshots
 --hot-pin-slots N           hot-expert pin slots override
---api-key KEY               Bearer token for /v1/* (empty = no auth)
+--api-key KEY               Bearer token for /v1/* (env fallback: M5_API_KEY)
+--image-root DIR            allow local image paths strictly inside DIR (default: off)
+--cors-origin ORIGIN        opt-in CORS origin, or '*' wildcard (env: CITRUS_CORS_ORIGIN)
+--allow-host HOST           extra allowed HTTP Host header (repeatable)
 --default-max-tokens N      default max tokens when omitted (binary default 8192; launcher passes 16384)
 --help
 ```
@@ -321,7 +340,10 @@ only for debugging.
 --s8-magic / --no-s8-magic  magic-I2F (approx) / exact int2float (default)
 --adaptive-t                confidence-gated adaptive verify T (default)
 --no-adaptive-t             fixed T=16 speculative verify (M5 behaviour)
---api-key KEY               require Authorization: Bearer KEY for /v1/*
+--api-key KEY               require Authorization: Bearer KEY for /v1/* (env fallback: MG_API_KEY)
+--image-root DIR            allow local image paths strictly inside DIR (default: off)
+--cors-origin ORIGIN        opt-in CORS origin, or '*' wildcard (env: CITRUS_CORS_ORIGIN)
+--allow-host HOST           extra allowed HTTP Host header (repeatable)
 --default-max-tokens N      default max_tokens (default 4096)
 --reasoning-effort E        low|medium|high|xhigh (default xhigh)
 --cutoff-date YYYY-MM-DD    override template knowledge cutoff date
@@ -408,9 +430,11 @@ only for debugging.
 
 ### Vision (all four checkpoints)
 
-Send `image_url` content parts with a data URI, local path, `file://` URI, or
-raw base64. Remote `http(s)` image URLs are rejected — inline a data URI
-instead.
+Send `image_url` content parts with a data URI or raw base64. Local file
+paths and `file://` URIs are disabled by default; enable them with
+`--image-root <dir>` (canonical root, symlinks resolved before a strict
+containment check; errors never echo filesystem paths). Remote `http(s)` image
+URLs are rejected — inline a data URI instead.
 
 | Checkpoint | Vision weights |
 |---|---|
@@ -487,7 +511,8 @@ reports `finish_reason: "cancelled"` for a cancelled turn; Qwen4 records
   `dflash_configured`, `dflash_loaded`, `suffix_enabled`, `spec_active`,
   `drafter`, `vision`, `vision_mode`, `vision_cache`, `version`).
 - `GET /v1/models` — OpenAI model list (Mistral 5 requires the Bearer key when
-  `--api-key` is set).
+  `--api-key` is set; Qwen4 requires the key on `/v1/*` and `/stats` when
+  `--api-key` / `Q4_API_KEY` is set).
 - `GET /stats` and `GET /v1/stats` — telemetry JSON powering the dashboard:
   full schema for Qwen4 (`engine: "qwen4"`) and Mistral 5 (`engine: "m5"`),
   and a `citrusmaxima.stats` subset for Muse Glimmer (`engine: "mg"`).
@@ -524,9 +549,13 @@ Full dashboard options are in [SETUP.md](SETUP.md#4-terminal-cockpit-dashboard-v
 - Concurrency is single-sequence oriented by default; queue/admission stats
   are exposed in `/health` and `/stats` (`queue.max_queue: 1`).
 - The vision cache is RAM-only and not persisted across restarts.
-- Default bind is loopback `127.0.0.1`. Qwen4 has no built-in authentication;
-  Mistral 5 supports optional Bearer authentication (`M5_API_KEY`/`--api-key`).
-  Non-loopback M5 binds are refused by the launcher unless a key is set.
+- Default bind is loopback `127.0.0.1`. All three servers support optional
+  constant-time Bearer auth (`Q4_API_KEY`/`M5_API_KEY`/`MG_API_KEY` or
+  `--api-key`); `/health` stays unauthenticated. Non-loopback M5/MG binds are
+  refused by their launchers unless a key is set; Qwen4 warns.
+- All three servers validate the HTTP `Host` header against DNS rebinding
+  (foreign/missing `Host` → `403`; `--allow-host` adds explicit entries) and
+  emit **no** CORS headers unless `--cors-origin` / `CITRUS_CORS_ORIGIN` is set.
 - `temperature: 0` plus `reasoning_effort: "off"` (Qwen4) or `low` (Mistral 5
   and Muse Glimmer 1.5) is recommended for deterministic regression
   comparisons.

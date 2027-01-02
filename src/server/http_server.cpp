@@ -2,6 +2,8 @@
 
 #include "server/http_server.h"
 
+#include "common/http_security.h"
+
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
@@ -136,6 +138,8 @@ const char* http_reason_phrase(int status) {
         case 200: return "OK";
         case 204: return "No Content";
         case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 403: return "Forbidden";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
         case 413: return "Payload Too Large";
@@ -390,7 +394,8 @@ bool ChunkedWriter::finish() {
 
 bool HttpResponder::write_header_block(
     int status, std::string_view content_type, size_t content_length, bool chunked,
-    const std::vector<std::pair<std::string, std::string>>& extra, bool omit_content_length) {
+    const std::vector<std::pair<std::string, std::string>>& extra, bool omit_content_length,
+    bool preflight) {
     if (responded_) return false;
     std::string h;
     h.reserve(256);
@@ -412,17 +417,14 @@ bool HttpResponder::write_header_block(
         h += "\r\n";
     }
     h += "Connection: close\r\n";
-    h += "Access-Control-Allow-Origin: *\r\n";
-    h += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
-    h += "Access-Control-Allow-Headers: Authorization, Content-Type\r\n";
-    h += "Access-Control-Max-Age: 86400\r\n";
-    h += "Server: CitrusMaxima\r\n";
     for (const auto& kv : extra) {
         h += kv.first;
         h += ": ";
         h += kv.second;
         h += "\r\n";
     }
+    q4::http_security::append_cors_headers(h, cors_origin_, request_origin_, preflight);
+    h += "Server: CitrusMaxima\r\n";
     h += "\r\n";
     responded_ = true;
     return sink_.write(h.data(), h.size());
@@ -439,6 +441,7 @@ bool HttpResponder::send_json(int status, const Json& body,
     return sink_.write(payload.data(), payload.size());
 }
 
+
 bool HttpResponder::send_text(int status, std::string_view body, std::string_view content_type) {
     if (responded_) return false;
     if (!write_header_block(status, content_type, body.size(), false, {})) return false;
@@ -446,19 +449,21 @@ bool HttpResponder::send_text(int status, std::string_view body, std::string_vie
     return sink_.write(body.data(), body.size());
 }
 
-bool HttpResponder::send_error(int status, const std::string& message, const std::string& type) {
+bool HttpResponder::send_error(
+    int status, const std::string& message, const std::string& type,
+    const std::vector<std::pair<std::string, std::string>>& extra_headers) {
     Json root = Json::object();
     Json e = Json::object();
     e.set("message", Json::str(message));
     e.set("type", Json::str(type));
     e.set("code", Json::integer(status));
     root.set("error", std::move(e));
-    return send_json(status, root);
+    return send_json(status, root, extra_headers);
 }
 
 bool HttpResponder::send_no_content() {
     if (responded_) return false;
-    return write_header_block(204, "", 0, false, {}, true);
+    return write_header_block(204, "", 0, false, {}, true, true);
 }
 
 bool HttpResponder::start_chunked(int status, std::string_view content_type) {
@@ -592,7 +597,9 @@ bool send_all_fd(int fd, const char* data, size_t len) {
     return true;
 }
 
-void send_simple_http_error(int fd, int status, const std::string& msg) {
+void send_simple_http_error(int fd, int status, const std::string& msg,
+                            const std::string& cors_origin = {},
+                            const std::string& request_origin = {}) {
     Json root = Json::object();
     Json e = Json::object();
     e.set("message", Json::str(msg));
@@ -605,10 +612,8 @@ void send_simple_http_error(int fd, int status, const std::string& msg) {
     raw += "Content-Type: application/json; charset=utf-8\r\n";
     raw += "Content-Length: " + std::to_string(body.size()) + "\r\n";
     raw += "Connection: close\r\n";
-    raw += "Access-Control-Allow-Origin: *\r\n";
-    raw += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
-    raw += "Access-Control-Allow-Headers: Authorization, Content-Type\r\n";
-    raw += "Access-Control-Max-Age: 86400\r\n\r\n";
+    q4::http_security::append_cors_headers(raw, cors_origin, request_origin, false);
+    raw += "\r\n";
     raw += body;
     (void)send_all_fd(fd, raw.data(), raw.size());
 }
@@ -818,7 +823,7 @@ void HttpServer::handle_connection(int fd) {
     size_t hpos = std::string::npos;
     while ((hpos = buf.find("\r\n\r\n")) == std::string::npos) {
         if (buf.size() > 65536) {
-            send_simple_http_error(fd, 400, "HTTP headers too large");
+            send_simple_http_error(fd, 400, "HTTP headers too large", opts_.cors_origin);
             ::close(fd);
             return;
         }
@@ -830,7 +835,15 @@ void HttpServer::handle_connection(int fd) {
     HttpRequest req;
     std::string err;
     if (!parse_request_head(std::string_view(buf).substr(0, hpos), req, err)) {
-        send_simple_http_error(fd, 400, err);
+        send_simple_http_error(fd, 400, err, opts_.cors_origin);
+        ::close(fd);
+        return;
+    }
+    const std::string request_origin = req.header("Origin");
+    if (!q4::http_security::host_header_allowed(req.header("Host"), req.has_header("Host"),
+                                                opts_.host, opts_.allowed_hosts)) {
+        send_simple_http_error(fd, 403, "forbidden host header", opts_.cors_origin,
+                               request_origin);
         ::close(fd);
         return;
     }
@@ -856,7 +869,8 @@ void HttpServer::handle_connection(int fd) {
             std::string derr;
             if (!decode_chunked_body_partial(rest, body, consumed, complete, opts_.max_body_bytes,
                                              derr)) {
-                send_simple_http_error(fd, 400, derr.empty() ? "bad chunked body" : derr);
+                send_simple_http_error(fd, 400, derr.empty() ? "bad chunked body" : derr,
+                                       opts_.cors_origin, request_origin);
                 ::close(fd);
                 return;
             }
@@ -865,7 +879,8 @@ void HttpServer::handle_connection(int fd) {
                 break;
             }
             if (rest.size() > opts_.max_body_bytes + (16ull << 20)) {
-                send_simple_http_error(fd, 413, "request body too large");
+                send_simple_http_error(fd, 413, "request body too large", opts_.cors_origin,
+                                       request_origin);
                 ::close(fd);
                 return;
             }
@@ -883,12 +898,14 @@ void HttpServer::handle_connection(int fd) {
             errno = 0;
             const unsigned long long cl = std::strtoull(cl_str.c_str(), &end, 10);
             if (errno != 0 || !end || *end != '\0') {
-                send_simple_http_error(fd, 400, "invalid Content-Length");
+                send_simple_http_error(fd, 400, "invalid Content-Length", opts_.cors_origin,
+                                       request_origin);
                 ::close(fd);
                 return;
             }
             if (cl > opts_.max_body_bytes) {
-                send_simple_http_error(fd, 413, "request body too large");
+                send_simple_http_error(fd, 413, "request body too large", opts_.cors_origin,
+                                       request_origin);
                 ::close(fd);
                 return;
             }
@@ -909,7 +926,7 @@ void HttpServer::handle_connection(int fd) {
     }
 
     FdSink sink(fd);
-    HttpResponder resp(sink);
+    HttpResponder resp(sink, opts_.cors_origin, request_origin);
     if (req.method == "OPTIONS") {
         // CORS preflight is answered at the transport layer, before any
         // authentication or route dispatch.
@@ -3070,6 +3087,17 @@ void CitrusServer::handle_request(const HttpRequest& req, HttpResponder& resp) {
         return;
     }
     const std::string& path = req.path;
+    if (!im.opts.api_key.empty()) {
+        const bool protected_path = (path == "/stats") ||
+                                    (path.rfind("/v1/", 0) == 0);
+        if (protected_path &&
+            !q4::http_security::bearer_authorized(req.header("Authorization"),
+                                                  im.opts.api_key)) {
+            resp.send_error(401, "invalid or missing api key", "authentication_error",
+                            {{"WWW-Authenticate", "Bearer"}});
+            return;
+        }
+    }
     if (path == "/health") {
         if (req.method != "GET") {
             resp.send_error(405, "method not allowed");

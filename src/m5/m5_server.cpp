@@ -25,6 +25,7 @@
 #include "m5/m5_sampler.h"
 #include "m5/m5_tokenizer.h"
 #include "m5/m5_vision.h"
+#include "common/http_security.h"
 #include "vision/image_io.h"
 #include "server/json_util.h"
 #include "server/sha256.h"
@@ -505,6 +506,7 @@ struct SessionSnapshot {
 // ---------------------------------------------------------------------------
 class M5Engine {
 public:
+    std::string image_root;  // optional local image root (empty = refuse local paths)
     M5Engine() = default;
     ~M5Engine() { shutdown(); }
     M5Engine(const M5Engine&) = delete;
@@ -982,7 +984,7 @@ public:
         };
         for (size_t i = 0; i < refs.size(); ++i) {
             std::vector<uint8_t> raw;
-            if (!q4::vision::resolve_image_ref_bytes(refs[i], raw, err)) {
+            if (!q4::vision::resolve_image_ref_bytes(refs[i], raw, err, image_root)) {
                 err = "image decode (" + std::to_string(i) + "): " + err;
                 return false;
             }
@@ -4489,6 +4491,20 @@ struct HttpRequest {
         }
         return {};
     }
+    bool has_header(std::string_view name) const {
+        for (const auto& kv : headers) {
+            if (kv.first.size() != name.size()) continue;
+            bool eq = true;
+            for (size_t i = 0; i < name.size(); ++i) {
+                char a = kv.first[i], b = name[i];
+                if (a >= 'A' && a <= 'Z') a = char(a - 'A' + 'a');
+                if (b >= 'A' && b <= 'Z') b = char(b - 'A' + 'a');
+                if (a != b) { eq = false; break; }
+            }
+            if (eq) return true;
+        }
+        return false;
+    }
 };
 
 struct SocketReader {
@@ -4530,6 +4546,8 @@ struct Conn {
     bool chunked = false;
     bool sse_started = false;
     bool failed = false;
+    std::string cors_origin;
+    std::string request_origin;
 
     bool send_all(std::string_view s) {
         if (failed) return false;
@@ -4545,47 +4563,43 @@ struct Conn {
         }
         return true;
     }
-    bool send_json(int status, const Json& body) {
+    bool send_json(int status, const Json& body, const std::string& extra_headers = {}) {
         const std::string s = q4::server::dump_json(body);
         const char* reason = status == 200 ? "OK" : status == 400 ? "Bad Request"
-                            : status == 401 ? "Unauthorized" : status == 404 ? "Not Found"
+                            : status == 401 ? "Unauthorized" : status == 403 ? "Forbidden"
+                            : status == 404 ? "Not Found"
                             : status == 405 ? "Method Not Allowed" : status == 500 ? "Internal Server Error"
                             : status == 503 ? "Service Unavailable" : "Error";
-        std::ostringstream h;
-        h << "HTTP/1.1 " << status << " " << reason << "\r\n"
-          << "Content-Type: application/json\r\n"
-          << "Content-Length: " << s.size() << "\r\n"
-          << "Connection: close\r\n"
-          << "Access-Control-Allow-Origin: *\r\n"
-          << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-          << "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
-          << "Access-Control-Max-Age: 86400\r\n\r\n";
-        return send_all(h.str()) && send_all(s);
+        std::string h;
+        h += "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\n";
+        h += "Content-Type: application/json\r\n";
+        h += "Content-Length: " + std::to_string(s.size()) + "\r\n";
+        h += "Connection: close\r\n";
+        h += extra_headers;
+        q4::http_security::append_cors_headers(h, cors_origin, request_origin, false);
+        h += "\r\n";
+        return send_all(h) && send_all(s);
     }
     bool send_no_content() {
-        std::ostringstream h;
-        h << "HTTP/1.1 204 No Content\r\n"
-          << "Connection: close\r\n"
-          << "Access-Control-Allow-Origin: *\r\n"
-          << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-          << "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
-          << "Access-Control-Max-Age: 86400\r\n\r\n";
-        return send_all(h.str());
+        std::string h;
+        h += "HTTP/1.1 204 No Content\r\n";
+        h += "Connection: close\r\n";
+        q4::http_security::append_cors_headers(h, cors_origin, request_origin, true);
+        h += "\r\n";
+        return send_all(h);
     }
     bool start_sse() {
-        std::ostringstream h;
-        h << "HTTP/1.1 200 OK\r\n"
-          << "Content-Type: text/event-stream; charset=utf-8\r\n"
-          << "Cache-Control: no-cache\r\n"
-          << "Connection: close\r\n"
-          << "Transfer-Encoding: chunked\r\n"
-          << "Access-Control-Allow-Origin: *\r\n"
-          << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-          << "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
-          << "Access-Control-Max-Age: 86400\r\n\r\n";
+        std::string h;
+        h += "HTTP/1.1 200 OK\r\n";
+        h += "Content-Type: text/event-stream; charset=utf-8\r\n";
+        h += "Cache-Control: no-cache\r\n";
+        h += "Connection: close\r\n";
+        h += "Transfer-Encoding: chunked\r\n";
+        q4::http_security::append_cors_headers(h, cors_origin, request_origin, false);
+        h += "\r\n";
         chunked = true;
         sse_started = true;
-        return send_all(h.str());
+        return send_all(h);
     }
     bool send_chunk(std::string_view payload) {
         char hdr[32];
@@ -5494,6 +5508,10 @@ public:
     M5SystemCollector collector;
     std::string model_id = "nemochonk";
     std::string api_key;
+    std::string image_root;
+    std::string bind_host = "127.0.0.1";
+    std::string cors_origin;
+    std::vector<std::string> allowed_hosts;
     int default_max_tokens = 8192;
 
     void record_request(const std::string& id, const std::string& status,
@@ -5781,19 +5799,26 @@ void M5Server::handle_connection(int fd) {
     std::string err;
     Conn conn;
     conn.fd = fd;
+    conn.cors_origin = cors_origin;
     if (!parse_http_request(rd, req, err)) {
         conn.send_json(400, error_json(err));
         ::close(fd);
         return;
     }
+    conn.request_origin = req.header("Origin");
+    if (!q4::http_security::host_header_allowed(req.header("Host"),
+                                                req.has_header("Host"), bind_host,
+                                                allowed_hosts)) {
+        conn.send_json(403, error_json("forbidden host header"));
+        ::close(fd);
+        return;
+    }
     auto need_auth = [&]() -> bool {
-        if (api_key.empty()) return true;
-        const std::string a = req.header("Authorization");
-        return a == "Bearer " + api_key;
+        return q4::http_security::bearer_authorized(req.header("Authorization"), api_key);
     };
     if (req.method == "OPTIONS") {
-        // CORS preflight: always 204 with CORS headers, before API-key auth
-        // and routing so browsers can probe authenticated endpoints.
+        // CORS preflight: 204 (CORS headers only when --cors-origin is set),
+        // before API-key auth and routing so browsers can probe endpoints.
         conn.send_no_content();
     } else if (req.path == "/health" && req.method == "GET") {
         Json j = Json::object();
@@ -5803,7 +5828,8 @@ void M5Server::handle_connection(int fd) {
     } else if (req.path == "/stats" || req.path == "/v1/stats") {
         conn.send_json(200, stats_json());
     } else if (!need_auth()) {
-        conn.send_json(401, error_json("invalid api key", "authentication_error"));
+        conn.send_json(401, error_json("invalid api key", "authentication_error"),
+                       "WWW-Authenticate: Bearer\r\n");
     } else if (req.path == "/v1/models" && req.method == "GET") {
         Json root = Json::object();
         root.set("object", Json::str("list"));
@@ -6755,6 +6781,11 @@ int main(int argc, char** argv) {
     bool use_mtp = true;
     bool use_sidecar = true;
     std::string api_key;  // empty = no auth (safe on default loopback bind)
+    if (const char* env = std::getenv("M5_API_KEY")) api_key = env;
+    std::string image_root;
+    std::string cors_origin;
+    if (const char* env = std::getenv("CITRUS_CORS_ORIGIN")) cors_origin = env;
+    std::vector<std::string> allowed_hosts;
     int default_max_tokens = 8192;
     M5EngineOptions eopt;
     eopt.max_ctx = max_ctx;
@@ -6784,6 +6815,9 @@ int main(int argc, char** argv) {
         } else if (a == "--draft-tokens") draft_tokens = std::stoi(next());
         else if (a == "--draft-p-min") draft_p_min = std::stod(next());
         else if (a == "--api-key") api_key = next();
+        else if (a == "--image-root") image_root = next();
+        else if (a == "--cors-origin") cors_origin = next();
+        else if (a == "--allow-host") allowed_hosts.push_back(next());
         else if (a == "--default-max-tokens") default_max_tokens = std::stoi(next());
         else if (a == "--kv-fp16") {
             const std::string v = next();
@@ -6812,7 +6846,8 @@ int main(int argc, char** argv) {
                 " [--drafter none|mtp] [--draft-tokens N] [--draft-p-min P]"
                 " [--kv-mode fp32|fp16|k8v4rot] [--kv-fp16 0|1] [--batch-prefill-max N] [--gpu-suffix-max N]"
                 " [--prefix-anchors N] [--anchor-stride N] [--no-prefix-cache]"
-                " [--hot-pin-slots N] [--api-key KEY] [--default-max-tokens N]\n");
+                " [--hot-pin-slots N] [--api-key KEY] [--image-root DIR]"
+                " [--cors-origin ORIGIN] [--allow-host HOST] [--default-max-tokens N]\n");
             return 0;
         } else {
             std::fprintf(stderr, "unknown arg %s\n", a.c_str());
@@ -6826,6 +6861,16 @@ int main(int argc, char** argv) {
     if (draft_tokens < 1 || draft_tokens > 7) {
         std::fprintf(stderr, "--draft-tokens must be 1..7\n");
         return 2;
+    }
+    if (!cors_origin.empty() && !q4::http_security::header_value_safe(cors_origin)) {
+        std::fprintf(stderr, "--cors-origin must be a safe non-empty header value\n");
+        return 2;
+    }
+    for (const auto& ah : allowed_hosts) {
+        if (!q4::http_security::header_value_safe(ah)) {
+            std::fprintf(stderr, "--allow-host must be a safe non-empty host value\n");
+            return 2;
+        }
     }
     if (host != "127.0.0.1" && host.rfind("127.", 0) != 0 && api_key.empty()) {
         std::fprintf(stderr,
@@ -6872,6 +6917,11 @@ int main(int argc, char** argv) {
 
     auto server = std::make_unique<M5Server>();
     server->api_key = api_key;
+    server->image_root = image_root;
+    server->engine.image_root = image_root;
+    server->bind_host = host;
+    server->cors_origin = cors_origin;
+    server->allowed_hosts = allowed_hosts;
     server->default_max_tokens = default_max_tokens;
     std::string err;
     const double t0 = now_s();

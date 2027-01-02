@@ -29,7 +29,7 @@ struct M5ContentPart {
     enum class Type { Text, Image, Thinking };
     Type type = Type::Text;
     std::string text;       // Text: text; Thinking: thinking text
-    std::string image_ref;  // Image: data URI, local path, file://, or base64
+    std::string image_ref;  // Image: data URI, raw base64, or local path/file:// only under --image-root
     bool closed = true;     // Thinking: emit [/THINK] when true
 };
 

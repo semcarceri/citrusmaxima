@@ -23,6 +23,7 @@ jobs:
             src/server/tokenizer.cpp \
             src/server/prefix_anchor_cache.cpp \
             src/server/http_server.cpp \
+            src/vision/image_io.cpp \
             -o citrus_server_host_test
           ./citrus_server_host_test --tiktoken bench/tiktoken.model
       - name: Build and run host-only M5 sampler tests

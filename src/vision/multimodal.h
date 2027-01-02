@@ -62,7 +62,8 @@ bool encode_image_file(const VisionWeights& weights, const std::string& path,
                        const VisionVramHooks* hooks = nullptr);
 bool encode_image_ref(const VisionWeights& weights, const std::string& ref,
                       PreparedVisionImage& out, std::string& err,
-                      const VisionVramHooks* hooks = nullptr);
+                      const VisionVramHooks* hooks = nullptr,
+                      const std::string& image_root = "");
 
 // Expands prompt_with_pads (exactly one <|image_pad|> per image, in reading
 // order) into expanded_ids and builds the engine's MultimodalInput.

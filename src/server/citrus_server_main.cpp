@@ -12,6 +12,7 @@
 // Without the CUDA macro it still compiles host-only; only --demo-echo works
 // (explicit wire-format smoke, never a substitute for real inference).
 
+#include "common/http_security.h"
 #include "server/http_server.h"
 #include "server/tokenizer.h"
 
@@ -200,6 +201,9 @@ public:
     CitrusEngineBackend() = default;
     ~CitrusEngineBackend() override { engine_.shutdown(); }
 
+    // Optional local-image root (empty = local image paths refused).
+    std::string image_root;
+
     bool init(const q4::EngineOptions& opts, const std::string& mmproj, std::string& err) {
         opts_ = opts;
         mmproj_path_ = mmproj;
@@ -253,9 +257,14 @@ public:
         const std::string_view v = std::string_view(err).substr(kPrefix.size());
         for (std::string_view p :
              {"image decode failed:", "image decode:", "image: empty buffer",
-              "cannot open image:", "empty image file:", "cannot read image:",
-              "base64:", "image reference is empty", "data URI ",
-              "http(s) image_url is not supported", "cannot resolve image reference"}) {
+              "cannot open image", "empty image file", "cannot read image",
+              "base64:", "image reference is empty", "invalid image reference",
+              "invalid image path", "data URI ",
+              "http(s) image_url is not supported", "cannot resolve image reference",
+              "local image paths are disabled",
+              "image path outside allowed --image-root",
+              "image file not accessible under --image-root",
+              "image path is not a regular file", "image root is not accessible"}) {
             if (v.rfind(p, 0) == 0) return true;
         }
         return false;
@@ -298,6 +307,20 @@ public:
             err.clear();
             return true;
         }
+        // Resolve/validate every image reference BEFORE loading vision weights:
+        // disabled local paths / containment failures fail fast with a sanitized
+        // client error and never trigger weight loading.
+        std::vector<std::vector<uint8_t>> raw_refs;
+        raw_refs.reserve(req.image_refs.size());
+        for (const auto& ref : req.image_refs) {
+            std::vector<uint8_t> raw;
+            std::string rerr;
+            if (!q4::vision::resolve_image_ref_bytes(ref, raw, rerr, image_root)) {
+                err = "vision encode: " + rerr;
+                return false;
+            }
+            raw_refs.push_back(std::move(raw));
+        }
         if (!vision_loaded_) {
             std::string verr;
             if (!q4::vision::VisionWeights::load_auto(opts_.model_dir, mmproj_path_, vision_,
@@ -323,13 +346,8 @@ public:
         hashes.reserve(req.image_refs.size());
         bool all_hit = true;
         int total_tokens = 0;
-        for (const auto& ref : req.image_refs) {
-            std::vector<uint8_t> raw;
+        for (const auto& raw : raw_refs) {
             std::string rerr;
-            if (!q4::vision::resolve_image_ref_bytes(ref, raw, rerr)) {
-                err = "vision encode: " + rerr;
-                return false;
-            }
             const std::string key = vision_cache_key(raw);
             const std::string key_short = key.substr(0, 16);
             auto it = vision_cache_.find(key);
@@ -706,6 +724,10 @@ void print_usage() {
         "  --reasoning-effort off|low|high|xhigh (default high)\n"
         "  --stats-poll-ms N          GPU/system poll interval (default 500)\n"
         "  --no-system-stats          disable nvidia-smi/proc polling\n"
+        "  --api-key KEY              require Authorization: Bearer KEY for /v1/* and /stats\n"
+        "  --image-root DIR           allow local image paths strictly inside DIR (default: off)\n"
+        "  --cors-origin ORIGIN       opt-in CORS origin (or '*' wildcard; default: no CORS headers)\n"
+        "  --allow-host HOST          extra allowed HTTP Host header (repeatable)\n"
         "  --demo-echo                explicit wire-format demo backend (no engine)\n"
         "  --help\n");
 }
@@ -749,6 +771,12 @@ int main(int argc, char** argv) {
     int stats_poll_ms = 500;
     bool enable_system_stats = true;
     bool demo_echo = false;
+    std::string api_key;
+    if (const char* env = std::getenv("Q4_API_KEY")) api_key = env;
+    std::string image_root;
+    std::string cors_origin;
+    if (const char* env = std::getenv("CITRUS_CORS_ORIGIN")) cors_origin = env;
+    std::vector<std::string> allowed_hosts;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -797,6 +825,10 @@ int main(int argc, char** argv) {
         else if (a == "--reasoning-effort") default_reasoning_effort = next();
         else if (a == "--stats-poll-ms") stats_poll_ms = std::atoi(next().c_str());
         else if (a == "--no-system-stats") enable_system_stats = false;
+        else if (a == "--api-key") api_key = next();
+        else if (a == "--image-root") image_root = next();
+        else if (a == "--cors-origin") cors_origin = next();
+        else if (a == "--allow-host") allowed_hosts.push_back(next());
         else if (a == "--demo-echo") demo_echo = true;
         else if (a == "--help" || a == "-h") {
             print_usage();
@@ -818,6 +850,16 @@ int main(int argc, char** argv) {
         default_reasoning_effort != "high" && default_reasoning_effort != "xhigh") {
         std::fprintf(stderr, "--reasoning-effort must be off|low|high|xhigh\n");
         return 2;
+    }
+    if (!cors_origin.empty() && !q4::http_security::header_value_safe(cors_origin)) {
+        std::fprintf(stderr, "--cors-origin must be a safe non-empty header value\n");
+        return 2;
+    }
+    for (const auto& ah : allowed_hosts) {
+        if (!q4::http_security::header_value_safe(ah)) {
+            std::fprintf(stderr, "--allow-host must be a safe non-empty host value\n");
+            return 2;
+        }
     }
 #ifndef CITRUS_ENABLE_CUDA_ENGINE
     // Silence host-only build unused-option warnings; these flags are consumed
@@ -881,6 +923,7 @@ int main(int argc, char** argv) {
         eopts.ple_ngram_prefetch = "read";
         if (const char* pv = std::getenv("Q4_PLE_PREFETCH")) eopts.ple_ngram_prefetch = pv;
         auto eng = std::make_unique<CitrusEngineBackend>();
+        eng->image_root = image_root;
         if (!eng->init(eopts, mmproj_path, err)) {
             std::fprintf(stderr, "engine init failed: %s\n", err.c_str());
             return 1;
@@ -963,6 +1006,7 @@ int main(int argc, char** argv) {
     sopts.anchor_stride = size_t(std::max(0, anchor_stride));
     sopts.enable_system_stats = enable_system_stats;
     sopts.stats_poll_ms = uint64_t(std::max(50, stats_poll_ms));
+    sopts.api_key = api_key;
 
     HttpServerOptions hopts;
     hopts.host = host;
@@ -970,6 +1014,8 @@ int main(int argc, char** argv) {
     hopts.backlog = 64;
     hopts.max_body_bytes = 64ull << 20;
     hopts.io_timeout_ms = 60000;
+    hopts.cors_origin = cors_origin;
+    hopts.allowed_hosts = allowed_hosts;
 
     HttpServer server(hopts);
     CitrusServer citrus(*backend, tokenizer, anchors, sopts);
@@ -1048,10 +1094,13 @@ int main(int argc, char** argv) {
     }
     std::printf(
         "CitrusMaxima server: listening=%s:%d model=%s tokenizer=%s max_seq_len=%d kv_mode=%s "
-        "drafter=%s prefix_anchors=%d (%.1f MiB/anchor) reasoning_effort=%s\n",
+        "drafter=%s prefix_anchors=%d (%.1f MiB/anchor) reasoning_effort=%s "
+        "api_key=%s cors=%s image_root=%s\n",
         host.c_str(), server.bound_port(), model_dir.c_str(), chosen_tok.c_str(),
         backend->max_seq_len(), kv_mode.c_str(), drafter_label.c_str(), prefix_anchors,
-        double(anchor_opts.bytes_per_anchor) / 1048576.0, default_reasoning_effort.c_str());
+        double(anchor_opts.bytes_per_anchor) / 1048576.0, default_reasoning_effort.c_str(),
+        api_key.empty() ? "off" : "on", cors_origin.empty() ? "off" : cors_origin.c_str(),
+        image_root.empty() ? "off" : image_root.c_str());
     std::fflush(stdout);
 
     const bool served = server.serve_forever();
