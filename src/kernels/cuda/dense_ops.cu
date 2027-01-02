@@ -17,6 +17,13 @@
 namespace q4 {
 namespace {
 
+// Runtime mode flag for the fused lm_head forward+argmax kernels. 0 (default)
+// keeps the Wave 8 greedy path (no [T][V] logits writes); 1 materializes full
+// logits for stochastic sampling without a second lm_head pass or graph
+// recapture. Read by kernels at execution time (device symbol, updated by
+// lm_head_set_materialize_logits).
+__constant__ int g_lm_head_materialize_logits = 0;
+
 // P5B-3A: default draft-selector lm_head shortlist prefix blocks (plus the 3
 // trailing special-token blocks). Overridable at init via
 // Q4_DRAFT_SHORTLIST_BLOCKS for A/B (0 = full vocab scan).
@@ -1525,6 +1532,11 @@ __global__ void __launch_bounds__(256) lm_head_kernel(
                 vv[k] = v[k] * __half2float(__ushort_as_half(svh[idx]));
                 ii[k] = idx;
             }
+            if (g_lm_head_materialize_logits != 0 && logits != nullptr) {
+                const float4 ov = make_float4(vv[0], vv[1], vv[2], vv[3]);
+                *reinterpret_cast<float4*>(logits + size_t(tok) * size_t(V) +
+                                           size_t(ob) * 128 + size_t(lane) * 4) = ov;
+            }
             float bv = -INFINITY;
             int32_t bi = -1;
 #pragma unroll
@@ -1836,11 +1848,12 @@ template <int NTOK>
 __global__ void __launch_bounds__(256) lm_head_q6k_tc_argmax_kernel(
     const uint8_t* __restrict__ raw, uint64_t row_bytes, int O,
     const float* __restrict__ x, int T, float* __restrict__ pv, int32_t* __restrict__ pi,
-    int nb) {
+    int nb, float* __restrict__ logits, int V) {
     __shared__ __align__(16) uint32_t sxb[2 * (NTOK / 8) * 16 * 64];
     __shared__ __align__(16) uint32_t sw[8 * 16 * kQ6KWStride];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int ob = blockIdx.x;
+    const bool write_logits = (g_lm_head_materialize_logits != 0) && (logits != nullptr);
     float acc[NTOK / 8][4];
     q6k_tc_block<NTOK>(raw, row_bytes, O, x, T, ob, tid, lane, warp, sxb, sw, acc);
     constexpr int NT = NTOK / 8;
@@ -1859,6 +1872,11 @@ __global__ void __launch_bounds__(256) lm_head_q6k_tc_argmax_kernel(
     const int o_base = ob * 128;
     for (int t = warp; t < T; t += 8) {
         const float* row = sbuf + t * 128;
+        if (write_logits) {
+            const float4 v = reinterpret_cast<const float4*>(row)[lane];
+            reinterpret_cast<float4*>(logits + size_t(t) * size_t(V) + size_t(o_base) +
+                                      size_t(lane) * 4)[0] = v;
+        }
         float bv = -INFINITY;
         int32_t bi = -1;
 #pragma unroll
@@ -2851,10 +2869,12 @@ void lm_head_forward_argmax_launch(const Exl3Gpu& lm, const float* x, int T,
         subprof_begin("lm.kernel", stream);
         if (T <= 8)
             lm_head_q6k_tc_argmax_kernel<8><<<nb, 256, 0, stream>>>(
-                lm.gguf_raw, lm.gguf_row_bytes, lm.O, x, T, c.pv, c.pi, nb);
+                lm.gguf_raw, lm.gguf_row_bytes, lm.O, x, T, c.pv, c.pi, nb, c.logits,
+                c.vocab);
         else
             lm_head_q6k_tc_argmax_kernel<16><<<nb, 256, 0, stream>>>(
-                lm.gguf_raw, lm.gguf_row_bytes, lm.O, x, T, c.pv, c.pi, nb);
+                lm.gguf_raw, lm.gguf_row_bytes, lm.O, x, T, c.pv, c.pi, nb, c.logits,
+                c.vocab);
         subprof_end("lm.kernel", stream);
         subprof_begin("lm.argmax_final", stream);
         argmax_final_kernel<<<T, 32, 0, stream>>>(c.pv, c.pi, T, nb, out_idx);
@@ -2879,24 +2899,34 @@ void lm_head_forward_argmax_launch(const Exl3Gpu& lm, const float* x, int T,
         subprof_begin("lm.kernel", stream);
         if (lm.bits == 6)
             lm_head_kernel<6, true, true><<<nb, 256, 0, stream>>>(
-                lm.trellis, c.xh, c.xpack, lm.svh, T, nullptr, c.vocab, c.pv, c.pi, nb);
+                lm.trellis, c.xh, c.xpack, lm.svh, T, c.logits, c.vocab, c.pv, c.pi,
+                nb);
         else
             lm_head_kernel<5, true, true><<<nb, 256, 0, stream>>>(
-                lm.trellis, c.xh, c.xpack, lm.svh, T, nullptr, c.vocab, c.pv, c.pi, nb);
+                lm.trellis, c.xh, c.xpack, lm.svh, T, c.logits, c.vocab, c.pv, c.pi,
+                nb);
         subprof_end("lm.kernel", stream);
     } else {
         subprof_begin("lm.kernel", stream);
         if (lm.bits == 6)
             lm_head_kernel<6, false, true><<<nb, 256, 0, stream>>>(
-                lm.trellis, c.xh, nullptr, lm.svh, T, nullptr, c.vocab, c.pv, c.pi, nb);
+                lm.trellis, c.xh, nullptr, lm.svh, T, c.logits, c.vocab, c.pv, c.pi,
+                nb);
         else
             lm_head_kernel<5, false, true><<<nb, 256, 0, stream>>>(
-                lm.trellis, c.xh, nullptr, lm.svh, T, nullptr, c.vocab, c.pv, c.pi, nb);
+                lm.trellis, c.xh, nullptr, lm.svh, T, c.logits, c.vocab, c.pv, c.pi,
+                nb);
         subprof_end("lm.kernel", stream);
     }
     subprof_begin("lm.argmax_final", stream);
     argmax_final_kernel<<<T, 32, 0, stream>>>(c.pv, c.pi, T, nb, out_idx);
     subprof_end("lm.argmax_final", stream);
+}
+
+void lm_head_set_materialize_logits(bool enable, cudaStream_t stream) {
+    const int v = enable ? 1 : 0;
+    Q4_CUDA_TRY(cudaMemcpyToSymbolAsync(g_lm_head_materialize_logits, &v, sizeof(int), 0,
+                                        cudaMemcpyHostToDevice, stream));
 }
 
 void lm_head_argmax_launch(const float* logits, int T, int V, int32_t* out_idx,

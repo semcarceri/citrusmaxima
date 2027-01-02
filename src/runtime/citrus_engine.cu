@@ -7230,6 +7230,10 @@ bool CitrusEngine::run_gen(const std::vector<uint32_t>& prompt, int gen_n, int r
         const bool ignore_eos = sampling.ignore_eos;
         SampRun samp;
         if (!samp_greedy) M.samp_begin_run(samp, sampling, prompt);
+        // Stochastic sampling reads lhc.logits; make the fused lm_head
+        // argmax kernels materialize full logits in this mode (greedy keeps
+        // the zero-logits-traffic Wave 8 fast path).
+        lm_head_set_materialize_logits(!samp_greedy, M.stream);
         std::vector<std::vector<uint32_t>> all_gen;
         double decode_sum = 0.0;
         int profiled_steps = 0;
@@ -8567,6 +8571,10 @@ bool CitrusEngine::run_gen_stream_core(const std::vector<uint32_t>& prompt,
         const bool ignore_eos = sampling.ignore_eos;
         SampRun samp;
         if (!samp_greedy) M.samp_begin_run(samp, sampling, prompt);
+        // Stochastic sampling reads lhc.logits; make the fused lm_head
+        // argmax kernels materialize full logits in this mode (greedy keeps
+        // the zero-logits-traffic Wave 8 fast path).
+        lm_head_set_materialize_logits(!samp_greedy, M.stream);
         const bool resumed = resume_prefix_len > 0;
         if (!resumed) M.reset_sequence();
         ENG_CUDA_TRY(cudaStreamSynchronize(M.stream));
@@ -9950,6 +9958,10 @@ bool CitrusEngine::run_gen_mm(const std::vector<uint32_t>& prompt, const Multimo
         const bool ignore_eos = sampling.ignore_eos;
         SampRun samp;
         if (!samp_greedy) M.samp_begin_run(samp, sampling, prompt);
+        // Stochastic sampling reads lhc.logits; make the fused lm_head
+        // argmax kernels materialize full logits in this mode (greedy keeps
+        // the zero-logits-traffic Wave 8 fast path).
+        lm_head_set_materialize_logits(!samp_greedy, M.stream);
         std::vector<std::vector<uint32_t>> all_gen;
         double decode_sum = 0.0;
         M.prof_reset_acc();
@@ -10108,6 +10120,7 @@ bool CitrusEngine::run_bench_t8(const std::vector<uint32_t>& tokens, int context
         M.configure_l2_persist(ctxn);
         M.reset_moe_stats();
         M.reset_sequence();
+        lm_head_set_materialize_logits(false, M.stream);
         ENG_CUDA_TRY(cudaStreamSynchronize(M.stream));
         const auto tc0 = Clock::now();
         for (int off = 0; off < ctxn;) {

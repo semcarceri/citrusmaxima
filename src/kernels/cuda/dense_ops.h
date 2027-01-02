@@ -125,6 +125,12 @@ void lm_head_forward_launch(const Exl3Gpu& lm, const float* x, int T, LmHeadCont
 void lm_head_forward_argmax_launch(const Exl3Gpu& lm, const float* x, int T,
                                    LmHeadContext& c, int32_t* out_idx,
                                    cudaStream_t stream);
+// When enabled, the fused forward+argmax kernels also materialize the full
+// [T][V] logits into LmHeadContext::logits (needed by stochastic sampling).
+// Disabled by default so greedy decode keeps the zero-logits-traffic fast path.
+// State is a device symbol read at execution time, so captured CUDA graphs and
+// eager launches both honor the latest mode without recapture or extra passes.
+void lm_head_set_materialize_logits(bool enable, cudaStream_t stream);
 void lm_head_argmax_launch(const float* logits, int T, int V, int32_t* out_idx,
                            cudaStream_t stream);
 // Top-k (k in 1..8) by logit descending, ties lower vocab index first.
